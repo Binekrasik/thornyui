@@ -1,0 +1,32 @@
+[package]
+name = "thornyui"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+description = "Reusable controls and styling for GPUI applications"
+
+[dependencies]
+gpui = { package = "gpui-ce", version = "=0.3.0", default-features = false, features = ["wayland"] }
+image = { version = "0.25", default-features = false }
+png = "0.18"
+resvg = { version = "0.45", default-features = false }
+
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)", "cfg(loom)"] }
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "warn"
+unwrap_used = "warn"
+dbg_macro = "warn"
+todo = "warn"
+allow_attributes_without_reason = "warn"
