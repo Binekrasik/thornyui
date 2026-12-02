@@ -1,9 +1,8 @@
-//! Monochrome shell glyphs, rasterized per size and color and cached for the App.
+//! Monochrome shell glyphs, rasterized per size as coverage masks and cached.
 //!
 //! Application icons keep their own colors and come from [`images`](crate::images); these glyphs
-//! are drawn in one foreground color, and share one bounded cache.
-use crate::images::bgra_image;
-use gpui::{App, Global, RenderImage, Rgba};
+//! are drawn in one foreground color that the renderer applies, so one mask serves every color.
+use crate::images::Image;
 use std::{collections::VecDeque, sync::Arc};
 
 const MAX_ENTRIES: usize = 256;
@@ -69,128 +68,103 @@ impl Glyph {
 struct Key {
     glyph: Glyph,
     physical_size: u32,
-    color: [u8; 4],
 }
 
-/// App-global glyph cache; the oldest entries are dropped at capacity.
-#[derive(Default)]
-struct GlyphCache {
-    entries: VecDeque<(Key, Arc<RenderImage>)>,
-}
-
-impl Global for GlyphCache {}
-
-/// The image of `glyph` at `physical_size` pixels in `color`, rasterizing on first use.
+/// A bounded cache of glyph masks; the oldest entries are dropped at capacity.
 ///
-/// # Panics
-/// Panics if a bundled glyph is malformed, which a unit test rules out.
-pub fn glyph_image(
-    glyph: Glyph,
-    physical_size: u32,
-    color: Rgba,
-    cx: &mut App,
-) -> Arc<RenderImage> {
-    let key = Key {
-        glyph,
-        physical_size: physical_size.clamp(1, 512),
-        color: color_bytes(color),
-    };
-    let mut evicted = None;
-    let image = {
-        let cache = cx.default_global::<GlyphCache>();
-        if let Some((_, image)) = cache.entries.iter().find(|(entry, _)| *entry == key) {
+/// Keep one per application and draw its masks with
+/// [`Scene::mask`](crate::scene::Scene::mask) or [`controls::glyph`](crate::controls::glyph).
+#[derive(Default)]
+pub struct Glyphs {
+    entries: VecDeque<(Key, Arc<Image>)>,
+}
+
+impl Glyphs {
+    /// An empty cache.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The mask of `glyph` at `physical_size` pixels square, rasterizing on first use.
+    ///
+    /// Sizes are clamped to 1..=512. The mask is white with the glyph's coverage as alpha.
+    ///
+    /// # Panics
+    /// Panics if a bundled glyph is malformed, which a unit test rules out.
+    pub fn get(&mut self, glyph: Glyph, physical_size: u32) -> Arc<Image> {
+        let key = Key {
+            glyph,
+            physical_size: physical_size.clamp(1, 512),
+        };
+        if let Some((_, image)) = self.entries.iter().find(|(entry, _)| *entry == key) {
             return Arc::clone(image);
         }
         let image = Arc::new(rasterize(key));
-        if cache.entries.len() >= MAX_ENTRIES {
-            evicted = cache.entries.pop_front();
+        if self.entries.len() >= MAX_ENTRIES {
+            self.entries.pop_front();
         }
-        cache.entries.push_back((key, Arc::clone(&image)));
+        self.entries.push_back((key, Arc::clone(&image)));
         image
-    };
-    if let Some((_, old)) = evicted {
-        cx.drop_image(old, None);
     }
-    image
 }
 
-/// Converts a straight-alpha color to 8-bit channels.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "channels are clamped to 0..=1 before scaling"
-)]
-fn color_bytes(color: Rgba) -> [u8; 4] {
-    let byte = |channel: f32| (channel.clamp(0.0, 1.0) * 255.0).round() as u8;
-    [
-        byte(color.red),
-        byte(color.green),
-        byte(color.blue),
-        byte(color.alpha),
-    ]
-}
-
-fn rasterize(key: Key) -> RenderImage {
+fn rasterize(key: Key) -> Image {
     let image =
         crate::images::svg_image(key.glyph.svg(), key.physical_size).expect("bundled glyph parses");
-    let mut pixels = image
-        .as_bytes(0)
-        .expect("single-frame glyph image")
-        .to_vec();
-    let [red, green, blue, alpha] = key.color;
+    let mut pixels = image.pixels().to_vec();
     for pixel in pixels.as_chunks_mut::<4>().0 {
-        let coverage = u32::from(pixel[3]);
-        *pixel = [
-            blue,
-            green,
-            red,
-            u8::try_from(coverage * u32::from(alpha) / 255).unwrap_or(255),
-        ];
+        *pixel = [255, 255, 255, pixel[3]];
     }
-    bgra_image(pixels, key.physical_size, key.physical_size)
+    Image::from_rgba(key.physical_size, key.physical_size, pixels).expect("same size as the SVG")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const ALL: [Glyph; 15] = [
+        Glyph::Start,
+        Glyph::Search,
+        Glyph::More,
+        Glyph::Close,
+        Glyph::Minimize,
+        Glyph::Maximize,
+        Glyph::Restore,
+        Glyph::Pin,
+        Glyph::Unpin,
+        Glyph::ChevronRight,
+        Glyph::ChevronLeft,
+        Glyph::Plus,
+        Glyph::Move,
+        Glyph::Rename,
+        Glyph::Trash,
+    ];
+
     #[test]
-    fn every_glyph_rasterizes_with_visible_coverage() {
-        for glyph in [
-            Glyph::Start,
-            Glyph::Search,
-            Glyph::More,
-            Glyph::Close,
-            Glyph::Minimize,
-            Glyph::Maximize,
-            Glyph::Restore,
-            Glyph::Pin,
-            Glyph::Unpin,
-            Glyph::ChevronRight,
-            Glyph::ChevronLeft,
-            Glyph::Plus,
-            Glyph::Move,
-            Glyph::Rename,
-            Glyph::Trash,
-        ] {
+    fn every_glyph_rasterizes_as_a_white_mask_with_visible_coverage() {
+        for glyph in ALL {
             let image = rasterize(Key {
                 glyph,
                 physical_size: 24,
-                color: [255, 0, 0, 255],
             });
-            let bytes = image.as_bytes(0).expect("frame");
+            let pixels = image.pixels().as_chunks::<4>().0;
+            assert!(pixels.iter().any(|p| p[3] > 0), "{glyph:?}");
             assert!(
-                bytes.as_chunks::<4>().0.iter().any(|p| p[3] > 0),
-                "{glyph:?}"
-            );
-            assert!(
-                bytes
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .all(|p| p[0] == 0 && p[1] == 0),
-                "{glyph:?} keeps the requested color"
+                pixels.iter().all(|p| p[..3] == [255, 255, 255]),
+                "{glyph:?} is a pure coverage mask"
             );
         }
+    }
+
+    #[test]
+    fn the_cache_reuses_and_bounds_its_entries() {
+        let mut glyphs = Glyphs::new();
+        let first = glyphs.get(Glyph::Close, 16);
+        assert!(Arc::ptr_eq(&first, &glyphs.get(Glyph::Close, 16)));
+        for size in 1..=u32::try_from(MAX_ENTRIES).expect("small") {
+            glyphs.get(Glyph::Plus, size);
+        }
+        assert_eq!(glyphs.entries.len(), MAX_ENTRIES);
+        assert!(!Arc::ptr_eq(&first, &glyphs.get(Glyph::Close, 16)));
     }
 }

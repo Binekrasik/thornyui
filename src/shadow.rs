@@ -1,14 +1,12 @@
 //! Soft drop shadows with a clear interior, so translucent panels and previews are not darkened.
 //!
-//! GPUI's own shadow fills the interior of the box it blurs, which would tint the content above it.
-//! These images are rasterized with the same Gaussian as the panel filter and cached per size.
-//! The cache is per window, because GPUI's sprite atlas is per window.
-use crate::images::premultiplied_rgba_image;
-use gpui::{App, RenderImage, Window};
+//! A blurred box shadow fills the interior of the box it blurs, which would tint the content above
+//! it. These images are rasterized with the same Gaussian as the panel filter and cached per size.
+use crate::images::Image;
 use resvg::tiny_skia::{self, BlendMode, FillRule, Paint, PathBuilder, Pixmap, Transform};
 use std::{collections::VecDeque, sync::Arc};
 
-/// Cached shadow bytes per window, enough for the panel and previews of several layouts.
+/// Cached shadow bytes, enough for the panel and previews of several layouts.
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ENTRIES: usize = 32;
 
@@ -31,27 +29,24 @@ impl Shape {
     }
 }
 
-/// A size-keyed cache of shadow images for one window.
+/// A size-keyed cache of shadow images.
 #[derive(Default)]
 pub struct Shadows {
-    entries: VecDeque<(Shape, Arc<RenderImage>)>,
+    entries: VecDeque<(Shape, Arc<Image>)>,
     bytes: usize,
 }
 
 impl Shadows {
+    /// An empty cache.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
     /// Returns the shadow image for a box of the given size, rasterizing it on a cache miss.
     ///
     /// The result is `width + 2 × blur` pixels wide and `height + 2 × blur` tall. Empty boxes,
     /// sides above 65,535 pixels, or images above 16 MiB yield a transparent 1 × 1 image.
-    pub fn get(
-        &mut self,
-        width: u32,
-        height: u32,
-        blur: u16,
-        corners: u16,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Arc<RenderImage> {
+    pub fn get(&mut self, width: u32, height: u32, blur: u16, corners: u16) -> Arc<Image> {
         let shape = Shape {
             width,
             height,
@@ -68,14 +63,13 @@ impl Shadows {
             || height > u32::from(u16::MAX)
             || bytes > MAX_BYTES
         {
-            return Arc::new(premultiplied_rgba_image(vec![0; 4], 1, 1));
+            return transparent();
         }
         while self.entries.len() >= MAX_ENTRIES || self.bytes + bytes > MAX_BYTES {
-            let Some((old, image)) = self.entries.pop_front() else {
+            let Some((old, _)) = self.entries.pop_front() else {
                 break;
             };
             self.bytes -= old.bytes();
-            cx.drop_image(image, Some(window));
         }
         let image = rasterize(shape);
         self.bytes += bytes;
@@ -84,7 +78,11 @@ impl Shadows {
     }
 }
 
-fn rasterize(shape: Shape) -> Arc<RenderImage> {
+fn transparent() -> Arc<Image> {
+    Arc::new(Image::from_rgba(1, 1, vec![0; 4]).expect("1 × 1 image"))
+}
+
+fn rasterize(shape: Shape) -> Arc<Image> {
     let margin = u32::from(shape.blur);
     let width = shape.width + margin * 2;
     let height = shape.height + margin * 2;
@@ -103,7 +101,10 @@ fn rasterize(shape: Shape) -> Arc<RenderImage> {
     let mut pixmap = Pixmap::new(width, height).expect("bounded positive shadow dimensions");
     resvg::render(&tree, Transform::identity(), &mut pixmap.as_mut());
     clear_interior(&mut pixmap, shape);
-    Arc::new(premultiplied_rgba_image(pixmap.take(), width, height))
+    Arc::new(
+        Image::from_premultiplied_rgba(width, height, pixmap.take())
+            .expect("pixmap matches the shadow size"),
+    )
 }
 
 /// Cuts the shadow caster out of the shadow so the interior stays fully transparent.
@@ -188,11 +189,10 @@ mod tests {
                 corners,
             };
             let image = rasterize(shape);
-            let bytes = image.as_bytes(0).expect("shadow frame");
-            let size = image.size(0);
+            let bytes = image.pixels();
             let (width, height) = (
-                usize::try_from(size.width.0).expect("positive width"),
-                usize::try_from(size.height.0).expect("positive height"),
+                usize::try_from(image.width()).expect("positive width"),
+                usize::try_from(image.height()).expect("positive height"),
             );
             let alpha = |x: usize, y: usize| bytes[(y * width + x) * 4 + 3];
             let margin = usize::from(blur);
@@ -213,5 +213,10 @@ mod tests {
             corners: 4,
         };
         assert_eq!(shape.bytes(), 110 * 60 * 4);
+        let mut shadows = Shadows::new();
+        let image = shadows.get(100, 50, 5, 4);
+        assert!(Arc::ptr_eq(&image, &shadows.get(100, 50, 5, 4)));
+        assert_eq!(shadows.bytes, shape.bytes());
+        assert_eq!(shadows.get(0, 50, 5, 4).width(), 1);
     }
 }

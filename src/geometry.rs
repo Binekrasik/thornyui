@@ -1,5 +1,4 @@
-//! A logical-pixel rectangle shared by layout and hit testing.
-use gpui::{Bounds, Pixels, px};
+//! Logical-pixel rectangles shared by layout, hit testing and drawing.
 
 /// A rectangle in logical pixels. Every value is whole and non-negative.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -81,12 +80,109 @@ impl Rect {
         }
     }
 
-    /// The rectangle as GPUI bounds.
-    pub fn to_bounds(self) -> Bounds<Pixels> {
+    /// The rectangle as drawing bounds.
+    pub fn to_bounds(self) -> Bounds {
         Bounds::new(
-            gpui::point(px(coordinate(self.x)), px(coordinate(self.y))),
-            gpui::size(px(coordinate(self.width)), px(coordinate(self.height))),
+            coordinate(self.x),
+            coordinate(self.y),
+            coordinate(self.width),
+            coordinate(self.height),
         )
+    }
+
+    /// The rectangle moved up by `scroll` logical pixels.
+    ///
+    /// The top may become negative, so a clip cuts rows that are partly scrolled out instead of
+    /// pinning them to its edge.
+    pub fn scrolled(self, scroll: u32) -> Bounds {
+        let bounds = self.to_bounds();
+        Bounds {
+            y: bounds.y - coordinate(scroll),
+            ..bounds
+        }
+    }
+}
+
+impl From<Rect> for Bounds {
+    fn from(rect: Rect) -> Self {
+        rect.to_bounds()
+    }
+}
+
+/// A drawing rectangle in logical pixels; edges may be fractional or negative.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Bounds {
+    /// Left edge.
+    pub x: f32,
+    /// Top edge.
+    pub y: f32,
+    /// Width; zero or less means an empty rectangle.
+    pub width: f32,
+    /// Height; zero or less means an empty rectangle.
+    pub height: f32,
+}
+
+impl Bounds {
+    /// Bounds that contain every point a scene can draw.
+    pub const EVERYTHING: Self = Self {
+        x: -1.0e9,
+        y: -1.0e9,
+        width: 2.0e9,
+        height: 2.0e9,
+    };
+
+    /// Bounds from their edges and size.
+    pub const fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    /// The right edge.
+    pub fn right(self) -> f32 {
+        self.x + self.width
+    }
+
+    /// The bottom edge.
+    pub fn bottom(self) -> f32 {
+        self.y + self.height
+    }
+
+    /// Whether the bounds have no area.
+    pub fn is_empty(self) -> bool {
+        self.width <= 0.0 || self.height <= 0.0
+    }
+
+    /// Whether the point lies inside; the right and bottom edges are outside.
+    pub fn contains(self, x: f32, y: f32) -> bool {
+        x >= self.x && y >= self.y && x < self.right() && y < self.bottom()
+    }
+
+    /// The overlap of both bounds, empty when they do not meet.
+    #[must_use]
+    pub fn intersect(self, other: Self) -> Self {
+        let x = self.x.max(other.x);
+        let y = self.y.max(other.y);
+        Self {
+            x,
+            y,
+            width: (self.right().min(other.right()) - x).max(0.0),
+            height: (self.bottom().min(other.bottom()) - y).max(0.0),
+        }
+    }
+
+    /// The bounds shrunk by `horizontal` on the left and right and `vertical` on the top and bottom.
+    #[must_use]
+    pub fn inset(self, horizontal: f32, vertical: f32) -> Self {
+        Self {
+            x: self.x + horizontal,
+            y: self.y + vertical,
+            width: (self.width - 2.0 * horizontal).max(0.0),
+            height: (self.height - 2.0 * vertical).max(0.0),
+        }
     }
 }
 
@@ -138,6 +234,26 @@ mod tests {
             Rect::new(156, 3, 44, 9)
         );
         assert_eq!(Rect::new(192, 0, 8, 9).mirrored(200), Rect::new(0, 0, 8, 9));
+    }
+
+    #[test]
+    fn scrolling_may_move_bounds_above_the_origin() {
+        assert_eq!(
+            Rect::new(4, 10, 20, 30).scrolled(25),
+            Bounds::new(4.0, -15.0, 20.0, 30.0)
+        );
+    }
+
+    #[test]
+    fn bounds_intersect_and_inset() {
+        let a = Bounds::new(0.0, 0.0, 10.0, 10.0);
+        assert_eq!(
+            a.intersect(Bounds::new(5.0, -5.0, 10.0, 10.0)),
+            Bounds::new(5.0, 0.0, 5.0, 5.0)
+        );
+        assert!(a.intersect(Bounds::new(20.0, 0.0, 5.0, 5.0)).is_empty());
+        assert_eq!(a.inset(2.0, 3.0), Bounds::new(2.0, 3.0, 6.0, 4.0));
+        assert!(a.contains(0.0, 9.5) && !a.contains(10.0, 5.0));
     }
 
     #[test]

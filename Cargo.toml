@@ -4,13 +4,18 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
-description = "Reusable controls and styling for GPUI applications"
+description = "Reusable controls and styling for wgpu applications"
 
 [dependencies]
-gpui = { package = "gpui-ce", version = "=0.3.0", default-features = false, features = ["wayland"] }
-image = { version = "0.25", default-features = false }
+bytemuck = "1.25"
+cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash", "fontconfig"] }
+etagere = "0.3"
 png = "0.18"
+pollster = "1"
 resvg = { version = "0.45", default-features = false }
+sys-locale = "0.3"
+unicode-script = "0.5.8"
+wgpu = { version = "30", default-features = false, features = ["vulkan", "gles", "metal", "dx12", "wgsl", "std"] }
 
 [lints.rust]
 unsafe_code = "deny"

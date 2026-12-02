@@ -1,10 +1,112 @@
-//! Bounded decoding of application icons and SVG data into GPUI images.
+//! CPU images and bounded decoding of application icons and SVG data.
 //!
-//! These functions block on file I/O and rasterization, so callers run them on a background
-//! executor. Files are limited to [`FILE_LIMIT`] bytes and SVG references to other files are
-//! ignored.
-use gpui::RenderImage;
-use std::{io::Read, path::Path, sync::Arc};
+//! The decoders block on file I/O and rasterization, so callers run them off the render thread.
+//! Files are limited to [`FILE_LIMIT`] bytes and SVG references to other files are ignored.
+use std::{
+    fmt,
+    io::Read,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+static NEXT_IMAGE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// A straight-alpha RGBA8 image with an identity the renderer caches its GPU copy under.
+///
+/// Images are immutable once made, so share them in an [`Arc`]. The renderer keeps a texture for
+/// an image until the last `Arc` is dropped or the atlas needs the room.
+pub struct Image {
+    id: u64,
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+}
+
+impl Image {
+    /// Wraps `width` × `height` straight-alpha RGBA bytes, or `None` when the byte count differs
+    /// from `width * height * 4` or a side is zero.
+    pub fn from_rgba(width: u32, height: u32, pixels: Vec<u8>) -> Option<Self> {
+        let expected = usize::try_from(u64::from(width) * u64::from(height) * 4).ok()?;
+        (width > 0 && height > 0 && pixels.len() == expected).then(|| Self {
+            id: NEXT_IMAGE_ID.fetch_add(1, Ordering::Relaxed),
+            width,
+            height,
+            pixels,
+        })
+    }
+
+    /// Like [`Image::from_rgba`] for premultiplied RGBA, which `resvg` and the renderer produce.
+    pub fn from_premultiplied_rgba(width: u32, height: u32, mut pixels: Vec<u8>) -> Option<Self> {
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            let alpha = u16::from(pixel[3]);
+            if alpha != 0 && alpha != 255 {
+                for channel in &mut pixel[..3] {
+                    *channel = u8::try_from((u16::from(*channel) * 255 + alpha / 2) / alpha)
+                        .unwrap_or(u8::MAX);
+                }
+            }
+        }
+        Self::from_rgba(width, height, pixels)
+    }
+
+    /// A unique identity, distinct for every image made in this process.
+    pub const fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Width in pixels.
+    pub const fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Height in pixels.
+    pub const fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// The straight-alpha RGBA bytes, row by row from the top.
+    pub fn pixels(&self) -> &[u8] {
+        &self.pixels
+    }
+
+    /// The RGBA bytes of one pixel, or `None` outside the image.
+    pub fn pixel(&self, x: u32, y: u32) -> Option<[u8; 4]> {
+        if x >= self.width || y >= self.height {
+            return None;
+        }
+        let start =
+            usize::try_from((u64::from(y) * u64::from(self.width) + u64::from(x)) * 4).ok()?;
+        self.pixels.get(start..start + 4)?.try_into().ok()
+    }
+
+    /// The image encoded as an RGBA PNG file.
+    ///
+    /// # Errors
+    /// Forwards the encoder's error, which only an exhausted allocator produces.
+    pub fn encode_png(&self) -> Result<Vec<u8>, png::EncodingError> {
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, self.width, self.height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header()?;
+        writer.write_image_data(&self.pixels)?;
+        writer.finish()?;
+        Ok(bytes)
+    }
+}
+
+impl fmt::Debug for Image {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Image")
+            .field("id", &self.id)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .finish_non_exhaustive()
+    }
+}
 
 /// Largest icon file read from disk, in bytes.
 pub const FILE_LIMIT: u64 = 1_048_576;
@@ -25,7 +127,7 @@ pub fn read_bounded(path: &Path, limit: u64) -> Option<Vec<u8>> {
 }
 
 /// Decodes an SVG or PNG icon file into a square image of 1 to [`MAX_ICON_SIZE`] physical pixels.
-pub fn load_icon(path: &Path, physical_size: u32) -> Option<RenderImage> {
+pub fn load_icon(path: &Path, physical_size: u32) -> Option<Image> {
     if !(1..=MAX_ICON_SIZE).contains(&physical_size) {
         return None;
     }
@@ -33,13 +135,16 @@ pub fn load_icon(path: &Path, physical_size: u32) -> Option<RenderImage> {
     if path.extension().is_some_and(|extension| extension == "svg") {
         svg_image(&bytes, physical_size)
     } else {
-        png_pixels(&bytes, physical_size)
-            .map(|pixels| bgra_image(pixels, physical_size, physical_size))
+        Image::from_rgba(
+            physical_size,
+            physical_size,
+            png_pixels(&bytes, physical_size)?,
+        )
     }
 }
 
 /// Rasterizes SVG bytes into a square of 1 to [`MAX_ICON_SIZE`] pixels, ignoring external references.
-pub fn svg_image(bytes: &[u8], physical_size: u32) -> Option<RenderImage> {
+pub fn svg_image(bytes: &[u8], physical_size: u32) -> Option<Image> {
     if !(1..=MAX_ICON_SIZE).contains(&physical_size)
         || u64::try_from(bytes.len()).ok()? > FILE_LIMIT
     {
@@ -61,14 +166,10 @@ pub fn svg_image(bytes: &[u8], physical_size: u32) -> Option<RenderImage> {
         (size - tree.size().height() * scale) / 2.0,
     );
     resvg::render(&tree, transform, &mut pixmap.as_mut());
-    Some(premultiplied_rgba_image(
-        pixmap.take(),
-        physical_size,
-        physical_size,
-    ))
+    Image::from_premultiplied_rgba(physical_size, physical_size, pixmap.take())
 }
 
-/// Decodes PNG bytes into straight-alpha BGRA fitted into a `physical_size` square.
+/// Decodes PNG bytes into straight-alpha RGBA fitted into a `physical_size` square.
 fn png_pixels(bytes: &[u8], physical_size: u32) -> Option<Vec<u8>> {
     if !(1..=MAX_ICON_SIZE).contains(&physical_size) {
         return None;
@@ -109,32 +210,17 @@ fn png_pixels(bytes: &[u8], physical_size: u32) -> Option<Vec<u8>> {
                 ((y + (size - target_h) / 2) * size + x + (size - target_w) / 2) * 4,
             )
             .ok()?;
-            pixels[target..target + 4].copy_from_slice(&[rgba[2], rgba[1], rgba[0], rgba[3]]);
+            pixels[target..target + 4].copy_from_slice(&rgba);
         }
     }
     Some(pixels)
 }
 
-/// Converts premultiplied RGBA, which `resvg` produces, into a GPUI image.
-pub fn premultiplied_rgba_image(mut pixels: Vec<u8>, width: u32, height: u32) -> RenderImage {
-    for pixel in pixels.as_chunks_mut::<4>().0 {
-        gpui::swap_rgba_pa_to_bgra(pixel);
-    }
-    bgra_image(pixels, width, height)
-}
-
-/// Wraps `width` × `height` straight-alpha BGRA bytes in a one-frame GPUI image.
+/// The generic window icon, drawn until an application icon is available.
 ///
 /// # Panics
-/// Panics if `pixels` does not hold exactly `width * height * 4` bytes, a caller bug.
-pub fn bgra_image(pixels: Vec<u8>, width: u32, height: u32) -> RenderImage {
-    let buffer = image::RgbaImage::from_raw(width, height, pixels)
-        .expect("pixel count matches the image size");
-    RenderImage::new(vec![image::Frame::new(buffer)])
-}
-
-/// The generic window icon, drawn until an application icon is available.
-pub fn fallback_icon() -> Arc<RenderImage> {
+/// Never; the icon's fixed size matches its pixel count.
+pub fn fallback_icon() -> Arc<Image> {
     const SIZE: usize = 26;
     let mut pixels = vec![0; SIZE * SIZE * 4];
     for y in 3..21 {
@@ -144,11 +230,10 @@ pub fn fallback_icon() -> Arc<RenderImage> {
             } else {
                 [230, 230, 230, 255]
             };
-            pixels[(y * SIZE + x) * 4..(y * SIZE + x + 1) * 4]
-                .copy_from_slice(&[rgba[2], rgba[1], rgba[0], rgba[3]]);
+            pixels[(y * SIZE + x) * 4..(y * SIZE + x + 1) * 4].copy_from_slice(&rgba);
         }
     }
-    Arc::new(bgra_image(pixels, 26, 26))
+    Arc::new(Image::from_rgba(26, 26, pixels).expect("fixed icon size"))
 }
 
 #[cfg(test)]
@@ -156,7 +241,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn png_icons_preserve_aspect_and_stay_straight_alpha_bgra() {
+    fn png_icons_preserve_aspect_and_stay_straight_alpha_rgba() {
         let mut bytes = Vec::new();
         {
             let mut encoder = png::Encoder::new(&mut bytes, 2, 1);
@@ -168,10 +253,10 @@ mod tests {
         }
         let pixels = png_pixels(&bytes, 26).expect("decoded png");
         assert_eq!(&pixels[..4], &[0; 4]);
-        assert_eq!(&pixels[6 * 26 * 4..6 * 26 * 4 + 4], &[50, 100, 200, 128]);
+        assert_eq!(&pixels[6 * 26 * 4..6 * 26 * 4 + 4], &[200, 100, 50, 128]);
         assert_eq!(
             &pixels[(6 * 26 + 25) * 4..(6 * 26 + 26) * 4],
-            &[255, 0, 0, 255]
+            &[0, 0, 255, 255]
         );
         assert!(png_pixels(b"invalid image", 26).is_none());
     }
@@ -197,7 +282,29 @@ mod tests {
     #[test]
     fn the_fallback_icon_is_the_expected_size() {
         let image = fallback_icon();
-        let size = image.size(0);
-        assert_eq!((size.width.0, size.height.0), (26, 26));
+        assert_eq!((image.width(), image.height()), (26, 26));
+        assert_eq!(image.pixel(2, 3), Some([45, 140, 215, 255]));
+        assert_eq!(image.pixel(26, 0), None);
+    }
+
+    #[test]
+    fn images_check_their_size_and_unpremultiply() {
+        assert!(Image::from_rgba(2, 2, vec![0; 15]).is_none());
+        assert!(Image::from_rgba(0, 0, Vec::new()).is_none());
+        let image = Image::from_premultiplied_rgba(1, 1, vec![64, 32, 0, 128]).expect("1x1");
+        assert_eq!(image.pixels(), &[128, 64, 0, 128]);
+        let other = Image::from_rgba(1, 1, vec![0; 4]).expect("1x1");
+        assert_ne!(image.id(), other.id());
+    }
+
+    #[test]
+    fn images_encode_as_png() {
+        let image = Image::from_rgba(2, 1, vec![1, 2, 3, 4, 5, 6, 7, 8]).expect("2x1");
+        let bytes = image.encode_png().expect("encoded");
+        let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+        let mut reader = decoder.read_info().expect("png header");
+        let mut raster = vec![0; reader.output_buffer_size().expect("buffer size")];
+        reader.next_frame(&mut raster).expect("png frame");
+        assert_eq!(raster, image.pixels());
     }
 }

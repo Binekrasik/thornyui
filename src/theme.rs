@@ -2,8 +2,8 @@
 //!
 //! [`Theme::new`] turns the user's appearance preferences into concrete values. It performs no
 //! I/O, and comparing two themes compares what they draw.
+use crate::color::{Rgba, rgba};
 use crate::text::Direction;
-use gpui::{Rgba, rgba};
 
 /// How strongly panels tint the blurred backdrop.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
