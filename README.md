@@ -34,10 +34,10 @@ offscreen and writes the result to `out.png`.
 
 The `thornyui-app` crate in [`app/`](app) builds windowed Wayland applications
 on top of this library. An application implements `App`: its state, the
-messages that change it, and a `view` that builds widgets from the state.
-`thornyui_app::run` opens the window with winit, routes pointer and keyboard
-input to the widgets, passes their messages to `App::update`, and redraws with
-`Renderer` when something changes.
+messages that change it, and a `view` that builds each window's widgets from
+the state. `thornyui_app::run` connects to the compositor, opens the first
+window, routes pointer and keyboard input to the widgets, passes their messages
+to `App::update`, and redraws with `Renderer` when something changes.
 
 ```toml
 [dependencies]
@@ -51,6 +51,47 @@ released over the button it started on. Text fields edit by grapheme or, with
 Control, by word, and accept input method text.
 
 `cargo run -p thornyui-app --example counter` opens a small example window.
+
+### Windows
+
+An application can open any number of windows. Each has a `WindowId`; the
+first is `WindowId::MAIN`, and `AppContext::open` opens more from `App::start`
+or `App::update`. It takes one of:
+
+- `ToplevelSettings`: an ordinary window with a size, size limits, an app ID,
+  whether it can be resized, and optionally a parent, which makes it a
+  dialog. A window that cannot be resized asks the compositor to keep its
+  size by giving it equal minimum and maximum sizes.
+- `PopupSettings`: a menu or tooltip next to an area of another window.
+  `AppContext::bounds` finds where a named widget sits, and
+  `PopupPlacement::below` and `above` place the popup next to it. The placement
+  also sets the anchor, gravity, offset and how the compositor may slide, flip
+  or resize a popup that does not fit. Grabbing popups close on Escape and on
+  clicks outside them, and a popup can open popups of its own.
+- `LayerSettings`: a surface on the wlr layer shell, such as a panel, dock,
+  overlay or wallpaper. It sets the layer, the anchored edges, the size, the
+  exclusive zone that other windows keep clear of, margins, keyboard
+  interactivity, the namespace and the output. `LayerSettings::bar` makes a
+  panel along one edge.
+
+`App::view`, `App::title`, `App::icon`, `App::theme` and `App::decorations`
+take the window's id, so each window has its own widgets, title, icon and
+colors while all of them share the application's state. `App::icon` returns
+an `Icon`: a theme icon name, images, or both, which the runtime sends through
+`xdg-toplevel-icon` whenever it changes. `App::event` reports each window's
+size, popup position, scale, focus, state and closing, and
+`App::close_requested` can keep a window open.
+
+`AppContext::window_action` changes a window: it maximizes, minimizes or
+fullscreens a toplevel, changes its size limits or whether it can be resized,
+moves or resizes a popup,
+and moves a layer surface to another layer or edge or changes its size,
+exclusive zone, margins or keyboard interactivity. `AppContext::close` closes
+a window and its popups, and `run` returns when the last window closes or the
+application calls `AppContext::exit`.
+
+`cargo run -p thornyui-app --example windows` opens documents with their own
+titles, icons and accents, a popup menu, an about dialog and a panel.
 
 ### Title bars
 
@@ -90,20 +131,42 @@ Run `cargo test --workspace --locked` to test both crates, and
 need a graphics adapter. Mesa's lavapipe is enough on machines without a GPU:
 run the tests with `WGPU_ADAPTER_NAME=llvmpipe` to select it.
 
-When `cage` is installed, `thornyui-app`'s `cage` test starts it on wlroots'
-headless backend and runs a window inside it. A second Wayland client then
-plays the user. It moves and clicks a virtual pointer, types on a virtual
-keyboard, changes the output's scale and mode, and closes the window through
-the foreign toplevel protocol. The test checks the app's reports at each step,
-and checks pixels in screenshots when `grim` is installed. It runs once with
-compositor-drawn decorations and once with client-drawn ones. The second run
-exercises the title bar: hovering and pressing its buttons, dragging, double
-and right clicks, a custom bar with its own button, frameless and fullscreen
-windows, title changes, and scale 2.
+`thornyui-app`'s `cage` test starts the cage compositor on wlroots' headless
+backend and runs an app inside it. A second Wayland client then plays the
+user. It moves and clicks a virtual pointer, types on a virtual keyboard,
+changes the output's scale and mode, and reads and closes windows through the
+foreign toplevel protocol. The test checks the app's reports at each step, and
+checks pixels in screenshots when `grim` is installed. It runs four sessions:
 
+- Compositor-drawn decorations: widgets, keyboard focus, text editing, scale 2
+  and a new output mode.
+- Client-drawn decorations: hovering and pressing the title bar's buttons,
+  dragging, double and right clicks, a custom bar with its own button,
+  frameless and fullscreen windows, title changes, and scale 2.
+- Several windows: a menu below its button, a submenu, Escape and clicks
+  outside closing menus, a menu that moves, a second window with its own
+  title, theme and widgets, a dialog that cannot be resized and whose title
+  bar leaves out the maximize button, and the app outliving its main window.
+- Layer surfaces and icons: a panel that reserves space, moves to the other
+  edge and grows, a menu that opens from the panel, a transparent overlay
+  that takes the keyboard, and window icons that change.
+
+Stock cage has no layer shell or window icons, so the last session needs the
+patched cage that `app/tests/cage/build.sh` builds into
+`target/thornyui-cage/cage`. The script downloads cage 0.3.1 and applies
+[`thornyui-cage.patch`](app/tests/cage/thornyui-cage.patch), which adds both
+protocols, sends title changes to other clients, and reports layer geometry,
+focus, icons and toplevel size limits on stderr for the test. It needs meson, ninja, a C compiler
+and the wlroots 0.20 development files, which it downloads on Fedora if they
+are missing. The test uses that cage when it exists, then `cage` on `PATH`,
+and skips the last session on a cage without the layer shell.
+
+- `THORNYUI_CAGE=<path>` picks the cage binary.
 - `THORNYUI_CAGE_RENDERER=gles2` runs cage on the GPU instead of `pixman`.
 - `THORNYUI_CAGE_SHOTS=<dir>` keeps the screenshots.
 - `THORNYUI_SKIP_CAGE=1` skips the test.
+- `cargo test -p thornyui-app --test cage -- windows` runs only the sessions
+  whose names contain `windows`.
 
 The library is MIT-licensed. Instrument Sans is distributed under the
 [SIL Open Font License](assets/fonts/OFL.txt).

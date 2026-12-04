@@ -4,7 +4,7 @@
 //! cargo run -p thornyui-app --example counter
 //! ```
 use thornyui_app::{
-    App, AppContext, AppEvent, Element, Key, Settings, Size, hstack, vstack,
+    App, AppContext, AppEvent, Element, Key, Size, ToplevelSettings, WindowId, hstack, vstack,
     widgets::{button, spacer, text, text_input},
 };
 
@@ -36,7 +36,7 @@ impl App for Counter {
         }
     }
 
-    fn view(&self) -> Element<Message> {
+    fn view(&self, _window: WindowId) -> Element<Message> {
         let greeting = if self.name.is_empty() {
             String::from("Hello!")
         } else {
@@ -59,14 +59,14 @@ impl App for Counter {
         .into()
     }
 
-    fn event(&self, event: &AppEvent) -> Option<Message> {
+    fn event(&self, _window: WindowId, event: &AppEvent) -> Option<Message> {
         match event {
             AppEvent::Key(key) if key.key == Key::Escape => Some(Message::Quit),
             _ => None,
         }
     }
 
-    fn title(&self) -> String {
+    fn title(&self, _window: WindowId) -> String {
         format!("Counter: {}", self.count)
     }
 }
@@ -74,11 +74,11 @@ impl App for Counter {
 fn main() -> Result<(), thornyui_app::Error> {
     thornyui_app::run(
         Counter::default(),
-        Settings {
+        ToplevelSettings {
             size: Size::new(480.0, 320.0),
             min_size: Some(Size::new(320.0, 240.0)),
             app_id: Some(String::from("dev.thornyos.Counter")),
-            ..Settings::default()
+            ..ToplevelSettings::default()
         },
     )
 }

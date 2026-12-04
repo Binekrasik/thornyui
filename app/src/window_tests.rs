@@ -831,6 +831,30 @@ fn the_title_bar_draws_its_state() {
 }
 
 #[test]
+fn a_hidden_maximize_button_draws_nothing() {
+    let mut window = notes();
+    window.set_window(|state| state.resizable = false);
+    let frame = render(&mut window);
+    let minimize = window.bounds("title-bar.minimize");
+    let close_button = window.bounds("title-bar.close");
+    assert!(close(minimize.right(), close_button.x));
+    // The minimize and close glyphs sit in the middle of their buttons, well clear of the seam
+    // where the hidden maximize button collapsed. The window's outline runs along the top.
+    let seam = Bounds::new(
+        minimize.right() - 8.0,
+        minimize.y + 4.0,
+        16.0,
+        minimize.height - 8.0,
+    );
+    let fill = brightness(pixel_at(&frame, minimize.right(), minimize.y + 6.0));
+    assert!(
+        brightest(&frame, seam) <= fill + 10,
+        "no glyph between minimize and close: {} over a fill of {fill}",
+        brightest(&frame, seam)
+    );
+}
+
+#[test]
 fn a_click_right_after_a_drag_is_not_a_double_click() {
     let mut window = notes();
     window.move_to(200.0, 16.0);

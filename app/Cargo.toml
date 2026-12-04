@@ -4,14 +4,18 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
-description = "Windows, layout, input and widgets for ThornyUI applications on Wayland"
+description = "Windows, popups, layer surfaces, layout, input and widgets for ThornyUI applications on Wayland"
 
 [dependencies]
 log = "0.4"
 pollster = "1"
 thornyui = { path = ".." }
 unicode-segmentation = "1.12"
-winit = { version = "=0.30.13", default-features = false, features = ["wayland", "wayland-dlopen", "rwh_06"] }
+raw-window-handle = "0.6"
+smithay-client-toolkit = { version = "0.20", default-features = false, features = ["calloop", "xkbcommon"] }
+wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 
 [dev-dependencies]
 png = "0.18"

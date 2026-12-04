@@ -21,6 +21,7 @@
 //!   from a custom widget or from [`App::update`](crate::App::update).
 use crate::{
     event::{Cursor, Event, PointerButton},
+    settings::{Anchor, KeyboardInteractivity, Layer, Margin, PopupPlacement, WindowKind},
     ui::{Element, EventCx, LayoutCx, PaintCx, Size, Status, Widget},
 };
 use thornyui::{Bounds, Quad, Rgba};
@@ -40,7 +41,10 @@ pub const RESIZE_BORDER: f32 = 4.0;
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq)]
 pub struct WindowState {
-    /// The window title, as [`App::title`](crate::App::title) returns it.
+    /// What kind of surface the window is.
+    pub kind: WindowKind,
+    /// The window title, as [`App::title`](crate::App::title) returns it. Only toplevels have
+    /// one.
     pub title: String,
     /// Whether the window has keyboard focus.
     pub focused: bool,
@@ -48,7 +52,9 @@ pub struct WindowState {
     pub maximized: bool,
     /// Whether the window covers its whole output.
     pub fullscreen: bool,
-    /// Whether the user may resize the window, from [`Settings`](crate::Settings).
+    /// Whether the user may resize the window, from
+    /// [`ToplevelSettings`](crate::ToplevelSettings) or
+    /// [`WindowAction::SetResizable`]. Popups and layer surfaces never resize interactively.
     pub resizable: bool,
     /// Whether the compositor insists on drawing decorations even though the application asked
     /// to draw its own. Some compositors always decorate windows; an application that draws its
@@ -59,6 +65,7 @@ pub struct WindowState {
 impl Default for WindowState {
     fn default() -> Self {
         Self {
+            kind: WindowKind::Toplevel,
             title: String::new(),
             focused: false,
             maximized: false,
@@ -73,6 +80,15 @@ impl WindowState {
     /// Whether the window floats freely, so its edges can resize it.
     pub const fn is_floating(&self) -> bool {
         !self.maximized && !self.fullscreen
+    }
+
+    /// The default state of a window of `kind`.
+    pub fn new(kind: WindowKind) -> Self {
+        Self {
+            kind,
+            resizable: kind == WindowKind::Toplevel,
+            ..Self::default()
+        }
     }
 }
 
@@ -111,10 +127,11 @@ impl ResizeEdge {
     ];
 }
 
-/// A request to the window system about the window.
+/// A request to the window system about a window.
 ///
 /// The compositor decides whether to honor each one. A kiosk compositor may refuse to move,
-/// minimize or restore a window, for example.
+/// minimize or restore a window, for example. Requests that do not apply to a window's kind,
+/// such as maximizing a popup, are ignored with a warning in the log.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum WindowAction {
     /// Starts moving the window with the pointer. Send it while a pointer button is held.
@@ -142,6 +159,33 @@ pub enum WindowAction {
     /// Asks to close the window. [`App::close_requested`](crate::App::close_requested) decides,
     /// as it does when the compositor asks.
     Close,
+    /// Lets the user resize a toplevel, or fixes it at its current size. A toplevel that cannot
+    /// be resized asks the compositor to keep its size, keeps it where the compositor suggests
+    /// another unless the window is maximized, fullscreen or tiled, and its title bar shows no
+    /// maximize button or resize borders.
+    SetResizable(bool),
+    /// Sets a toplevel's smallest logical size, or removes the limit. It takes effect while the
+    /// window can be resized.
+    SetMinSize(Option<Size>),
+    /// Sets a toplevel's largest logical size, or removes the limit. It takes effect while the
+    /// window can be resized.
+    SetMaxSize(Option<Size>),
+    /// Asks for a new logical size: the size a floating toplevel takes when the compositor lets
+    /// it choose, a layer surface's size (zero stretches along anchored axes) or a popup's
+    /// size.
+    SetSize(Size),
+    /// Moves a layer surface to another stacking layer.
+    SetLayer(Layer),
+    /// Anchors a layer surface to other output edges.
+    SetAnchor(Anchor),
+    /// Changes the band a layer surface keeps clear of ordinary windows.
+    SetExclusiveZone(i32),
+    /// Changes a layer surface's distances from the output's edges.
+    SetMargin(Margin),
+    /// Changes whether a layer surface takes keyboard input.
+    SetKeyboardInteractivity(KeyboardInteractivity),
+    /// Moves a popup to a new placement relative to its parent.
+    Reposition(PopupPlacement),
 }
 
 enum Kind<M> {
@@ -157,9 +201,9 @@ pub struct Decorations<M> {
 }
 
 impl<M: 'static> Decorations<M> {
-    /// The compositor draws the title bar and borders. On compositors that cannot, the window
-    /// gets winit's plain fallback frame, so prefer [`Decorations::adaptive`] unless the
-    /// application knows its compositor.
+    /// The compositor draws the title bar and borders. Compositors without server-side
+    /// decorations draw none, so prefer [`Decorations::adaptive`] unless the application knows
+    /// its compositor.
     pub const fn compositor() -> Self {
         Self {
             kind: Kind::Compositor,

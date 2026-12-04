@@ -1,12 +1,15 @@
 //! Windows, layout, input and widgets for ThornyUI applications on Wayland.
 //!
 //! An application implements [`App`]: its state, the messages that change it, and a `view` that
-//! builds the window's widgets from the state. [`run`] opens the window, routes pointer and
-//! keyboard input to the widgets, feeds their messages to [`App::update`] and redraws with
+//! builds each window's widgets from the state. [`run`] opens the first window, routes pointer
+//! and keyboard input to the widgets, feeds their messages to [`App::update`] and redraws with
 //! ThornyUI's wgpu renderer when something changes.
 //!
 //! ```no_run
-//! use thornyui_app::{App, AppContext, Element, Settings, hstack, vstack, widgets::{button, text}};
+//! use thornyui_app::{
+//!     App, AppContext, Element, ToplevelSettings, WindowId, hstack, vstack,
+//!     widgets::{button, text},
+//! };
 //!
 //! #[derive(Default)]
 //! struct Counter(i32);
@@ -24,7 +27,7 @@
 //!         }
 //!     }
 //!
-//!     fn view(&self) -> Element<Message> {
+//!     fn view(&self, _window: WindowId) -> Element<Message> {
 //!         vstack![
 //!             text(format!("Count: {}", self.0)).size(20.0),
 //!             hstack![
@@ -38,9 +41,32 @@
 //! }
 //!
 //! fn main() -> Result<(), thornyui_app::Error> {
-//!     thornyui_app::run(Counter::default(), Settings::default())
+//!     thornyui_app::run(Counter::default(), ToplevelSettings::default())
 //! }
 //! ```
+//!
+//! # Windows
+//!
+//! An application can have any number of windows, each identified by a [`WindowId`]. The first
+//! is [`WindowId::MAIN`]; [`AppContext::open`] opens more from [`App::start`] or
+//! [`App::update`]:
+//!
+//! - [`ToplevelSettings`]: an ordinary window, optionally the dialog of another one.
+//! - [`PopupSettings`]: a menu or tooltip placed next to an area of another window, usually a
+//!   widget found with [`AppContext::bounds`]. Grabbing popups close on Escape and on clicks
+//!   outside them; submenus are popups of popups.
+//! - [`LayerSettings`]: a panel, dock, overlay or wallpaper on the wlr layer shell, anchored to
+//!   output edges and optionally reserving space that other windows keep clear of.
+//!
+//! [`App::view`], [`App::title`], [`App::icon`], [`App::theme`] and [`App::decorations`] take the
+//! window's id, so each window shows its own widgets, title, icon and colors, while all of them
+//! share the application's state. [`App::event`] reports what happens to each window, and
+//! [`AppContext::window_action`] asks the compositor to change one: maximize or fullscreen a
+//! toplevel, move a popup, or move a layer surface to another edge or layer.
+//! [`AppContext::close`] closes a window and its popups, and the runtime returns once the last
+//! window closes.
+//!
+//! # Decorations
 //!
 //! The application also decides how each window is decorated. By default it draws its own
 //! title bar with the window title and minimize, maximize and close buttons; [`App::decorations`]
@@ -52,6 +78,7 @@
 mod app;
 pub mod event;
 mod runtime;
+pub mod settings;
 mod ui;
 pub mod widgets;
 pub mod window;
@@ -61,9 +88,13 @@ mod tests;
 #[cfg(test)]
 mod window_tests;
 
-pub use app::{App, AppContext, AppEvent, Settings};
+pub use app::{App, AppContext, AppEvent};
 pub use event::{Cursor, Event, Input, Key, KeyEvent, Modifiers, PointerButton};
 pub use runtime::{Error, run};
+pub use settings::{
+    Anchor, Icon, KeyboardInteractivity, Layer, LayerSettings, Margin, PopupConstraints, PopupEdge,
+    PopupPlacement, PopupSettings, ToplevelSettings, WindowId, WindowKind, WindowSettings,
+};
 pub use thornyui;
 pub use ui::{
     Axis, Element, EventCx, LayoutCx, MULTI_CLICK_DISTANCE, MULTI_CLICK_INTERVAL, PaintCx, Size,

@@ -1,0 +1,360 @@
+//! The GPU side: one wgpu device shared by every window, and a wgpu surface per window.
+//!
+//! wgpu draws to a Wayland surface through raw pointers to the display and the `wl_surface`,
+//! which is the only unsafe code in the crate. The runtime keeps both alive for as long as wgpu
+//! uses them: the connection outlives the instance, and each window drops its [`Target`] before
+//! its `wl_surface`.
+#![expect(
+    unsafe_code,
+    reason = "wgpu takes Wayland surfaces as raw display and surface pointers"
+)]
+use super::Error;
+use raw_window_handle::{
+    DisplayHandle, HandleError, HasDisplayHandle, RawDisplayHandle, RawWindowHandle,
+    WaylandDisplayHandle, WaylandWindowHandle,
+};
+use std::{collections::HashMap, ffi::c_void, ptr::NonNull};
+use thornyui::{Renderer, Rgba, Scene, wgpu};
+use wayland_client::{Connection, Proxy, protocol::wl_surface::WlSurface};
+
+/// The Wayland display as wgpu's instance sees it. Holding the connection keeps the display
+/// alive for as long as the instance.
+#[derive(Debug)]
+struct Display {
+    connection: Connection,
+}
+
+impl Display {
+    fn raw(&self) -> Option<RawDisplayHandle> {
+        let display = NonNull::new(self.connection.backend().display_ptr().cast::<c_void>())?;
+        Some(RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
+            display,
+        )))
+    }
+}
+
+impl HasDisplayHandle for Display {
+    fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
+        let raw = self.raw().ok_or(HandleError::Unavailable)?;
+        // SAFETY: the display stays connected while `self.connection` exists, which is at least
+        // as long as the returned borrow of `self`.
+        Ok(unsafe { DisplayHandle::borrow_raw(raw) })
+    }
+}
+
+/// The device and everything made from it, created with the first window's surface.
+struct Device {
+    renderers: HashMap<wgpu::TextureFormat, Renderer>,
+    logical: wgpu::Device,
+    queue: wgpu::Queue,
+    adapter: wgpu::Adapter,
+}
+
+pub(super) struct Gpu {
+    device: Option<Device>,
+    display: Option<RawDisplayHandle>,
+    instance: wgpu::Instance,
+}
+
+/// What [`Gpu::present`] did with a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Presented {
+    /// The frame went to the compositor.
+    Yes,
+    /// The surface was busy or out of date; try again soon.
+    Retry,
+    /// The frame could not be drawn and trying again will not help.
+    No,
+}
+
+/// A window's wgpu surface and its configuration.
+pub(super) struct Target {
+    surface: wgpu::Surface<'static>,
+    window: RawWindowHandle,
+    config: wgpu::SurfaceConfiguration,
+    configured: bool,
+}
+
+impl Target {
+    pub(super) const fn size(&self) -> (u32, u32) {
+        (self.config.width, self.config.height)
+    }
+}
+
+impl Gpu {
+    pub(super) fn new(connection: &Connection) -> Self {
+        let display = Display {
+            connection: connection.clone(),
+        };
+        let raw = display.raw();
+        let instance = wgpu::Instance::new(
+            wgpu::InstanceDescriptor::new_with_display_handle_from_env(Box::new(display)),
+        );
+        Self {
+            device: None,
+            display: raw,
+            instance,
+        }
+    }
+
+    /// Creates a wgpu surface for `surface`, sized `width` × `height` physical pixels.
+    ///
+    /// The first surface also picks the adapter and creates the device.
+    ///
+    /// # Safety contract
+    /// The caller drops the target before destroying `surface`.
+    pub(super) fn create_target(
+        &mut self,
+        surface: &WlSurface,
+        transparent: bool,
+        (width, height): (u32, u32),
+    ) -> Result<Target, Error> {
+        let pointer =
+            NonNull::new(surface.id().as_ptr().cast::<c_void>()).ok_or(Error::NoSurfaceFormat)?;
+        let window = RawWindowHandle::Wayland(WaylandWindowHandle::new(pointer));
+        let wgpu_surface = self.surface(window)?;
+        if self.device.is_none() {
+            self.device = Some(Self::open_device(&self.instance, &wgpu_surface)?);
+        }
+        let Some(device) = self.device.as_mut() else {
+            return Err(Error::NoSurfaceFormat);
+        };
+        let capabilities = wgpu_surface.get_capabilities(&device.adapter);
+        let format = surface_format(&capabilities.formats).ok_or(Error::NoSurfaceFormat)?;
+        let present_mode = if capabilities
+            .present_modes
+            .contains(&wgpu::PresentMode::Mailbox)
+        {
+            wgpu::PresentMode::Mailbox
+        } else {
+            wgpu::PresentMode::Fifo
+        };
+        let alpha_mode = alpha_mode(&capabilities.alpha_modes, transparent);
+        let info = device.adapter.get_info();
+        log::info!(
+            "drawing with {} ({:?}), {format:?}, {present_mode:?}, {alpha_mode:?}",
+            info.name,
+            info.backend
+        );
+        device
+            .renderers
+            .entry(format)
+            .or_insert_with(|| Renderer::new(&device.logical, format));
+        let mut target = Target {
+            surface: wgpu_surface,
+            window,
+            config: wgpu::SurfaceConfiguration {
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                format,
+                width: width.max(1),
+                height: height.max(1),
+                present_mode,
+                desired_maximum_frame_latency: 2,
+                alpha_mode,
+                view_formats: Vec::new(),
+                color_space: wgpu::SurfaceColorSpace::Auto,
+            },
+            configured: false,
+        };
+        self.resize(&mut target, (width, height));
+        Ok(target)
+    }
+
+    fn surface(&self, window: RawWindowHandle) -> Result<wgpu::Surface<'static>, Error> {
+        // SAFETY: the display outlives the instance (see `Display`), and the runtime drops every
+        // `Target`, which owns this surface, before destroying its `wl_surface`.
+        unsafe {
+            self.instance
+                .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+                    raw_display_handle: self.display,
+                    raw_window_handle: window,
+                })
+        }
+        .map_err(Error::Surface)
+    }
+
+    fn open_device(
+        instance: &wgpu::Instance,
+        surface: &wgpu::Surface<'_>,
+    ) -> Result<Device, Error> {
+        let adapter = pollster::block_on(wgpu::util::initialize_adapter_from_env_or_default(
+            instance,
+            Some(surface),
+        ))
+        .map_err(Error::Adapter)?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("thornyui windows"),
+            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+            ..wgpu::DeviceDescriptor::default()
+        }))
+        .map_err(Error::Device)?;
+        device.set_device_lost_callback(|reason, message| {
+            log::error!("graphics device lost ({reason:?}): {message}");
+        });
+        Ok(Device {
+            renderers: HashMap::new(),
+            logical: device,
+            queue,
+            adapter,
+        })
+    }
+
+    /// Matches `target` to a physical size. A zero size leaves it unconfigured.
+    pub(super) fn resize(&self, target: &mut Target, (width, height): (u32, u32)) {
+        let Some(device) = &self.device else {
+            return;
+        };
+        if width == 0 || height == 0 {
+            target.configured = false;
+            return;
+        }
+        if target.configured && target.config.width == width && target.config.height == height {
+            return;
+        }
+        target.config.width = width;
+        target.config.height = height;
+        target.surface.configure(&device.logical, &target.config);
+        target.configured = true;
+    }
+
+    fn recreate(&self, target: &mut Target) {
+        let Some(device) = &self.device else {
+            return;
+        };
+        match self.surface(target.window) {
+            Ok(surface) => {
+                target.surface = surface;
+                target.surface.configure(&device.logical, &target.config);
+                target.configured = true;
+            }
+            Err(error) => log::error!("could not recreate a window surface: {error}"),
+        }
+    }
+
+    /// Draws `scene` into `target` over `clear` and presents it.
+    pub(super) fn present(&mut self, target: &mut Target, scene: &Scene, clear: Rgba) -> Presented {
+        if !target.configured {
+            return Presented::No;
+        }
+        let Some(device) = &self.device else {
+            return Presented::No;
+        };
+        let (frame, suboptimal) = match target.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(frame) => (frame, false),
+            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => (frame, true),
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                return Presented::Retry;
+            }
+            wgpu::CurrentSurfaceTexture::Outdated => {
+                target.surface.configure(&device.logical, &target.config);
+                return Presented::Retry;
+            }
+            wgpu::CurrentSurfaceTexture::Lost => {
+                self.recreate(target);
+                return Presented::Retry;
+            }
+            wgpu::CurrentSurfaceTexture::Validation => {
+                log::error!("a window surface rejected the frame");
+                return Presented::No;
+            }
+        };
+        let Some(device) = self.device.as_mut() else {
+            return Presented::No;
+        };
+        let Some(renderer) = device.renderers.get_mut(&target.config.format) else {
+            return Presented::No;
+        };
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        renderer.render(
+            &device.logical,
+            &device.queue,
+            &view,
+            target.config.width,
+            target.config.height,
+            scene,
+            Some(clear),
+        );
+        device.queue.present(frame);
+        if suboptimal {
+            target.surface.configure(&device.logical, &target.config);
+        }
+        Presented::Yes
+    }
+}
+
+/// The format to draw windows in: 8-bit sRGB-encoded color, as the renderer blends.
+///
+/// Surfaces may list float formats first, but wgpu presents `Rgba16Float` as linear extended
+/// sRGB, which would brighten every color on a color-managed compositor.
+pub(super) fn surface_format(formats: &[wgpu::TextureFormat]) -> Option<wgpu::TextureFormat> {
+    use wgpu::TextureFormat::{Bgra8Unorm, Bgra8UnormSrgb, Rgba8Unorm, Rgba8UnormSrgb};
+    [Bgra8Unorm, Rgba8Unorm, Bgra8UnormSrgb, Rgba8UnormSrgb]
+        .into_iter()
+        .find(|format| formats.contains(format))
+        .or_else(|| formats.first().copied())
+}
+
+/// How the compositor treats the alpha channel: ignored for opaque windows, premultiplied (as the
+/// renderer blends) for transparent ones.
+pub(super) fn alpha_mode(
+    modes: &[wgpu::CompositeAlphaMode],
+    transparent: bool,
+) -> wgpu::CompositeAlphaMode {
+    use wgpu::CompositeAlphaMode::{Auto, Inherit, Opaque, PostMultiplied, PreMultiplied};
+    let preferred: &[wgpu::CompositeAlphaMode] = if transparent {
+        &[PreMultiplied, Inherit, PostMultiplied, Opaque]
+    } else {
+        &[Opaque, Inherit, PreMultiplied]
+    };
+    preferred
+        .iter()
+        .copied()
+        .find(|mode| modes.contains(mode))
+        .or_else(|| modes.first().copied())
+        .unwrap_or(Auto)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{alpha_mode, surface_format};
+    use thornyui::wgpu::{CompositeAlphaMode, TextureFormat};
+
+    #[test]
+    fn eight_bit_formats_win_over_float_and_srgb_ones() {
+        let offered = [
+            TextureFormat::Rgba16Float,
+            TextureFormat::Bgra8UnormSrgb,
+            TextureFormat::Rgba8Unorm,
+        ];
+        assert_eq!(surface_format(&offered), Some(TextureFormat::Rgba8Unorm));
+        assert_eq!(
+            surface_format(&[TextureFormat::Rgba16Float, TextureFormat::Bgra8UnormSrgb]),
+            Some(TextureFormat::Bgra8UnormSrgb)
+        );
+        assert_eq!(
+            surface_format(&[TextureFormat::Rgb10a2Unorm]),
+            Some(TextureFormat::Rgb10a2Unorm)
+        );
+        assert_eq!(surface_format(&[]), None);
+    }
+
+    #[test]
+    fn transparent_windows_prefer_premultiplied_alpha() {
+        let offered = [
+            CompositeAlphaMode::Opaque,
+            CompositeAlphaMode::PreMultiplied,
+        ];
+        assert_eq!(
+            alpha_mode(&offered, true),
+            CompositeAlphaMode::PreMultiplied
+        );
+        assert_eq!(alpha_mode(&offered, false), CompositeAlphaMode::Opaque);
+        assert_eq!(
+            alpha_mode(&[CompositeAlphaMode::Opaque], true),
+            CompositeAlphaMode::Opaque
+        );
+        assert_eq!(alpha_mode(&[], true), CompositeAlphaMode::Auto);
+    }
+}

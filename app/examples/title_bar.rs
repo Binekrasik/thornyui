@@ -5,7 +5,8 @@
 //! cargo run -p thornyui-app --example title_bar
 //! ```
 use thornyui_app::{
-    App, AppContext, Decorations, Element, Settings, Size, WindowAction, WindowState, hstack,
+    App, AppContext, Decorations, Element, Size, ToplevelSettings, WindowAction, WindowId,
+    WindowState, hstack,
     thornyui::rgba,
     vstack,
     widgets::{
@@ -60,13 +61,13 @@ impl App for Gallery {
             Message::Query(query) => self.query = query,
             Message::Fullscreen => {
                 self.fullscreen = !self.fullscreen;
-                cx.window_action(WindowAction::Fullscreen(self.fullscreen));
+                cx.window_action(WindowId::MAIN, WindowAction::Fullscreen(self.fullscreen));
             }
-            Message::Window(action) => cx.window_action(action),
+            Message::Window(action) => cx.window_action(WindowId::MAIN, action),
         }
     }
 
-    fn view(&self) -> Element<Message> {
+    fn view(&self, _window: WindowId) -> Element<Message> {
         let styles = Style::ALL.into_iter().map(|(style, label)| {
             let choice = button(label).on_press(Message::Style(style));
             if style == self.style {
@@ -96,11 +97,11 @@ impl App for Gallery {
         content.into()
     }
 
-    fn title(&self) -> String {
+    fn title(&self, _window: WindowId) -> String {
         String::from("Title bars")
     }
 
-    fn decorations(&self, window: &WindowState) -> Decorations<Message> {
+    fn decorations(&self, _window: WindowId, window: &WindowState) -> Decorations<Message> {
         match self.style {
             Style::Standard => Decorations::adaptive(window, title_bar()),
             Style::Search => Decorations::adaptive(
@@ -136,11 +137,11 @@ impl App for Gallery {
 fn main() -> Result<(), thornyui_app::Error> {
     thornyui_app::run(
         Gallery::default(),
-        Settings {
+        ToplevelSettings {
             size: Size::new(760.0, 360.0),
             min_size: Some(Size::new(420.0, 240.0)),
             app_id: Some(String::from("dev.thornyos.TitleBars")),
-            ..Settings::default()
+            ..ToplevelSettings::default()
         },
     )
 }

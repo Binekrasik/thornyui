@@ -105,6 +105,11 @@ impl<M> Widget<M> for WindowButton {
     fn paint(&self, cx: &mut PaintCx<'_>) {
         let theme = cx.theme();
         let bounds = cx.bounds();
+        if bounds.width <= 0.0 || bounds.height <= 0.0 {
+            // A title bar collapses the buttons it hides, such as maximize in a window that
+            // cannot be resized.
+            return;
+        }
         let window = cx.window();
         let enabled = self.control != WindowControl::Maximize || window.resizable;
         let state = cx.control_state();
