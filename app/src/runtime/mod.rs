@@ -517,7 +517,6 @@ impl<A: App> State<A> {
             frame_requested_at: None,
             dirty: true,
             cursor: Cursor::Default,
-            named: Vec::new(),
             logged_named: Vec::new(),
             position: None,
         };
@@ -828,7 +827,6 @@ impl<A: App> State<A> {
         for (&id, window) in &mut self.windows {
             window.ui.layout(&mut self.text);
             let named = window.ui.named();
-            window.named.clone_from(&named);
             if !named.is_empty() {
                 map.insert(id, named);
             }
@@ -1852,12 +1850,17 @@ fn apply_scale<M>(window: &mut Window<M>, source: Option<(u32, u32)>) -> bool {
     wanted != current
 }
 
-/// Updates `window.named` immediately for `AppContext::bounds` and writes automation log lines
-/// once scroll/bounce animations have settled.
+/// Writes where the window's named elements sit to the automation log when that changed and
+/// scrolling and bouncing have settled. Without a logger for that target, it does nothing, so
+/// applications that do not log skip the walk over the tree.
 fn log_named<M>(id: WindowId, window: &mut Window<M>) {
+    if window.ui.is_animating()
+        || !log::log_enabled!(target: "thornyui_app::automation", log::Level::Debug)
+    {
+        return;
+    }
     let named = window.ui.named();
-    window.named.clone_from(&named);
-    if window.ui.is_animating() || named == window.logged_named {
+    if named == window.logged_named {
         return;
     }
     log::debug!(target: "thornyui_app::automation", "window {id} layout");

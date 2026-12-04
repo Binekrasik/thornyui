@@ -160,7 +160,6 @@ pub(super) struct Window<M> {
     /// send the next size.
     pub(super) respond: bool,
     pub(super) cursor: Cursor,
-    pub(super) named: Vec<(String, Bounds)>,
     /// The last named bounds written to the automation log (emitted once animations settle).
     pub(super) logged_named: Vec<(String, Bounds)>,
     /// A popup's position relative to its parent, as last configured.
