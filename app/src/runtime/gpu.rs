@@ -53,7 +53,11 @@ struct Device {
 pub(super) struct Gpu {
     device: Option<Device>,
     display: Option<RawDisplayHandle>,
+    connection: Connection,
     instance: wgpu::Instance,
+    /// Whether the first window may switch the instance to OpenGL ES, which happens only when
+    /// the environment chooses neither a backend nor an adapter.
+    gl_fallback: bool,
 }
 
 /// What [`Gpu::present`] did with a frame.
@@ -97,18 +101,27 @@ impl Target {
 }
 
 impl Gpu {
+    /// Starts wgpu on the primary backends (Vulkan on Linux), unless `WGPU_BACKEND` or
+    /// `WGPU_ADAPTER_NAME` chooses, in which case every backend the environment allows is open.
+    /// Validation layers stay off unless `WGPU_VALIDATION` asks for them, even in debug builds,
+    /// because they cost memory and time on every call.
     pub(super) fn new(connection: &Connection) -> Self {
-        let display = Display {
-            connection: connection.clone(),
+        let chosen = std::env::var_os("WGPU_BACKEND").is_some()
+            || std::env::var_os("WGPU_ADAPTER_NAME").is_some();
+        let backends = if chosen {
+            wgpu::Backends::all()
+        } else {
+            wgpu::Backends::PRIMARY
         };
-        let raw = display.raw();
-        let instance = wgpu::Instance::new(
-            wgpu::InstanceDescriptor::new_with_display_handle_from_env(Box::new(display)),
-        );
         Self {
             device: None,
-            display: raw,
-            instance,
+            display: Display {
+                connection: connection.clone(),
+            }
+            .raw(),
+            connection: connection.clone(),
+            instance: instance(connection, backends),
+            gl_fallback: !chosen,
         }
     }
 
@@ -127,10 +140,13 @@ impl Gpu {
         let pointer =
             NonNull::new(surface.id().as_ptr().cast::<c_void>()).ok_or(Error::NoSurfaceFormat)?;
         let window = RawWindowHandle::Wayland(WaylandWindowHandle::new(pointer));
-        let wgpu_surface = self.surface(window)?;
-        if self.device.is_none() {
-            self.device = Some(Self::open_device(&self.instance, &wgpu_surface)?);
-        }
+        let wgpu_surface = if self.device.is_none() {
+            let (wgpu_surface, adapter) = self.select_adapter(window)?;
+            self.device = Some(Self::open_device(adapter)?);
+            wgpu_surface
+        } else {
+            self.surface(window)?
+        };
         let Some(device) = self.device.as_mut() else {
             return Err(Error::NoSurfaceFormat);
         };
@@ -177,27 +193,59 @@ impl Gpu {
     }
 
     fn surface(&self, window: RawWindowHandle) -> Result<wgpu::Surface<'static>, Error> {
-        // SAFETY: the display outlives the instance (see `Display`), and the runtime drops every
-        // `Target`, which owns this surface, before destroying its `wl_surface`.
-        unsafe {
-            self.instance
-                .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
-                    raw_display_handle: self.display,
-                    raw_window_handle: window,
-                })
-        }
-        .map_err(Error::Surface)
+        create_surface(&self.instance, self.display, window)
     }
 
-    fn open_device(
-        instance: &wgpu::Instance,
-        surface: &wgpu::Surface<'_>,
-    ) -> Result<Device, Error> {
-        let adapter = pollster::block_on(wgpu::util::initialize_adapter_from_env_or_default(
-            instance,
-            Some(surface),
-        ))
-        .map_err(Error::Adapter)?;
+    /// Picks the adapter that draws every window, with a surface for `window`, the first one.
+    ///
+    /// A hardware adapter on the primary backends wins. Without one, which includes having no
+    /// Vulkan driver at all, the OpenGL ES backend gets a turn, and its adapter wins unless it
+    /// is a software one too. Starting OpenGL ES loads its driver, which costs tens of
+    /// megabytes even when nothing draws with it.
+    fn select_adapter(
+        &mut self,
+        window: RawWindowHandle,
+    ) -> Result<(wgpu::Surface<'static>, wgpu::Adapter), Error> {
+        let primary = self.surface(window).and_then(|surface| {
+            let adapter = pollster::block_on(wgpu::util::initialize_adapter_from_env_or_default(
+                &self.instance,
+                Some(&surface),
+            ))
+            .map_err(Error::Adapter)?;
+            Ok((surface, adapter))
+        });
+        let software =
+            |adapter: &wgpu::Adapter| adapter.get_info().device_type == wgpu::DeviceType::Cpu;
+        if !self.gl_fallback
+            || primary
+                .as_ref()
+                .is_ok_and(|(_, adapter)| !software(adapter))
+        {
+            return primary;
+        }
+        self.gl_fallback = false;
+        let gl = instance(&self.connection, wgpu::Backends::GL);
+        let gl_found = create_surface(&gl, self.display, window).and_then(|surface| {
+            let adapter = pollster::block_on(gl.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::from_env().unwrap_or_default(),
+                compatible_surface: Some(&surface),
+                ..wgpu::RequestAdapterOptions::default()
+            }))
+            .map_err(Error::Adapter)?;
+            Ok((surface, adapter))
+        });
+        match (primary, gl_found) {
+            (Ok(primary), Ok((_, gl_adapter))) if software(&gl_adapter) => Ok(primary),
+            (_, Ok(gl_found)) => {
+                self.instance = gl;
+                Ok(gl_found)
+            }
+            (Ok(primary), Err(_)) => Ok(primary),
+            (Err(error), Err(_)) => Err(error),
+        }
+    }
+
+    fn open_device(adapter: wgpu::Adapter) -> Result<Device, Error> {
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("thornyui windows"),
             required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
@@ -313,6 +361,32 @@ impl Gpu {
         }
         Presented::Yes
     }
+}
+
+/// A wgpu instance on `backends` that draws to `connection`'s display.
+fn instance(connection: &Connection, backends: wgpu::Backends) -> wgpu::Instance {
+    let mut descriptor = wgpu::InstanceDescriptor::new_with_display_handle(Box::new(Display {
+        connection: connection.clone(),
+    }));
+    descriptor.backends = backends;
+    descriptor.flags.remove(wgpu::InstanceFlags::VALIDATION);
+    wgpu::Instance::new(descriptor.with_env())
+}
+
+fn create_surface(
+    instance: &wgpu::Instance,
+    display: Option<RawDisplayHandle>,
+    window: RawWindowHandle,
+) -> Result<wgpu::Surface<'static>, Error> {
+    // SAFETY: the display outlives every instance (see `Display`), and the runtime drops every
+    // `Target`, which owns this surface, before destroying its `wl_surface`.
+    unsafe {
+        instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+            raw_display_handle: display,
+            raw_window_handle: window,
+        })
+    }
+    .map_err(Error::Surface)
 }
 
 /// The image size a swapchain needs for `content`-sized frames, or `None` when its `allocated`

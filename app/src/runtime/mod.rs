@@ -152,8 +152,12 @@ impl std::error::Error for Error {
 ///
 /// [`App::start`] runs right after the first window is created, so it may open more windows,
 /// including popups and layer surfaces that belong to the first one. Call `run` from the main
-/// thread. wgpu's `WGPU_BACKEND` and `WGPU_ADAPTER_NAME` environment variables choose the
-/// graphics adapter.
+/// thread.
+///
+/// Windows draw with Vulkan, or with OpenGL ES where Vulkan has no hardware adapter. wgpu's
+/// `WGPU_BACKEND` and `WGPU_ADAPTER_NAME` environment variables choose the graphics adapter
+/// instead. The graphics API's validation layers stay off, in debug builds too, unless
+/// `WGPU_VALIDATION=1` turns them on.
 ///
 /// # Errors
 /// Returns an error when no compositor, required protocol or graphics device is available.
