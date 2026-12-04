@@ -423,12 +423,10 @@ impl AxisPhysics {
             self.mode = AxisMode::Idle;
             return;
         }
-        if self.offset < 0.0 {
-            self.start_spring(0.0, velocity * 0.5, now);
-            return;
-        }
-        if self.offset > self.max_scroll {
-            self.start_spring(self.max_scroll, velocity * 0.5, now);
+        if self.is_overscrolled() {
+            let edge = self.offset.clamp(0.0, self.max_scroll);
+            let velocity = self.release_velocity_past_edge(velocity, self.offset - edge);
+            self.start_spring(edge, velocity, now);
             return;
         }
         if let Some(snap_fn) = snap {
@@ -458,6 +456,27 @@ impl AxisPhysics {
             self.velocity = 0.0;
             self.mode = AxisMode::Idle;
         }
+    }
+
+    /// The velocity the spring-back starts with when a drag that measured `hand_velocity` lets go
+    /// `overscroll` visual pixels past an edge.
+    ///
+    /// The hand moves the content by the slope of [`rubber_band`], so the content's own velocity
+    /// at release is the hand velocity scaled by that slope. Handing the spring that velocity keeps
+    /// the motion continuous. A flick away from the content is also capped so the spring peaks
+    /// before the rubber-band limit: the peak of a critically damped spring that starts at `x0`
+    /// with `v0` in the same direction is at most `x0 + v0 / (omega * e)`.
+    fn release_velocity_past_edge(&self, hand_velocity: f32, overscroll: f32) -> f32 {
+        let limit = rubber_limit(self.viewport);
+        let depth = overscroll.abs().min(limit);
+        let slope = RUBBER_COEFF * (1.0 - depth / limit).powi(2);
+        let velocity = hand_velocity * slope;
+        if velocity * overscroll <= 0.0 {
+            return velocity;
+        }
+        #[expect(clippy::cast_possible_truncation, reason = "spring constant")]
+        let max_outward = (limit - depth) * (SPRING_OMEGA * std::f64::consts::E) as f32;
+        velocity.clamp(-max_outward, max_outward)
     }
 
     /// Launches a critically-damped spring from the current offset to `target`.
@@ -1594,6 +1613,56 @@ mod tests {
             "settled at 0, got {}",
             axis.offset
         );
+    }
+
+    /// A quick outward flick released deep in overscroll must not push the content further out
+    /// than the rubber band was moving it at the moment of release.
+    #[test]
+    fn outward_flick_release_in_overscroll_does_not_jump() {
+        let t0 = Instant::now();
+        for viewport in [200.0, 600.0, 2000.0] {
+            for flick in [5.0, 20.0, 60.0] {
+                for (start, pull_steps) in [(-1.0_f32, 1), (1.0, 1), (-1.0, 40), (1.0, 40)] {
+                    let mut axis = AxisPhysics::default();
+                    axis.set_bounds(viewport * 3.0, viewport);
+                    if start > 0.0 {
+                        axis.set_offset_clamped(axis.max_scroll);
+                    }
+                    axis.begin_drag();
+                    let mut t = t0;
+                    for _ in 0..pull_steps {
+                        t += Duration::from_millis(8);
+                        axis.drag_delta(start * 15.0, true, t);
+                    }
+                    for _ in 0..5 {
+                        t += Duration::from_millis(8);
+                        axis.drag_delta(start * flick, true, t);
+                    }
+                    let edge = if start > 0.0 { axis.max_scroll } else { 0.0 };
+                    let released = (axis.offset - edge).abs();
+                    // What the rubber band would show after one more frame of the same hand speed.
+                    let next =
+                        rubber_band(inv_rubber_band(released, viewport) + flick * 2.0, viewport);
+                    axis.end_drag(t, false, None);
+                    let mut peak = released;
+                    let mut now = t;
+                    while axis.tick(now, 1.0, true) {
+                        now += Duration::from_millis(1);
+                        peak = peak.max((axis.offset - edge).abs());
+                    }
+                    assert!(
+                        peak <= next.max(released) + 0.01 && peak < rubber_limit(viewport),
+                        "viewport {viewport}, flick {flick}, side {start}, pull {pull_steps}: released at \
+                         {released}, peaked at {peak}, rubber band would reach {next}"
+                    );
+                    assert!(
+                        (axis.offset - edge).abs() < 1e-3,
+                        "settled at {}",
+                        axis.offset
+                    );
+                }
+            }
+        }
     }
 
     #[test]
