@@ -3,6 +3,7 @@
 //! Positions are logical pixels from the window's top-left corner.
 use crate::ui::WidgetId;
 use std::time::Instant;
+use thornyui::Bounds;
 
 /// How a scroll delta is measured.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -427,4 +428,9 @@ pub enum Event {
     FocusGained,
     /// The widget lost keyboard focus.
     FocusLost,
+    /// Tab moved keyboard focus to a descendant that occupies `bounds`, in window coordinates as
+    /// last laid out. A scroll container jumps without animation just far enough to show as much
+    /// of it as fits and returns [`Status::Handled`](crate::Status::Handled) if it moved. The
+    /// window sends this to each container around the focused widget, innermost first.
+    Reveal(Bounds),
 }

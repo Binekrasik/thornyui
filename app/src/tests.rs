@@ -1429,3 +1429,55 @@ fn shift_turns_wheel_scrolling_sideways() {
         "plain wheel scrolls vertically: {sideways:?} -> {down:?}"
     );
 }
+
+#[test]
+fn tab_jumps_scroll_containers_to_the_focused_widget() {
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "views take the state by reference"
+    )]
+    fn view(_: &()) -> Element<()> {
+        let mut rows = vstack![].spacing(4.0);
+        for row in 0..12 {
+            let cells = (0..10).map(|col| {
+                button(format!("Cell {row}:{col}"))
+                    .on_press(())
+                    .name(format!("{row}:{col}"))
+            });
+            rows = rows.push(carousel(cells).name(format!("row {row}")));
+        }
+        scroll_view(rows).name("view")
+    }
+
+    let inside = |outer: Bounds, inner: Bounds| {
+        inner.x >= outer.x - 0.01
+            && inner.y >= outer.y - 0.01
+            && inner.x + inner.width <= outer.x + outer.width + 0.01
+            && inner.y + inner.height <= outer.y + outer.height + 0.01
+    };
+    let mut harness = Harness::new((), view, |(), ()| {});
+    let view_bounds = harness.bounds("view");
+    let backward = Modifiers {
+        shift: true,
+        ..Modifiers::default()
+    };
+    let mut seen = Vec::new();
+    for modifiers in [Modifiers::default(), backward] {
+        for _ in 0..121 {
+            harness.press_with(Key::Tab, None, modifiers);
+            let name = harness
+                .focused_name()
+                .unwrap_or_else(|| panic!("Tab focuses a cell after {seen:?}"));
+            let row = name.split(':').next().unwrap_or_default().to_owned();
+            let cell = harness.bounds(&name);
+            let row_bounds = harness.bounds(&format!("row {row}"));
+            assert!(
+                inside(row_bounds, cell) && inside(view_bounds, cell),
+                "{name} at {cell:?} shows in its row at {row_bounds:?} and the view at \
+                 {view_bounds:?} right after Tab"
+            );
+            seen.push(name);
+        }
+    }
+    assert!(seen.contains(&"11:9".to_owned()) && seen.contains(&"0:0".to_owned()));
+}

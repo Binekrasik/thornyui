@@ -1792,6 +1792,31 @@ impl<M> Ui<M> {
         self.interaction.focus_visible = true;
         self.needs_paint = true;
         self.set_focus(Some(order[next]), now, text);
+        self.reveal(order[next], now, text);
+    }
+
+    /// Scrolls each scroll container around `id`, innermost first, so the element shows. Laying
+    /// out after each container lets the next one see where the element ended up.
+    fn reveal(&mut self, id: WidgetId, now: Instant, text: &mut TextSystem) {
+        let mut path = Vec::new();
+        if let Some(root) = &self.root {
+            path_to(root, id, &mut path);
+        }
+        path.pop();
+        for container in path.into_iter().rev() {
+            self.layout(text);
+            let Some(target) = self.find(id).map(|element| element.bounds) else {
+                return;
+            };
+            self.dispatch_at(
+                container,
+                &Event::Reveal(target),
+                now,
+                PointerKind::Mouse,
+                text,
+            );
+        }
+        self.layout(text);
     }
 
     fn set_focus(&mut self, focus: Option<WidgetId>, now: Instant, text: &mut TextSystem) {
@@ -2112,6 +2137,23 @@ fn find_mut<M>(element: &mut Element<M>, id: WidgetId) -> Option<&mut Element<M>
         .children_mut()
         .iter_mut()
         .find_map(|child| find_mut(child, id))
+}
+
+/// Pushes the ids from `element` down to `id` onto `path`, both included. Returns whether `id`
+/// is in the subtree; `path` is left as it was if not.
+fn path_to<M>(element: &Element<M>, id: WidgetId, path: &mut Vec<WidgetId>) -> bool {
+    path.push(element.id);
+    if element.id == id
+        || element
+            .widget
+            .children()
+            .iter()
+            .any(|child| path_to(child, id, path))
+    {
+        return true;
+    }
+    path.pop();
+    false
 }
 
 fn focus_order<M>(element: &Element<M>, order: &mut Vec<WidgetId>) {

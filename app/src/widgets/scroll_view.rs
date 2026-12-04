@@ -412,6 +412,17 @@ pub(crate) fn handle_scroll_widget_event<M>(
             }
             Status::Handled
         }
+        Event::Reveal(target) => {
+            let viewport = cx.bounds();
+            let state = cx.state_mut::<ScrollState>();
+            sync(state);
+            let moved = state.reveal(viewport, target, axes, scale);
+            if moved {
+                state.poke_scrollbar(now);
+            }
+            let anim = state.is_animating(scrollbars);
+            finish_scroll(cx, moved, anim)
+        }
         Event::PointerPressed { .. }
         | Event::PointerMoved { .. }
         | Event::PointerReleased { .. }

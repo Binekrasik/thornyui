@@ -700,6 +700,21 @@ fn wheel_ease(now: Instant, start_at: Instant, from: f32, target: f32) -> (f32, 
     (offset as f32, velocity as f32)
 }
 
+/// How far content must scroll along one axis, forward being positive, so that the span
+/// `(start, len)` shows inside the view `(view_start, view_len)`. A span longer than the view
+/// lines up with its start.
+fn reveal_shift((view_start, view_len): (f32, f32), (start, len): (f32, f32)) -> f32 {
+    let hidden_before = start - view_start;
+    let hidden_after = start + len - (view_start + view_len);
+    if hidden_before < 0.0 {
+        hidden_before
+    } else if hidden_after > 0.0 {
+        hidden_after.min(hidden_before)
+    } else {
+        0.0
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum AxisLock {
     Undecided { acc_x: f32, acc_y: f32 },
@@ -767,6 +782,48 @@ impl ScrollState {
             (self.x.offset * s).round() / s,
             (self.y.offset * s).round() / s,
         )
+    }
+
+    /// Jumps without animation just far enough that as much of `target` as fits lies inside
+    /// `viewport`, along the `axes` that overflow. Both rectangles are in window coordinates as
+    /// last laid out, which used the offset snapped at `scale`. Returns whether the offset moved.
+    pub fn reveal(
+        &mut self,
+        viewport: Bounds,
+        target: Bounds,
+        axes: ScrollAxes,
+        scale: f32,
+    ) -> bool {
+        let (laid_x, laid_y) = self.snapped_offset(scale);
+        let mut moved = false;
+        for (allowed, phys, laid, view, span) in [
+            (
+                axes.horizontal(),
+                &mut self.x,
+                laid_x,
+                (viewport.x, viewport.width),
+                (target.x, target.width),
+            ),
+            (
+                axes.vertical(),
+                &mut self.y,
+                laid_y,
+                (viewport.y, viewport.height),
+                (target.y, target.height),
+            ),
+        ] {
+            if !allowed || !phys.overflows() {
+                continue;
+            }
+            let shift = reveal_shift(view, span);
+            if shift.abs() < 0.01 {
+                continue;
+            }
+            let before = phys.offset;
+            phys.set_offset_clamped(laid + shift);
+            moved |= (phys.offset - before).abs() >= 0.01;
+        }
+        moved
     }
 
     /// Whether either axis is actively flinging.
