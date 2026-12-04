@@ -1,11 +1,14 @@
 //! Behavior of the widget tree without a window: layout, input routing and widget state.
 use crate::{
     ClipboardRequest, CursorBlink, Decorations, Element, Input, Key, KeyEvent, Modifiers,
-    PointerButton, ScrollSource, ScrollUnit, ScrollbarVisibility, Size, Stylus, StylusTool, Ui,
-    Unhandled, WidgetExt, WindowState, decorate,
+    PointerButton, ScrollAxes, ScrollSource, ScrollUnit, ScrollbarVisibility, Size, Stylus,
+    StylusTool, Ui, Unhandled, WidgetExt, WindowState, decorate,
     event::Cursor,
     hstack, vstack,
-    widgets::{button, carousel, list_view, multiline_text, spacer, text, text_area, text_input},
+    widgets::{
+        button, carousel, list_view, multiline_text, scroll_view, spacer, text, text_area,
+        text_input,
+    },
 };
 use std::time::{Duration, Instant};
 use thornyui::{Bounds, Scene, TextSystem, Theme, ThemeOptions};
@@ -1364,4 +1367,65 @@ fn stylus_and_mouse_presses_stay_apart() {
     assert_eq!(harness.ui.pressed(), None);
     harness.input(Input::StylusUp { time_ms: 50 });
     assert_eq!(harness.state, 1);
+}
+
+#[test]
+fn shift_turns_wheel_scrolling_sideways() {
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "views take the state by reference"
+    )]
+    fn view(_: &()) -> Element<()> {
+        let mut rows = vstack![].spacing(4.0);
+        for row in 0..20 {
+            let mut cells = hstack![].spacing(4.0);
+            for col in 0..12 {
+                cells =
+                    cells.push(button(format!("Cell {row}:{col}")).name(format!("{row}:{col}")));
+            }
+            rows = rows.push(cells);
+        }
+        scroll_view(rows).axes(ScrollAxes::Both).name("view")
+    }
+
+    let mut harness = Harness::new((), view, |(), ()| {});
+    let view_bounds = harness.bounds("view");
+    harness.move_to(view_bounds.x + 50.0, view_bounds.y + 50.0);
+    let start = harness.bounds("0:0");
+    let wheel = |dy| Input::Scroll {
+        delta_x: 0.0,
+        delta_y: dy,
+        unit: ScrollUnit::Lines,
+        source: ScrollSource::Wheel,
+        stop_x: false,
+        stop_y: false,
+        time_ms: 0,
+    };
+    let mut t = Instant::now();
+    let settle = |harness: &mut Harness<(), ()>, t: &mut Instant| {
+        for _ in 0..30 {
+            *t += Duration::from_millis(16);
+            harness.ui.animate_at(*t, &mut harness.text);
+        }
+        harness.bounds("0:0")
+    };
+
+    harness.input(Input::Modifiers(Modifiers {
+        shift: true,
+        ..Modifiers::default()
+    }));
+    harness.ui.input_at(wheel(1.0), t, &mut harness.text);
+    let sideways = settle(&mut harness, &mut t);
+    assert!(
+        sideways.x < start.x - 20.0 && close(sideways.y, start.y),
+        "shift+wheel scrolls horizontally: {start:?} -> {sideways:?}"
+    );
+
+    harness.input(Input::Modifiers(Modifiers::default()));
+    harness.ui.input_at(wheel(1.0), t, &mut harness.text);
+    let down = settle(&mut harness, &mut t);
+    assert!(
+        down.y < sideways.y - 20.0 && close(down.x, sideways.x),
+        "plain wheel scrolls vertically: {sideways:?} -> {down:?}"
+    );
 }

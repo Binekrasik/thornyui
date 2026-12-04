@@ -1342,6 +1342,14 @@ impl<M> Ui<M> {
         text: &mut TextSystem,
     ) {
         let (x, y) = self.pointer.unwrap_or((0.0, 0.0));
+        // Shift turns a mouse wheel or other one-dimensional scroller sideways. Trackpads already
+        // scroll along both axes, so their deltas pass through unchanged.
+        let (delta_x, delta_y, stop_x, stop_y) =
+            if self.modifiers.shift && source != ScrollSource::Finger {
+                (delta_y, delta_x, stop_y, stop_x)
+            } else {
+                (delta_x, delta_y, stop_x, stop_y)
+            };
         let event = ScrollEvent {
             x,
             y,

@@ -65,6 +65,11 @@ const SCROLLBAR_THIN: f32 = 4.0;
 const SCROLLBAR_WIDE: f32 = 7.0;
 /// Margin between the scrollbar and the viewport edge.
 const SCROLLBAR_MARGIN: f32 = 2.0;
+/// Gap between the edges of the painted track and the thumb inside it, in logical pixels.
+const SCROLLBAR_TRACK_PAD: f32 = 1.5;
+// The painted track has to fit inside the hit area, which the margin is part of.
+const _: () =
+    assert!(SCROLLBAR_MARGIN + SCROLLBAR_WIDE + 2.0 * SCROLLBAR_TRACK_PAD <= SCROLLBAR_HIT_WIDTH);
 /// Minimum scrollbar thumb length along the scrolling axis.
 const SCROLLBAR_MIN_THUMB: f32 = 28.0;
 
@@ -1191,14 +1196,14 @@ impl ScrollState {
         (moved, anim_x || anim_y || bar_anim)
     }
 
-    /// Computes the hit track bounds and visual thumb bounds for `axis` within `viewport`, or
-    /// `None` if that axis does not overflow.
+    /// Places the scrollbar for `axis` within `viewport`, or returns `None` if that axis does not
+    /// overflow. `both_bars` leaves the corner where two scrollbars would meet empty.
     pub fn scrollbar_geometry(
         &self,
         viewport: Bounds,
         axis: Axis,
         both_bars: bool,
-    ) -> Option<(Bounds, Bounds)> {
+    ) -> Option<ScrollbarGeometry> {
         let phys = match axis {
             Axis::Horizontal => &self.x,
             Axis::Vertical => &self.y,
@@ -1215,55 +1220,65 @@ impl ScrollState {
         } else {
             SCROLLBAR_THIN
         };
-
-        match axis {
+        let track_thick = SCROLLBAR_WIDE + 2.0 * SCROLLBAR_TRACK_PAD;
+        // Along the axis, the track spans the viewport minus margins and the shared corner, and
+        // the thumb travels inside it with SCROLLBAR_TRACK_PAD clear at each end.
+        let viewport_len = match axis {
+            Axis::Vertical => viewport.height,
+            Axis::Horizontal => viewport.width,
+        };
+        let track_len = (viewport_len - 2.0 * SCROLLBAR_MARGIN - corner).max(1.0);
+        let travel_len = (track_len - 2.0 * SCROLLBAR_TRACK_PAD).max(1.0);
+        let (thumb_start, thumb_len) = thumb_metrics(
+            phys.offset,
+            phys.max_scroll,
+            phys.viewport,
+            content,
+            travel_len,
+        );
+        // Across the axis, the thumb keeps its outer edge where the track's padding ends and
+        // grows inward when hovered, so the wide thumb sits centered in the track.
+        let geometry = match axis {
             Axis::Vertical => {
-                let track_len = (viewport.height - 2.0 * SCROLLBAR_MARGIN - corner).max(1.0);
-                let track = Bounds::new(
-                    viewport.right() - SCROLLBAR_HIT_WIDTH,
-                    viewport.y + SCROLLBAR_MARGIN,
-                    SCROLLBAR_HIT_WIDTH,
-                    track_len,
-                );
-                let (thumb_start, thumb_len) = thumb_metrics(
-                    phys.offset,
-                    phys.max_scroll,
-                    phys.viewport,
-                    content,
-                    track_len,
-                );
-                let thumb = Bounds::new(
-                    viewport.right() - SCROLLBAR_MARGIN - thick,
-                    track.y + thumb_start,
-                    thick,
-                    thumb_len,
-                );
-                Some((track, thumb))
+                let top = viewport.y + SCROLLBAR_MARGIN;
+                let outer = viewport.right() - SCROLLBAR_MARGIN;
+                ScrollbarGeometry {
+                    hit: Bounds::new(
+                        viewport.right() - SCROLLBAR_HIT_WIDTH,
+                        top,
+                        SCROLLBAR_HIT_WIDTH,
+                        track_len,
+                    ),
+                    track: Bounds::new(outer - track_thick, top, track_thick, track_len),
+                    thumb: Bounds::new(
+                        outer - SCROLLBAR_TRACK_PAD - thick,
+                        top + SCROLLBAR_TRACK_PAD + thumb_start,
+                        thick,
+                        thumb_len,
+                    ),
+                }
             }
             Axis::Horizontal => {
-                let track_len = (viewport.width - 2.0 * SCROLLBAR_MARGIN - corner).max(1.0);
-                let track = Bounds::new(
-                    viewport.x + SCROLLBAR_MARGIN,
-                    viewport.bottom() - SCROLLBAR_HIT_WIDTH,
-                    track_len,
-                    SCROLLBAR_HIT_WIDTH,
-                );
-                let (thumb_start, thumb_len) = thumb_metrics(
-                    phys.offset,
-                    phys.max_scroll,
-                    phys.viewport,
-                    content,
-                    track_len,
-                );
-                let thumb = Bounds::new(
-                    track.x + thumb_start,
-                    viewport.bottom() - SCROLLBAR_MARGIN - thick,
-                    thumb_len,
-                    thick,
-                );
-                Some((track, thumb))
+                let left = viewport.x + SCROLLBAR_MARGIN;
+                let outer = viewport.bottom() - SCROLLBAR_MARGIN;
+                ScrollbarGeometry {
+                    hit: Bounds::new(
+                        left,
+                        viewport.bottom() - SCROLLBAR_HIT_WIDTH,
+                        track_len,
+                        SCROLLBAR_HIT_WIDTH,
+                    ),
+                    track: Bounds::new(left, outer - track_thick, track_len, track_thick),
+                    thumb: Bounds::new(
+                        left + SCROLLBAR_TRACK_PAD + thumb_start,
+                        outer - SCROLLBAR_TRACK_PAD - thick,
+                        thumb_len,
+                        thick,
+                    ),
+                }
             }
-        }
+        };
+        Some(geometry)
     }
 
     /// Paints overlay scrollbars for `axes` into `scene`.
@@ -1293,7 +1308,9 @@ impl ScrollState {
             if !show {
                 continue;
             }
-            let Some((track, thumb)) = self.scrollbar_geometry(viewport, axis, both) else {
+            let Some(ScrollbarGeometry { track, thumb, .. }) =
+                self.scrollbar_geometry(viewport, axis, both)
+            else {
                 continue;
             };
             let active =
@@ -1301,7 +1318,8 @@ impl ScrollState {
             if active {
                 let mut track_fill = theme.hover;
                 track_fill.alpha *= 0.65 * opacity;
-                scene.quad(Quad::filled(track, track_fill).rounded(SCROLLBAR_HIT_WIDTH * 0.5));
+                let radius = track.width.min(track.height) * 0.5;
+                scene.quad(Quad::filled(track, track_fill).rounded(radius));
             }
             let mut thumb_fill = if active {
                 theme.text_primary
@@ -1338,23 +1356,23 @@ impl ScrollState {
             if !show {
                 continue;
             }
-            let Some((track, thumb)) = self.scrollbar_geometry(viewport, axis, both) else {
+            let Some(geometry) = self.scrollbar_geometry(viewport, axis, both) else {
                 continue;
             };
-            if !track.contains(x, y) {
+            if !geometry.hit.contains(x, y) {
                 continue;
             }
             self.poke_scrollbar(now);
-            let (pos, thumb_start, thumb_len, track_start, track_len) = match axis {
-                Axis::Vertical => (y, thumb.y, thumb.height, track.y, track.height),
-                Axis::Horizontal => (x, thumb.x, thumb.width, track.x, track.width),
+            let (pos, thumb_start, thumb_len) = match axis {
+                Axis::Vertical => (y, geometry.thumb.y, geometry.thumb.height),
+                Axis::Horizontal => (x, geometry.thumb.x, geometry.thumb.width),
             };
             if pos >= thumb_start && pos <= thumb_start + thumb_len {
                 self.bar_drag = Some((axis, pos - thumb_start));
             } else {
                 // Jump smoothly to center the thumb on the clicked point along the track.
-                let travel = (track_len - thumb_len).max(1.0);
-                let ratio = ((pos - track_start - thumb_len * 0.5) / travel).clamp(0.0, 1.0);
+                let (travel_start, travel) = geometry.thumb_travel(axis);
+                let ratio = ((pos - travel_start - thumb_len * 0.5) / travel).clamp(0.0, 1.0);
                 let phys = match axis {
                     Axis::Vertical => &mut self.y,
                     Axis::Horizontal => &mut self.x,
@@ -1386,13 +1404,13 @@ impl ScrollState {
         let both = show_v && show_h;
 
         if let Some((axis, grab)) = self.bar_drag {
-            if let Some((track, thumb)) = self.scrollbar_geometry(viewport, axis, both) {
-                let (pos, track_start, track_len, thumb_len) = match axis {
-                    Axis::Vertical => (y, track.y, track.height, thumb.height),
-                    Axis::Horizontal => (x, track.x, track.width, thumb.width),
+            if let Some(geometry) = self.scrollbar_geometry(viewport, axis, both) {
+                let pos = match axis {
+                    Axis::Vertical => y,
+                    Axis::Horizontal => x,
                 };
-                let travel = (track_len - thumb_len).max(1.0);
-                let ratio = ((pos - grab - track_start) / travel).clamp(0.0, 1.0);
+                let (travel_start, travel) = geometry.thumb_travel(axis);
+                let ratio = ((pos - grab - travel_start) / travel).clamp(0.0, 1.0);
                 let phys = match axis {
                     Axis::Vertical => &mut self.y,
                     Axis::Horizontal => &mut self.x,
@@ -1407,8 +1425,8 @@ impl ScrollState {
         let mut hovered = None;
         for (show, axis) in [(show_v, Axis::Vertical), (show_h, Axis::Horizontal)] {
             if show
-                && let Some((track, _)) = self.scrollbar_geometry(viewport, axis, both)
-                && track.contains(x, y)
+                && let Some(geometry) = self.scrollbar_geometry(viewport, axis, both)
+                && geometry.hit.contains(x, y)
             {
                 hovered = Some(axis);
                 break;
@@ -1430,6 +1448,32 @@ impl ScrollState {
     /// Clears scrollbar hover (e.g. on pointer leave).
     pub fn clear_scrollbar_hover(&mut self) -> bool {
         self.bar_hovered.take().is_some()
+    }
+}
+
+/// Where one overlay scrollbar sits, in window coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollbarGeometry {
+    /// The area that takes hover and presses: [`SCROLLBAR_HIT_WIDTH`] thick, flush with the
+    /// viewport edge.
+    pub hit: Bounds,
+    /// The track painted behind the thumb while the scrollbar is hovered or dragged, inset from
+    /// the viewport edge.
+    pub track: Bounds,
+    /// The thumb, inset inside `track` at both ends and on its outer side.
+    pub thumb: Bounds,
+}
+
+impl ScrollbarGeometry {
+    /// Start and length, along `axis`, of the stretch the thumb's leading edge can move over.
+    /// The length is at least 1.
+    fn thumb_travel(&self, axis: Axis) -> (f32, f32) {
+        let (track_start, track_len, thumb_len) = match axis {
+            Axis::Vertical => (self.track.y, self.track.height, self.thumb.height),
+            Axis::Horizontal => (self.track.x, self.track.width, self.thumb.width),
+        };
+        let travel = (track_len - 2.0 * SCROLLBAR_TRACK_PAD - thumb_len).max(1.0);
+        (track_start + SCROLLBAR_TRACK_PAD, travel)
     }
 }
 
@@ -1704,6 +1748,60 @@ mod tests {
         let (start, squished) = thumb_metrics(-40.0, 600.0, 200.0, 800.0, 200.0);
         assert!(squished < normal, "normal={normal}, squished={squished}");
         assert!(start.abs() < 1e-4);
+    }
+
+    #[test]
+    fn hovered_scrollbar_thumb_sits_inside_its_track_with_even_gaps() {
+        let viewport = Bounds::new(10.0, 20.0, 300.0, 200.0);
+        let mut state = ScrollState::default();
+        state.set_bounds(900.0, 800.0, viewport.width, viewport.height);
+        for axis in [Axis::Vertical, Axis::Horizontal] {
+            state.bar_hovered = Some(axis);
+            for offset in [-30.0, 0.0, 300.0, 600.0, 650.0] {
+                match axis {
+                    Axis::Vertical => state.y.offset = offset,
+                    Axis::Horizontal => state.x.offset = offset,
+                }
+                let g = state
+                    .scrollbar_geometry(viewport, axis, true)
+                    .expect("axis overflows");
+                // Gaps between thumb and track: (leading end, trailing end, inner side, outer side).
+                let (lead, trail, inner, outer, edge_gap) = match axis {
+                    Axis::Vertical => (
+                        g.thumb.y - g.track.y,
+                        g.track.bottom() - g.thumb.bottom(),
+                        g.thumb.x - g.track.x,
+                        g.track.right() - g.thumb.right(),
+                        viewport.right() - g.track.right(),
+                    ),
+                    Axis::Horizontal => (
+                        g.thumb.x - g.track.x,
+                        g.track.right() - g.thumb.right(),
+                        g.thumb.y - g.track.y,
+                        g.track.bottom() - g.thumb.bottom(),
+                        viewport.bottom() - g.track.bottom(),
+                    ),
+                };
+                let ctx = format!("{axis:?} at {offset}: {g:?}");
+                assert!(lead >= SCROLLBAR_TRACK_PAD - 1e-3, "lead {lead}, {ctx}");
+                assert!(trail >= SCROLLBAR_TRACK_PAD - 1e-3, "trail {trail}, {ctx}");
+                assert!(
+                    (inner - outer).abs() < 1e-3,
+                    "inner {inner} outer {outer}, {ctx}"
+                );
+                assert!(
+                    (edge_gap - SCROLLBAR_MARGIN).abs() < 1e-3,
+                    "edge {edge_gap}, {ctx}"
+                );
+                assert!(
+                    g.hit.x <= g.track.x
+                        && g.hit.y <= g.track.y
+                        && g.hit.right() >= g.track.right()
+                        && g.hit.bottom() >= g.track.bottom(),
+                    "track inside hit area, {ctx}"
+                );
+            }
+        }
     }
 
     #[test]

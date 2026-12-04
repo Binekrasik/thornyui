@@ -324,11 +324,11 @@ pub(crate) fn scrollbar_captures_pointer(
     (show_v
         && bar_state
             .scrollbar_geometry(bounds, Axis::Vertical, both)
-            .is_some_and(|(track, _)| track.contains(x, y)))
+            .is_some_and(|geometry| geometry.hit.contains(x, y)))
         || (show_h
             && bar_state
                 .scrollbar_geometry(bounds, Axis::Horizontal, both)
-                .is_some_and(|(track, _)| track.contains(x, y)))
+                .is_some_and(|geometry| geometry.hit.contains(x, y)))
 }
 
 /// Shared event dispatcher for scroll containers (`ScrollView`, `ListView`, `Carousel`).

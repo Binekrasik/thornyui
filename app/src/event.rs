@@ -68,6 +68,9 @@ pub struct Stylus {
 }
 
 /// A scroll event delivered to a widget.
+///
+/// While Shift is held, wheel and continuous scrolling arrive with the axes swapped, so a vertical
+/// wheel scrolls horizontally. Trackpad finger scrolling is never swapped.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ScrollEvent {
     /// Pointer horizontal position in window coordinates.
