@@ -1,5 +1,5 @@
 use crate::{
-    event::{Event, PointerButton},
+    event::{Event, PointerButton, PointerKind},
     scroll::{ScrollAxes, ScrollPolicy, ScrollState, ScrollbarVisibility, wheel_line_height},
     ui::{Axis, Element, EventCx, LayoutCx, PaintCx, Size, Status, Widget},
 };
@@ -9,8 +9,12 @@ use thornyui::Bounds;
 /// Default minimum extent along a scrollable axis when measured under an infinite proposal.
 const DEFAULT_MIN_EXTENT: f32 = 120.0;
 
-/// A viewport that scrolls its child with physics-based trackpad, touch and mouse wheel motion,
-/// animated overscroll on trackpads and touchscreens, and overlay scrollbars.
+/// A viewport that scrolls its child with physics-based trackpad, touch, stylus and mouse wheel
+/// motion, animated overscroll on trackpads, touchscreens and pen displays, and overlay
+/// scrollbars.
+///
+/// A finger or stylus that touches the content and moves drags it along, and a quick lift lets it
+/// coast. A mouse drags only the scrollbar thumb.
 ///
 /// By default (`ScrollPolicy::OverflowOnly`), scrolling is off until the child overflows the
 /// viewport's bounds. List-like components such as [`ListView`](super::ListView) and
@@ -373,24 +377,24 @@ pub(crate) fn handle_scroll_widget_event<M>(
             let anim = state.is_animating(scrollbars);
             finish_scroll(cx, handled, anim)
         }
-        Event::TouchScrollStart { dx, dy, .. } => {
+        Event::DragScrollStart { dx, dy, .. } => {
             let state = cx.state_mut::<ScrollState>();
             sync(state);
-            let handled = state.handle_touch_start(dx, dy, axes, policy, now);
+            let handled = state.handle_drag_start(dx, dy, axes, policy, now);
             let anim = state.is_animating(scrollbars);
             finish_scroll(cx, handled, anim)
         }
-        Event::TouchScrollMove { dx, dy, .. } => {
+        Event::DragScrollMove { dx, dy, .. } => {
             let state = cx.state_mut::<ScrollState>();
             sync(state);
-            state.handle_touch_move(dx, dy, axes, policy, now);
+            state.handle_drag_move(dx, dy, axes, policy, now);
             cx.request_arrange();
             Status::Handled
         }
-        Event::TouchScrollEnd { .. } | Event::TouchScrollCancel => {
+        Event::DragScrollEnd { .. } | Event::DragScrollCancel => {
             let state = cx.state_mut::<ScrollState>();
             sync(state);
-            state.handle_touch_end(axes, policy, now, reduce_motion, snap_x, snap_y);
+            state.handle_drag_end(axes, policy, now, reduce_motion, snap_x, snap_y);
             let anim = state.is_animating(scrollbars);
             finish_scroll(cx, true, anim)
         }
@@ -449,6 +453,7 @@ fn handle_scrollbar_pointer_event<M>(
             let handled =
                 state.scrollbar_press(bounds, axes, scrollbars, (x, y), now, reduce_motion);
             let anim = state.is_animating(scrollbars);
+            capture_scrollbar_drag(cx, handled);
             finish_scroll(cx, handled, anim)
         }
         Event::PointerMoved { x, y } => {
@@ -492,6 +497,15 @@ fn handle_scrollbar_pointer_event<M>(
             }
         }
         _ => Status::Ignored,
+    }
+}
+
+/// Keeps a stylus press on a scrollbar dragging the thumb instead of the content. A finger on
+/// the thin overlay track is more likely the start of a swipe near the edge, so touch keeps
+/// scrolling the content.
+pub(crate) fn capture_scrollbar_drag<M>(cx: &mut EventCx<'_, M>, on_scrollbar: bool) {
+    if on_scrollbar && cx.pointer_kind() == PointerKind::Stylus {
+        cx.capture_drag();
     }
 }
 

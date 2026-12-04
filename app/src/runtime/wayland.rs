@@ -240,6 +240,7 @@ impl<A: App> SeatHandler for State<A> {
         if self.seat.handle.is_none() {
             self.seat.handle = Some(seat);
             self.ensure_data_device();
+            self.ensure_tablet_seat();
         }
     }
 
@@ -254,6 +255,7 @@ impl<A: App> SeatHandler for State<A> {
         if self.seat.handle.is_none() {
             self.seat.handle = Some(seat.clone());
             self.ensure_data_device();
+            self.ensure_tablet_seat();
         }
         if self.seat.handle.as_ref() != Some(&seat) {
             return;
@@ -353,6 +355,7 @@ impl<A: App> SeatHandler for State<A> {
 
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, seat: WlSeat) {
         if self.seat.handle.as_ref() == Some(&seat) {
+            self.release_tools();
             self.seat = super::Seat::default();
         }
     }

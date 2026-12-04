@@ -1,8 +1,8 @@
 diff --git a/cage.c b/cage.c
-index f4b661d..274082c 100644
+index f4b661d..beea23f 100644
 --- a/cage.c
 +++ b/cage.c
-@@ -54,6 +54,7 @@
+@@ -54,9 +54,11 @@
  #endif
  
  #include "idle_inhibit_v1.h"
@@ -10,7 +10,11 @@ index f4b661d..274082c 100644
  #include "output.h"
  #include "seat.h"
  #include "server.h"
-@@ -432,6 +433,12 @@ main(int argc, char *argv[])
++#include "virtual_tablet.h"
+ #include "view.h"
+ #include "xdg_shell.h"
+ #if CAGE_HAS_XWAYLAND
+@@ -432,6 +434,12 @@ main(int argc, char *argv[])
  	wl_signal_add(&server.idle_inhibit_v1->events.new_inhibitor, &server.new_idle_inhibitor_v1);
  	wl_list_init(&server.inhibitors);
  
@@ -23,18 +27,20 @@ index f4b661d..274082c 100644
  	struct wlr_xdg_shell *xdg_shell = wlr_xdg_shell_create(server.wl_display, 5);
  	if (!xdg_shell) {
  		wlr_log(WLR_ERROR, "Unable to create the XDG shell interface");
-@@ -607,6 +614,7 @@ main(int argc, char *argv[])
+@@ -607,6 +615,8 @@ main(int argc, char *argv[])
  		ret = 1;
  		goto end;
  	}
 +	layer_shell_start(&server);
++	virtual_tablet_start(&server);
  
  	if (setenv("WAYLAND_DISPLAY", socket, true) < 0) {
  		wlr_log_errno(WLR_ERROR, "Unable to set WAYLAND_DISPLAY. Clients may not be able to connect");
-@@ -649,6 +657,7 @@ main(int argc, char *argv[])
+@@ -649,6 +659,8 @@ main(int argc, char *argv[])
  	wl_list_remove(&server.xdg_toplevel_decoration.link);
  	wl_list_remove(&server.new_xdg_toplevel.link);
  	wl_list_remove(&server.new_xdg_popup.link);
++	virtual_tablet_finish(&server);
 +	layer_shell_finish(&server);
  	wl_list_remove(&server.new_idle_inhibitor_v1.link);
  	wl_list_remove(&server.new_output.link);
@@ -683,10 +689,10 @@ index 0000000..7d25f90
 +
 +#endif
 diff --git a/meson.build b/meson.build
-index e2cfba1..aa7dfc2 100644
+index e2cfba1..476e800 100644
 --- a/meson.build
 +++ b/meson.build
-@@ -90,9 +90,19 @@ if scdoc.found()
+@@ -90,12 +90,23 @@ if scdoc.found()
    endforeach
  endif
  
@@ -706,6 +712,10 @@ index e2cfba1..aa7dfc2 100644
    'output.c',
    'seat.c',
    'view.c',
++  'virtual_tablet.c',
+   'xdg_shell.c',
+   configure_file(input: 'config.h.in',
+                  output: 'config.h',
 diff --git a/protocol/wlr-layer-shell-unstable-v1.xml b/protocol/wlr-layer-shell-unstable-v1.xml
 new file mode 100644
 index 0000000..e9f27e4
@@ -1335,6 +1345,273 @@ index 94fd75e..ef122c1 100644
  	if (!view->scene_tree)
  		goto fail;
  	view->scene_tree->node.data = view;
+diff --git a/virtual_tablet.c b/virtual_tablet.c
+new file mode 100644
+index 0000000..080878c
+--- /dev/null
++++ b/virtual_tablet.c
+@@ -0,0 +1,244 @@
++/*
++ * Cage: A Wayland kiosk.
++ *
++ * Tablet and cursor shape protocols with a virtual pen, added for ThornyUI's integration tests.
++ *
++ * The pen reads datagrams from the socket at THORNYUI_CAGE_TABLET_SOCK, each holding one event in
++ * output layout coordinates:
++ *
++ *   M x y pressure tilt_x tilt_y   move, coming into range of the surface under the pen
++ *   D                              touch the tip down
++ *   U                              lift the tip
++ *   B button state                 press (1) or release (0) a barrel button (a BTN_* code)
++ *   O                              leave range
++ *
++ * While the tip is down the surface it went down on keeps the pen, as with a pointer button.
++ * Cursor shapes clients set for a tablet tool are reported on stderr as
++ * "thornyui-cage: tablet-cursor <shape>"; shapes set for the pointer change cage's cursor.
++ *
++ * See the LICENSE file accompanying this file.
++ */
++
++#define _POSIX_C_SOURCE 200809L
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++#include <unistd.h>
++#include <wayland-server-core.h>
++#include <wlr/interfaces/wlr_tablet_tool.h>
++#include <wlr/types/wlr_cursor.h>
++#include <wlr/types/wlr_cursor_shape_v1.h>
++#include <wlr/types/wlr_scene.h>
++#include <wlr/types/wlr_seat.h>
++#include <wlr/types/wlr_tablet_tool.h>
++#include <wlr/types/wlr_tablet_v2.h>
++#include <wlr/types/wlr_xcursor_manager.h>
++
++#include "seat.h"
++#include "server.h"
++#include "virtual_tablet.h"
++
++struct cg_virtual_tablet {
++	struct cg_server *server;
++	struct wlr_tablet_manager_v2 *manager;
++	struct wlr_cursor_shape_manager_v1 *cursor_shape;
++	struct wl_listener request_set_shape;
++
++	bool active;
++	struct wlr_tablet tablet;
++	struct wlr_tablet_tool tool;
++	struct wlr_tablet_v2_tablet *tablet_v2;
++	struct wlr_tablet_v2_tablet_tool *tool_v2;
++	/* Layout position of the surface the tip went down on. */
++	double grab_x, grab_y;
++
++	int fd;
++	struct wl_event_source *source;
++	char *path;
++};
++
++static const struct wlr_tablet_impl virtual_tablet_impl = {
++	.name = "thornyui-virtual-tablet",
++};
++
++static struct wlr_surface *
++surface_at(struct cg_server *server, double lx, double ly, double *sx, double *sy)
++{
++	struct wlr_scene_node *node = wlr_scene_node_at(&server->scene->tree.node, lx, ly, sx, sy);
++	if (!node || node->type != WLR_SCENE_NODE_BUFFER) {
++		return NULL;
++	}
++	struct wlr_scene_surface *scene_surface =
++		wlr_scene_surface_try_from_buffer(wlr_scene_buffer_from_node(node));
++	return scene_surface ? scene_surface->surface : NULL;
++}
++
++static void
++pen_move(struct cg_virtual_tablet *vt, double lx, double ly, double pressure, double tilt_x, double tilt_y)
++{
++	struct wlr_tablet_v2_tablet_tool *tool = vt->tool_v2;
++	double sx, sy;
++	if (wlr_tablet_tool_v2_has_implicit_grab(tool)) {
++		sx = lx - vt->grab_x;
++		sy = ly - vt->grab_y;
++	} else {
++		struct wlr_surface *surface = surface_at(vt->server, lx, ly, &sx, &sy);
++		if (!surface || !wlr_surface_accepts_tablet_v2(surface, vt->tablet_v2)) {
++			wlr_tablet_v2_tablet_tool_notify_proximity_out(tool);
++			return;
++		}
++		wlr_tablet_v2_tablet_tool_notify_proximity_in(tool, vt->tablet_v2, surface);
++		vt->grab_x = lx - sx;
++		vt->grab_y = ly - sy;
++	}
++	wlr_tablet_v2_tablet_tool_notify_motion(tool, sx, sy);
++	wlr_tablet_v2_tablet_tool_notify_pressure(tool, pressure);
++	wlr_tablet_v2_tablet_tool_notify_tilt(tool, tilt_x, tilt_y);
++}
++
++static int
++handle_readable(int fd, uint32_t mask, void *data)
++{
++	(void) mask;
++	struct cg_virtual_tablet *vt = data;
++	struct wlr_tablet_v2_tablet_tool *tool = vt->tool_v2;
++	char buf[256];
++	for (;;) {
++		ssize_t n = recv(fd, buf, sizeof(buf) - 1, MSG_DONTWAIT);
++		if (n <= 0) {
++			break;
++		}
++		buf[n] = '\0';
++		double x, y, pressure, tilt_x, tilt_y;
++		uint32_t button, state;
++		if (buf[0] == 'M' && sscanf(buf + 1, "%lf %lf %lf %lf %lf", &x, &y, &pressure, &tilt_x, &tilt_y) == 5) {
++			pen_move(vt, x, y, pressure, tilt_x, tilt_y);
++		} else if (buf[0] == 'D' && tool->focused_surface) {
++			wlr_tablet_v2_tablet_tool_notify_down(tool);
++			wlr_tablet_tool_v2_start_implicit_grab(tool);
++		} else if (buf[0] == 'U') {
++			/* Lifting the tip ends the implicit grab; the next move finds the surface under the
++			 * pen again. */
++			wlr_tablet_v2_tablet_tool_notify_up(tool);
++		} else if (buf[0] == 'B' && sscanf(buf + 1, "%u %u", &button, &state) == 2) {
++			wlr_tablet_v2_tablet_tool_notify_button(tool, button,
++								state ? ZWP_TABLET_PAD_V2_BUTTON_STATE_PRESSED
++								      : ZWP_TABLET_PAD_V2_BUTTON_STATE_RELEASED);
++		} else if (buf[0] == 'O') {
++			wlr_tablet_v2_tablet_tool_notify_proximity_out(tool);
++		}
++	}
++	return 0;
++}
++
++static void
++handle_request_set_shape(struct wl_listener *listener, void *data)
++{
++	struct cg_virtual_tablet *vt = wl_container_of(listener, vt, request_set_shape);
++	struct wlr_cursor_shape_manager_v1_request_set_shape_event *event = data;
++	const char *name = wlr_cursor_shape_v1_name(event->shape);
++	if (event->device_type == WLR_CURSOR_SHAPE_MANAGER_V1_DEVICE_TYPE_TABLET_TOOL) {
++		fprintf(stderr, "thornyui-cage: tablet-cursor %s\n", name);
++		return;
++	}
++	struct cg_seat *seat = vt->server->seat;
++	struct wlr_seat_client *focused = seat->seat->pointer_state.focused_client;
++	if (focused == event->seat_client) {
++		wlr_cursor_set_xcursor(seat->cursor, seat->xcursor_manager, name);
++	}
++}
++
++static struct cg_virtual_tablet *instance;
++
++void
++virtual_tablet_start(struct cg_server *server)
++{
++	struct cg_virtual_tablet *vt = calloc(1, sizeof(*vt));
++	if (!vt) {
++		return;
++	}
++	instance = vt;
++	vt->server = server;
++	vt->fd = -1;
++	vt->manager = wlr_tablet_v2_create(server->wl_display);
++	vt->cursor_shape = wlr_cursor_shape_manager_v1_create(server->wl_display, 1);
++	if (vt->cursor_shape) {
++		vt->request_set_shape.notify = handle_request_set_shape;
++		wl_signal_add(&vt->cursor_shape->events.request_set_shape, &vt->request_set_shape);
++	}
++
++	const char *path = getenv("THORNYUI_CAGE_TABLET_SOCK");
++	struct sockaddr_un addr = {0};
++	if (!vt->manager || !path || !*path || strlen(path) >= sizeof(addr.sun_path)) {
++		return;
++	}
++	int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
++	if (fd < 0) {
++		return;
++	}
++	addr.sun_family = AF_UNIX;
++	strcpy(addr.sun_path, path);
++	unlink(path);
++	if (bind(fd, (struct sockaddr *) &addr, sizeof(addr)) < 0) {
++		close(fd);
++		return;
++	}
++
++	wlr_tablet_init(&vt->tablet, &virtual_tablet_impl, "thornyui-virtual-tablet");
++	vt->tool.type = WLR_TABLET_TOOL_TYPE_PEN;
++	vt->tool.hardware_serial = 0x7e57;
++	vt->tool.pressure = true;
++	vt->tool.tilt = true;
++	wl_signal_init(&vt->tool.events.destroy);
++	vt->tablet_v2 = wlr_tablet_create(vt->manager, server->seat->seat, &vt->tablet.base);
++	vt->tool_v2 = wlr_tablet_tool_create(vt->manager, server->seat->seat, &vt->tool);
++	vt->active = true;
++	if (!vt->tablet_v2 || !vt->tool_v2) {
++		close(fd);
++		unlink(path);
++		return;
++	}
++
++	struct wl_event_loop *loop = wl_display_get_event_loop(server->wl_display);
++	vt->source = wl_event_loop_add_fd(loop, fd, WL_EVENT_READABLE, handle_readable, vt);
++	if (!vt->source) {
++		close(fd);
++		unlink(path);
++		return;
++	}
++	vt->fd = fd;
++	vt->path = strdup(path);
++	fprintf(stderr, "thornyui-cage: virtual-tablet ready\n");
++}
++
++void
++virtual_tablet_finish(struct cg_server *server)
++{
++	(void) server;
++	struct cg_virtual_tablet *vt = instance;
++	if (!vt) {
++		return;
++	}
++	if (vt->source) {
++		wl_event_source_remove(vt->source);
++	}
++	if (vt->fd >= 0) {
++		close(vt->fd);
++	}
++	if (vt->path) {
++		unlink(vt->path);
++		free(vt->path);
++	}
++	if (vt->cursor_shape) {
++		wl_list_remove(&vt->request_set_shape.link);
++	}
++	if (vt->active) {
++		wl_signal_emit_mutable(&vt->tool.events.destroy, &vt->tool);
++		wlr_tablet_finish(&vt->tablet);
++	}
++	free(vt);
++	instance = NULL;
++}
+diff --git a/virtual_tablet.h b/virtual_tablet.h
+new file mode 100644
+index 0000000..d56c36c
+--- /dev/null
++++ b/virtual_tablet.h
+@@ -0,0 +1,11 @@
++#ifndef CG_VIRTUAL_TABLET_H
++#define CG_VIRTUAL_TABLET_H
++
++#include "server.h"
++
++/* Creates the tablet and cursor shape protocols, and a virtual pen when
++ * THORNYUI_CAGE_TABLET_SOCK names a socket path to read pen events from. */
++void virtual_tablet_start(struct cg_server *server);
++void virtual_tablet_finish(struct cg_server *server);
++
++#endif
 diff --git a/xdg_shell.c b/xdg_shell.c
 index c7d94f8..01df638 100644
 --- a/xdg_shell.c

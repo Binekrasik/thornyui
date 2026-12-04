@@ -14,9 +14,9 @@ const DEFAULT_MIN_HEIGHT: f32 = 120.0;
 
 /// A vertical scrollable list of items.
 ///
-/// Scrolling is enabled by default (`ScrollPolicy::Always`), so trackpad and touch gestures have
-/// smooth kinetic coasting and animated overscroll bounce even on short lists, while mouse wheel
-/// scrolling glides smoothly whenever the list overflows. Items outside the viewport are skipped
+/// Scrolling is enabled by default (`ScrollPolicy::Always`), so trackpad, touch and stylus
+/// gestures have smooth kinetic coasting and animated overscroll bounce even on short lists,
+/// while mouse wheel scrolling glides smoothly whenever the list overflows. Items outside the viewport are skipped
 /// when painting.
 pub struct ListView<M> {
     items: Vec<Element<M>>,

@@ -1,16 +1,17 @@
 #!/bin/sh
 # Builds the cage that thornyui-app's cage test uses for layer surfaces, window icons, virtual
-# touch and interactive resizing.
+# touch and pen input, and interactive resizing.
 #
-# Stock cage 0.3.1 has no wlr-layer-shell and no xdg-toplevel-icon. thornyui-cage.patch adds
-# both, forwards title changes to the foreign toplevel protocol, resizes windows that have a
-# parent from their right and bottom edges, and reports layer geometry, icons, titles and resize
-# commits on stderr for the test. The result lands in target/thornyui-cage/cage, where
-# the test finds it.
+# Stock cage 0.3.1 has no wlr-layer-shell, xdg-toplevel-icon, tablet-v2 or cursor-shape-v1.
+# thornyui-cage.patch adds them with a virtual touchscreen and pen, forwards title changes to the
+# foreign toplevel protocol, resizes windows that have a parent from their right and bottom
+# edges, and reports layer geometry, icons, titles, resize commits and stylus cursors on stderr
+# for the test. The result lands in target/thornyui-cage/cage, where the test finds it.
 #
 # Needs meson, ninja, a C compiler, wayland-scanner and the development files of wlroots 0.20,
-# wayland-server, xkbcommon, pixman and libdrm. Without the wlroots and libdrm development
-# packages, on Fedora the script downloads them into the build directory, which needs no root.
+# wayland-server, wayland-protocols, xkbcommon, pixman and libdrm. Without the wlroots and libdrm
+# development packages, on Fedora the script downloads them into the build directory, which needs
+# no root.
 set -eu
 
 version=0.3.1

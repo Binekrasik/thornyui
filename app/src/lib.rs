@@ -93,7 +93,7 @@ mod window_tests;
 pub use app::{App, AppContext, AppEvent};
 pub use event::{
     Cursor, Event, Input, Key, KeyEvent, Modifiers, PointerButton, PointerKind, ScrollEvent,
-    ScrollSource, ScrollUnit,
+    ScrollSource, ScrollUnit, Stylus, StylusTool,
 };
 pub use runtime::{Error, run};
 pub use scroll::{ScrollAxes, ScrollPolicy, ScrollbarVisibility};

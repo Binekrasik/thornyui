@@ -54,7 +54,31 @@ selection, Wayland clipboard copy/cut/paste, undo/redo, editing by grapheme or
 (with Control) by word, and input method text. Surfaces keep scrolling off by
 default and enable physics scrolling automatically only when content overflows,
 while `list_view` and `carousel` enable smooth kinetic scrolling and trackpad /
-touch overscroll bounce by default.
+touch / stylus overscroll bounce by default.
+
+### Pointing devices
+
+The runtime keeps a mouse or trackpad, a touchscreen and a stylus apart, and
+widgets learn which one an event came from with `EventCx::pointer_kind`:
+
+- A mouse hovers, clicks, selects text and drags scrollbar thumbs. Dragging
+  over scrollable content does not scroll it; the wheel and trackpad do.
+- A finger taps like a click. Once it moves 8 logical pixels, the innermost
+  scroll container that can scroll that way takes the drag, cancels the press
+  and moves its content with the finger, and a quick lift lets it coast.
+- A stylus on a graphics tablet or pen display (`zwp_tablet_v2`) hovers like a
+  mouse, with its own cursor through `wp_cursor_shape_v1`, and its tip taps
+  and drags content like a finger, starting the drag after 6 pixels. Pressed on
+  a scrollbar, the tip drags the thumb instead. The first barrel button presses
+  the secondary button and the second the middle one. `EventCx::stylus` gives
+  the tool (pen, eraser and so on), pressure and tilt. While a stylus is in
+  range of a window, touches on it are ignored, so the hand holding the pen can
+  rest on the screen.
+
+A press belongs to the device that made it: only that device's release or lift
+ends it. A widget that wants a finger or stylus drag for itself, such as a
+slider, calls `EventCx::capture_drag` when pressed and then receives the drag
+as pointer movement.
 
 `cargo run -p thornyui-app --example counter` opens a small example window, and
 `cargo run -p thornyui-app --example text_and_scroll` showcases multi-line
@@ -145,7 +169,7 @@ backend and runs an app inside it. A second Wayland client then plays the
 user. It moves and clicks a virtual pointer, types on a virtual keyboard,
 changes the output's scale and mode, and reads and closes windows through the
 foreign toplevel protocol. The test checks the app's reports at each step, and
-checks pixels in screenshots when `grim` is installed. It runs six sessions:
+checks pixels in screenshots when `grim` is installed. It runs seven sessions:
 
 - Compositor-drawn decorations: widgets, keyboard focus, text editing, scale 2
   and a new output mode.
@@ -168,17 +192,25 @@ checks pixels in screenshots when `grim` is installed. It runs six sessions:
 - Interactive resizing: dragging a window's corner on a 144 Hz output. The test
   prints how many sizes the window committed per second and how long each took,
   and fails when the window falls behind the refresh rate.
+- Stylus input on a virtual pen: hover cursors, taps on a button and a text
+  field, dragging a list with coasting while a mouse drag over the same list
+  leaves it in place, dragging a scrollbar thumb, touches ignored while the pen
+  is in range, the barrel button opening the window menu, and moving the window
+  by its title bar.
 
-Stock cage has no layer shell, window icons, virtual touch, or interactive
-resizing, so the last three sessions need the patched cage that `app/tests/cage/build.sh` builds into
+Stock cage has no layer shell, window icons, tablets, cursor shapes, virtual
+touch or pen, or interactive resizing, so the last four sessions need the
+patched cage that `app/tests/cage/build.sh` builds into
 `target/thornyui-cage/cage`. The script downloads cage 0.3.1 and applies
-[`thornyui-cage.patch`](app/tests/cage/thornyui-cage.patch), which adds both
-protocols, sends title changes to other clients, resizes windows that have a
-parent from their right and bottom edges, and reports layer geometry, focus,
-icons, toplevel size limits and each resize commit on stderr for the test. It needs meson, ninja, a C compiler
-and the wlroots 0.20 development files, which it downloads on Fedora if they
-are missing. The test uses that cage when it exists, then `cage` on `PATH`,
-and skips the last three sessions on a cage without the layer shell.
+[`thornyui-cage.patch`](app/tests/cage/thornyui-cage.patch), which adds those
+protocols and a virtual touchscreen and pen that read events from sockets,
+sends title changes to other clients, resizes windows that have a parent from
+their right and bottom edges, and reports layer geometry, focus, icons,
+toplevel size limits, each resize commit and the stylus cursor on stderr for
+the test. It needs meson, ninja, a C compiler, the wayland-protocols
+development files and the wlroots 0.20 development files, which it downloads
+on Fedora if they are missing. The test uses that cage when it exists, then
+`cage` on `PATH`, and skips the last four sessions on any other cage.
 
 - `THORNYUI_CAGE=<path>` picks the cage binary.
 - `THORNYUI_CAGE_RENDERER=gles2` runs cage on the GPU instead of `pixman`.

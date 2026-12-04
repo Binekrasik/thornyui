@@ -6,7 +6,8 @@
 //! The orchestrator connects to the same compositor as a second Wayland client ([`driver`]) and
 //! uses:
 //!
-//! - `zwlr_virtual_pointer_v1` and `zwp_virtual_keyboard_v1` for mouse and keyboard input,
+//! - `zwlr_virtual_pointer_v1` and `zwp_virtual_keyboard_v1` for mouse and keyboard input, and
+//!   the patched cage's sockets for a virtual touchscreen and a virtual pen,
 //! - `zwlr_output_manager_v1` to change the output's scale and mode, which makes the compositor
 //!   reconfigure the windows,
 //! - `zwlr_foreign_toplevel_manager_v1` to read the windows' titles and app IDs and close them,
@@ -14,13 +15,13 @@
 //!
 //! The scenarios cover compositor and client decorations, several toplevels, popup menus and
 //! dialogs, and, with the patched cage `build.sh` next to this file builds, layer surfaces, window
-//! icons, text and scrolling, and interactive resizing. The patched cage reports what other
+//! icons, text and scrolling, interactive resizing, and stylus input. The patched cage reports what other
 //! clients cannot see on stderr, which the test reads from its log.
 //!
 //! The cage is `THORNYUI_CAGE`, else `target/thornyui-cage/cage` when `build.sh` built it, else
 //! `cage` on `PATH`. Without any, or with `THORNYUI_SKIP_CAGE` set, the test is skipped; with a
-//! cage that lacks the layer shell, only the scenarios that need the patched cage are. `THORNYUI_CAGE_RENDERER` picks
-//! the compositor's renderer (default `pixman`, which only takes shared-memory buffers, so the
+//! cage that is not the current patched one, only the scenarios that need it are.
+//! `THORNYUI_CAGE_RENDERER` picks the compositor's renderer (default `pixman`, which only takes shared-memory buffers, so the
 //! client is pointed at lavapipe unless `WGPU_ADAPTER_NAME` says otherwise), and
 //! `THORNYUI_CAGE_SHOTS` names a directory to keep the screenshots in.
 use std::{path::Path, process::ExitCode, time::Duration};
@@ -31,6 +32,7 @@ mod driver;
 mod layers;
 mod resizing;
 mod session;
+mod stylus;
 mod text_scroll;
 mod windows;
 
@@ -49,7 +51,7 @@ type Scenario = fn(&mut Session) -> Result<(), String>;
 
 /// Each scenario: its name, whether cage decorates windows, whether it needs the patched cage,
 /// and the steps.
-const SCENARIOS: [(&str, bool, bool, Scenario); 6] = [
+const SCENARIOS: [(&str, bool, bool, Scenario); 7] = [
     (
         "server-side decorations",
         true,
@@ -71,6 +73,7 @@ const SCENARIOS: [(&str, bool, bool, Scenario); 6] = [
         text_scroll::text_and_scrolling,
     ),
     ("interactive resizing", false, true, resizing::resizing),
+    ("stylus input", false, true, stylus::stylus),
 ];
 
 fn main() -> ExitCode {
@@ -96,7 +99,7 @@ fn main() -> ExitCode {
         }
         if needs_patch && !*patched.get_or_insert_with(|| is_patched(&cage)) {
             println!(
-                "cage test: skipping {name}: {} has no layer shell; run app/tests/cage/build.sh",
+                "cage test: skipping {name}: {} is not the patched cage; run app/tests/cage/build.sh",
                 cage.display()
             );
             continue;
@@ -119,12 +122,14 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Whether `cage` is the patched cage, which offers the layer shell and toplevel icons.
+/// Whether `cage` is the patched cage, which offers the layer shell, toplevel icons and tablets.
 fn is_patched(cage: &Path) -> bool {
     let check = || -> Result<bool, String> {
         let session = Session::start(cage, true)?;
         let driver = driver::Driver::connect(&session.socket(), &session.runtime_dir)?;
-        Ok(driver.offers("zwlr_layer_shell_v1") && driver.offers("xdg_toplevel_icon_manager_v1"))
+        Ok(driver.offers("zwlr_layer_shell_v1")
+            && driver.offers("xdg_toplevel_icon_manager_v1")
+            && driver.offers("zwp_tablet_manager_v2"))
     };
     check().unwrap_or(false)
 }

@@ -16,7 +16,7 @@ const DEFAULT_MIN_WIDTH: f32 = 160.0;
 ///
 /// Scrolling is enabled by default (`ScrollPolicy::Always`), mapping vertical wheel ticks to
 /// horizontal motion and providing floaty kinetic coasting and animated overscroll bounce on
-/// trackpads and touchscreens. Enable [`snap`](Carousel::snap) to spring to the nearest item
+/// trackpads, touchscreens and pen displays. Enable [`snap`](Carousel::snap) to spring to the nearest item
 /// after a fling or wheel step.
 pub struct Carousel<M> {
     items: Vec<Element<M>>,

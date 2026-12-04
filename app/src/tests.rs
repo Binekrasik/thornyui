@@ -1,8 +1,8 @@
 //! Behavior of the widget tree without a window: layout, input routing and widget state.
 use crate::{
     ClipboardRequest, CursorBlink, Decorations, Element, Input, Key, KeyEvent, Modifiers,
-    PointerButton, ScrollSource, ScrollUnit, ScrollbarVisibility, Size, Ui, Unhandled, WidgetExt,
-    WindowState, decorate,
+    PointerButton, ScrollSource, ScrollUnit, ScrollbarVisibility, Size, Stylus, StylusTool, Ui,
+    Unhandled, WidgetExt, WindowState, decorate,
     event::Cursor,
     hstack, vstack,
     widgets::{button, carousel, list_view, multiline_text, spacer, text, text_area, text_input},
@@ -1137,4 +1137,231 @@ fn text_cursor_blinks_at_configured_rate_and_resets_on_input() {
     assert!(harness.ui.tick_wake_at(past_timeout));
     assert_eq!(count_quads(&mut harness), quads_on);
     assert_eq!(harness.ui.next_wake_at(past_timeout), None);
+}
+
+/// A list of buttons, for drag-scrolling tests.
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "views take the state by reference"
+)]
+fn button_list(_: &u32) -> Element<u32> {
+    let mut lv = list_view([])
+        .height(180.0)
+        .spacing(8.0)
+        .padding(8.0)
+        .scrollbars(ScrollbarVisibility::Always);
+    for i in 0..20 {
+        lv = lv.push(
+            button(format!("Item {i}"))
+                .on_press(1)
+                .name(format!("item-{i}")),
+        );
+    }
+    lv.name("lv")
+}
+
+fn pen(x: f32, y: f32, time_ms: u32) -> Input {
+    Input::StylusMoved {
+        x,
+        y,
+        stylus: Stylus {
+            tool: StylusTool::Pen,
+            pressure: 0.5,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+        },
+        time_ms,
+    }
+}
+
+#[test]
+fn stylus_hovers_taps_and_drags_content_like_a_finger() {
+    let mut harness = Harness::new(0_u32, button_list, |count, delta| *count += delta);
+    let item0 = harness.bounds("item-0");
+    let (cx, cy) = (item0.x + item0.width * 0.5, item0.y + item0.height * 0.5);
+    let t0 = Instant::now();
+    let at = |ms: u64| t0 + Duration::from_millis(ms);
+
+    // Hovering moves the hover without pressing anything.
+    harness
+        .ui
+        .input_at(pen(cx, cy, 0), at(0), &mut harness.text);
+    assert_eq!(
+        harness.ui.hover(),
+        harness.ui.find_named("item-0").map(|(id, _)| id)
+    );
+    assert_eq!(harness.ui.take_messages(), Vec::<u32>::new());
+
+    // A tap with a little jitter presses the button.
+    let down = |ms| Input::StylusDown { time_ms: ms };
+    let up = |ms| Input::StylusUp { time_ms: ms };
+    harness.ui.input_at(down(10), at(10), &mut harness.text);
+    harness
+        .ui
+        .input_at(pen(cx + 2.0, cy + 1.0, 20), at(20), &mut harness.text);
+    harness.ui.input_at(up(30), at(30), &mut harness.text);
+    assert_eq!(harness.ui.take_messages(), vec![1], "a stylus tap clicks");
+
+    // Dragging the tip past the slop scrolls the list instead of clicking, and it coasts on.
+    let (sx, sy) = (cx, cy + 90.0);
+    harness
+        .ui
+        .input_at(pen(sx, sy, 600), at(600), &mut harness.text);
+    harness.ui.input_at(down(600), at(600), &mut harness.text);
+    for step in 1_u16..=6 {
+        let ms = 600 + u64::from(step) * 10;
+        harness.ui.input_at(
+            pen(
+                sx,
+                sy - f32::from(step) * 14.0,
+                u32::try_from(ms).unwrap_or(0),
+            ),
+            at(ms),
+            &mut harness.text,
+        );
+    }
+    harness.ui.input_at(up(665), at(665), &mut harness.text);
+    assert!(
+        harness.ui.take_messages().is_empty(),
+        "a stylus drag must not click the button it started on"
+    );
+    let after_drag = harness.bounds("item-0").y;
+    assert!(
+        after_drag < item0.y - 50.0,
+        "the list follows the tip: {} -> {after_drag}",
+        item0.y
+    );
+    let mut t = at(665);
+    for _ in 0..20 {
+        t += Duration::from_millis(16);
+        harness.ui.animate_at(t, &mut harness.text);
+    }
+    let after_coast = harness.bounds("item-0").y;
+    assert!(
+        after_coast < after_drag - 20.0,
+        "a stylus fling coasts: {after_drag} -> {after_coast}"
+    );
+
+    // Leaving range clears the hover.
+    harness.ui.input_at(Input::StylusLeft, t, &mut harness.text);
+    assert_eq!(harness.ui.hover(), None);
+}
+
+#[test]
+fn a_mouse_drag_over_content_does_not_scroll_it() {
+    let mut harness = Harness::new(0_u32, button_list, |count, delta| *count += delta);
+    let item1 = harness.bounds("item-1");
+    let (cx, cy) = (item1.x + item1.width * 0.5, item1.y + item1.height * 0.5);
+    harness.move_to(cx, cy);
+    harness.button(true);
+    for step in 1_u16..=6 {
+        harness.move_to(cx, cy - f32::from(step) * 14.0);
+    }
+    harness.button(false);
+    assert!(close(harness.bounds("item-1").y, item1.y), "the list stays");
+    assert_eq!(harness.state, 0, "the release lands outside the button");
+}
+
+#[test]
+fn a_stylus_drags_the_scrollbar_thumb_instead_of_the_content() {
+    let mut harness = Harness::new(0_u32, button_list, |count, delta| *count += delta);
+    let lv = harness.bounds("lv");
+    let row0 = harness.bounds("item-0").y;
+    let (bar_x, thumb_y) = (lv.x + lv.width - 5.0, lv.y + 12.0);
+    let t0 = Instant::now();
+    let at = |ms: u64| t0 + Duration::from_millis(ms);
+    harness
+        .ui
+        .input_at(pen(bar_x, thumb_y, 0), at(0), &mut harness.text);
+    harness
+        .ui
+        .input_at(Input::StylusDown { time_ms: 0 }, at(0), &mut harness.text);
+    for step in 1_u16..=7 {
+        let ms = u64::from(step) * 10;
+        harness.ui.input_at(
+            pen(bar_x, thumb_y + f32::from(step) * 10.0, 0),
+            at(ms),
+            &mut harness.text,
+        );
+    }
+    harness
+        .ui
+        .input_at(Input::StylusUp { time_ms: 80 }, at(80), &mut harness.text);
+    // Moving the thumb down scrolls the content up, by more than the thumb travelled; dragging
+    // the content itself would have moved it down into overscroll.
+    let after = harness.bounds("item-0").y;
+    assert!(
+        after < row0 - 100.0,
+        "thumb drag scrolls: {row0} -> {after}"
+    );
+}
+
+#[test]
+fn a_stylus_in_range_rejects_the_palm_on_the_touchscreen() {
+    let mut harness = Harness::new(0_u32, button_list, |count, delta| *count += delta);
+    let item0 = harness.bounds("item-0");
+    let (cx, cy) = (item0.x + item0.width * 0.5, item0.y + item0.height * 0.5);
+    let touch_down = Input::TouchDown {
+        id: 3,
+        x: cx,
+        y: cy,
+        time_ms: 0,
+    };
+    let touch_up = Input::TouchUp { id: 3, time_ms: 10 };
+
+    // A palm already on the screen when the pen comes into range is cancelled.
+    harness.input(touch_down.clone());
+    assert!(harness.ui.pressed().is_some());
+    harness.input(pen(300.0, 250.0, 5));
+    assert_eq!(harness.ui.pressed(), None, "the palm's press is cancelled");
+    harness.input(touch_up.clone());
+
+    // While the pen stays in range, touches do nothing.
+    harness.input(touch_down.clone());
+    harness.input(touch_up.clone());
+    assert_eq!(harness.state, 0);
+
+    // Once it leaves, touch works again.
+    harness.input(Input::StylusLeft);
+    harness.input(touch_down);
+    harness.input(touch_up);
+    assert_eq!(harness.state, 1);
+}
+
+#[test]
+fn stylus_and_mouse_presses_stay_apart() {
+    let mut harness = Harness::new(0_u32, button_list, |count, delta| *count += delta);
+    let item0 = harness.bounds("item-0");
+    let (cx, cy) = (item0.x + item0.width * 0.5, item0.y + item0.height * 0.5);
+
+    // A mouse release does not end the stylus's press, and the mouse cannot press meanwhile.
+    harness.input(pen(cx, cy, 0));
+    harness.input(Input::StylusDown { time_ms: 0 });
+    harness.move_to(cx, cy);
+    harness.button(true);
+    harness.button(false);
+    assert_eq!(harness.state, 0, "the mouse release belongs to no press");
+    assert!(harness.ui.pressed().is_some(), "the stylus press holds");
+    harness.input(Input::StylusUp { time_ms: 20 });
+    assert_eq!(harness.state, 1, "the stylus lift clicks");
+
+    // The barrel button presses the secondary button where the pen hovers; buttons ignore it.
+    harness.input(Input::StylusButton {
+        button: PointerButton::Right,
+        pressed: true,
+    });
+    assert!(harness.ui.pressed().is_some());
+    harness.input(Input::StylusButton {
+        button: PointerButton::Right,
+        pressed: false,
+    });
+    assert_eq!(harness.ui.pressed(), None);
+    assert_eq!(harness.state, 1);
+
+    // Leaving range mid-press cancels the press.
+    harness.input(Input::StylusDown { time_ms: 40 });
+    harness.input(Input::StylusLeft);
+    assert_eq!(harness.ui.pressed(), None);
+    harness.input(Input::StylusUp { time_ms: 50 });
+    assert_eq!(harness.state, 1);
 }

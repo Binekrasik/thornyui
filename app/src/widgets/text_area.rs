@@ -6,6 +6,7 @@ use crate::{
     },
     text_edit::{EditAction, EditState, Selection, handle_key, splice_preedit},
     ui::{Axis, EventCx, LayoutCx, PaintCx, Size, Status, Widget},
+    widgets::scroll_view::capture_scrollbar_drag,
 };
 use std::any::Any;
 use thornyui::{
@@ -491,13 +492,13 @@ impl<M: Clone> TextArea<M> {
                     Some(Status::Ignored)
                 }
             }
-            Event::TouchScrollStart { dx, dy, .. } => {
+            Event::DragScrollStart { dx, dy, .. } => {
                 self.sync_scroll_bounds(cx);
                 let state = cx.state_mut::<TextAreaState>();
                 let handled =
                     state
                         .scroll
-                        .handle_touch_start(dx, dy, axes, ScrollPolicy::OverflowOnly, now);
+                        .handle_drag_start(dx, dy, axes, ScrollPolicy::OverflowOnly, now);
                 let anim = state.scroll.is_animating(self.scrollbars);
                 if handled {
                     cx.request_paint();
@@ -509,9 +510,9 @@ impl<M: Clone> TextArea<M> {
                     Some(Status::Ignored)
                 }
             }
-            Event::TouchScrollMove { dx, dy, .. } => {
+            Event::DragScrollMove { dx, dy, .. } => {
                 self.sync_scroll_bounds(cx);
-                cx.state_mut::<TextAreaState>().scroll.handle_touch_move(
+                cx.state_mut::<TextAreaState>().scroll.handle_drag_move(
                     dx,
                     dy,
                     axes,
@@ -521,10 +522,10 @@ impl<M: Clone> TextArea<M> {
                 cx.request_paint();
                 Some(Status::Handled)
             }
-            Event::TouchScrollEnd { .. } | Event::TouchScrollCancel => {
+            Event::DragScrollEnd { .. } | Event::DragScrollCancel => {
                 self.sync_scroll_bounds(cx);
                 let state = cx.state_mut::<TextAreaState>();
-                state.scroll.handle_touch_end(
+                state.scroll.handle_drag_end(
                     axes,
                     ScrollPolicy::OverflowOnly,
                     now,
@@ -654,6 +655,7 @@ impl<M: Clone> TextArea<M> {
             (hit, state.scroll.is_animating(self.scrollbars))
         };
         if bar_handled.0 {
+            capture_scrollbar_drag(cx, true);
             cx.request_paint();
             if bar_handled.1 {
                 cx.request_animation_frame();

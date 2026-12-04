@@ -40,7 +40,7 @@ const SCROLLBAR_HOLD: Duration = Duration::from_millis(800);
 /// How long an auto-hiding scrollbar takes to fade out.
 const SCROLLBAR_FADE: Duration = Duration::from_millis(300);
 
-/// Initial travel (logical px) used to lock a 2D finger/touch gesture onto one axis.
+/// Initial travel (logical px) used to lock a 2D finger, touch or stylus gesture onto one axis.
 const AXIS_LOCK_DECIDE_PX: f32 = 6.0;
 /// Minor/major ratio at gesture start that opts directly into free 2D panning (~33°–57°).
 const AXIS_LOCK_DIAGONAL_RATIO: f32 = 0.65;
@@ -108,8 +108,8 @@ pub enum ScrollPolicy {
     /// Scrolling is disabled while content fits within bounds and turns on only on overflow.
     #[default]
     OverflowOnly,
-    /// Scrolling and trackpad/touch overscroll bounce are active even when content fits, as on
-    /// list views and carousels.
+    /// Scrolling and trackpad, touch and stylus overscroll bounce are active even when content
+    /// fits, as on list views and carousels.
     Always,
 }
 
@@ -231,7 +231,7 @@ pub fn inv_rubber_band(visual: f32, viewport: f32) -> f32 {
 enum AxisMode {
     #[default]
     Idle,
-    /// Direct 1:1 tracking (trackpad fingers down or touch drag active).
+    /// Direct 1:1 tracking (trackpad fingers down, or a touch or stylus drag active).
     Dragging { raw_overscroll: f32 },
     /// Inertial kinetic coasting after fingers lift.
     Coasting {
@@ -301,12 +301,13 @@ impl AxisPhysics {
         )
     }
 
-    /// Whether this axis is actively coasting fast enough that a touch down should stop it.
+    /// Whether this axis is actively coasting fast enough that a touch or stylus down should stop
+    /// it.
     pub fn is_flinging(&self) -> bool {
         matches!(self.mode, AxisMode::Coasting { .. }) && self.velocity.abs() > MIN_FLING_VELOCITY
     }
 
-    /// Begins a direct-manipulation drag (trackpad or touchscreen), immediately catching any
+    /// Begins a direct-manipulation drag (trackpad, touchscreen or stylus), immediately catching any
     /// ongoing fling or spring without jumping.
     pub fn begin_drag(&mut self) {
         let raw_overscroll = if self.offset < 0.0 {
@@ -678,9 +679,10 @@ pub struct ScrollState {
     pub bar_hovered: Option<Axis>,
     /// Active scrollbar thumb drag: `(axis, grab_offset_in_thumb)`.
     pub bar_drag: Option<(Axis, f32)>,
-    /// Directional axis lock for 2D trackpad/touch gestures.
+    /// Directional axis lock for 2D trackpad, touch and stylus gestures.
     axis_lock: AxisLock,
-    /// Timestamp of the last 2D finger/touch sample, for resetting the axis lock after a pause.
+    /// Timestamp of the last 2D finger, touch or stylus sample, for resetting the axis lock after
+    /// a pause.
     last_gesture_at: Option<Instant>,
 }
 
@@ -994,11 +996,11 @@ impl ScrollState {
         handled
     }
 
-    /// Starts a touchscreen drag if this container can scroll along the drag's dominant axis.
+    /// Starts a touch or stylus drag if this container can scroll along the drag's dominant axis.
     ///
-    /// Note: finger movement `(dx, dy)` in screen space moves content with the finger, so scroll
+    /// Finger or tip movement `(dx, dy)` in screen space moves content with the finger, so scroll
     /// offset changes by `(-dx, -dy)`.
-    pub fn handle_touch_start(
+    pub fn handle_drag_start(
         &mut self,
         dx: f32,
         dy: f32,
@@ -1053,8 +1055,8 @@ impl ScrollState {
         true
     }
 
-    /// Continues a claimed touchscreen drag with incremental finger step `(dx, dy)`.
-    pub fn handle_touch_move(
+    /// Continues a claimed touch or stylus drag with the step `(dx, dy)` since the last event.
+    pub fn handle_drag_move(
         &mut self,
         dx: f32,
         dy: f32,
@@ -1078,8 +1080,8 @@ impl ScrollState {
         self.poke_scrollbar(now);
     }
 
-    /// Ends a touchscreen drag and starts kinetic coasting / overscroll spring-back.
-    pub fn handle_touch_end(
+    /// Ends a touch or stylus drag and starts kinetic coasting / overscroll spring-back.
+    pub fn handle_drag_end(
         &mut self,
         axes: ScrollAxes,
         policy: ScrollPolicy,

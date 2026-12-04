@@ -18,6 +18,7 @@ mod gpu;
 mod icon;
 mod keyboard;
 mod surface;
+mod tablet;
 mod wayland;
 
 use crate::{
@@ -39,6 +40,7 @@ use smithay_client_toolkit::{
     data_device_manager::{
         DataDeviceManagerState, data_device::DataDevice, data_source::CopyPasteSource,
     },
+    globals::GlobalData,
     output::OutputState,
     reexports::{
         calloop::{
@@ -76,7 +78,11 @@ use wayland_client::{
 };
 use wayland_protocols::{
     wp::{
+        cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1,
         fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
+        tablet::zv2::client::{
+            zwp_tablet_manager_v2::ZwpTabletManagerV2, zwp_tablet_seat_v2::ZwpTabletSeatV2,
+        },
         text_input::zv3::client::{
             zwp_text_input_manager_v3::ZwpTextInputManagerV3,
             zwp_text_input_v3::{self, ZwpTextInputV3},
@@ -217,6 +223,8 @@ struct Globals {
     fractional: Option<WpFractionalScaleManagerV1>,
     viewporter: Option<WpViewporter>,
     text_input: Option<ZwpTextInputManagerV3>,
+    tablet: Option<ZwpTabletManagerV2>,
+    cursor_shape: Option<WpCursorShapeManagerV1>,
 }
 
 struct IconManager {
@@ -253,8 +261,12 @@ struct Seat {
     keyboard_focus: Option<WindowId>,
     pointer_focus: Option<WindowId>,
     touch_focus: HashMap<i32, WindowId>,
+    /// The seat's tablets and their tools.
+    tablets: Option<ZwpTabletSeatV2>,
+    tools: Vec<tablet::Tool>,
     modifiers: Modifiers,
-    /// The serial of the last button, touch or key press, which grabs, moves and clipboard need.
+    /// The serial of the last button, touch, stylus or key press, which grabs, moves and
+    /// clipboard need.
     serial: Option<u32>,
     /// The cursor last shown, or `None` after the pointer entered a surface.
     cursor: Option<Cursor>,
@@ -323,13 +335,21 @@ impl<A: App> State<A> {
         let text_input = globals
             .bind::<ZwpTextInputManagerV3, _, _>(&qh, 1..=1, ())
             .ok();
+        let tablet = globals
+            .bind::<ZwpTabletManagerV2, _, _>(&qh, 1..=1, ())
+            .ok();
+        let cursor_shape = globals
+            .bind::<WpCursorShapeManagerV1, _, _>(&qh, 1..=1, GlobalData)
+            .ok();
         log::debug!(
-            "protocols: layer shell {}, toplevel icons {}, fractional scale {}, text input {}, data device {}",
+            "protocols: layer shell {}, toplevel icons {}, fractional scale {}, text input {}, data device {}, tablet {}, cursor shape {}",
             layer_shell.is_some(),
             icons.is_some(),
             fractional.is_some(),
             text_input.is_some(),
-            data_device_manager.is_some()
+            data_device_manager.is_some(),
+            tablet.is_some(),
+            cursor_shape.is_some()
         );
         Ok(Self {
             windows: BTreeMap::new(),
@@ -348,6 +368,8 @@ impl<A: App> State<A> {
                 fractional,
                 viewporter,
                 text_input,
+                tablet,
+                cursor_shape,
             },
             app,
             text: TextSystem::new(),
@@ -702,6 +724,9 @@ impl<A: App> State<A> {
             }
             seat.touch_focus
                 .retain(|_, window_id| *window_id != closing);
+            for tool in &mut seat.tools {
+                tool.forget(closing);
+            }
             if let Some(text_input) = &mut seat.text_input
                 && text_input.focus == Some(closing)
             {
@@ -1495,6 +1520,11 @@ impl<A: App> State<A> {
     }
 
     fn sync_cursor(&mut self) {
+        for tool in &mut self.seat.tools {
+            if let Some(window) = tool.focus().and_then(|id| self.windows.get(&id)) {
+                tool.set_cursor(window.ui.cursor());
+            }
+        }
         let Some(id) = self.seat.pointer_focus else {
             return;
         };

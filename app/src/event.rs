@@ -24,7 +24,7 @@ pub enum ScrollSource {
     Continuous,
 }
 
-/// Whether a pointer interaction came from a mouse or a touchscreen.
+/// Which kind of device a pointer interaction came from.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum PointerKind {
     /// A mouse or trackpad pointer.
@@ -32,6 +32,39 @@ pub enum PointerKind {
     Mouse,
     /// A finger on a touchscreen.
     Touch,
+    /// A pen or other tool on a graphics tablet or pen display.
+    Stylus,
+}
+
+/// The physical tool a stylus event came from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum StylusTool {
+    /// The writing end of a pen.
+    #[default]
+    Pen,
+    /// The eraser end of a pen, or a separate eraser.
+    Eraser,
+    /// A brush-shaped tool.
+    Brush,
+    /// A pencil-shaped tool.
+    Pencil,
+    /// An airbrush-shaped tool.
+    Airbrush,
+    /// A puck, lens cursor or any other tool.
+    Other,
+}
+
+/// What a stylus reports alongside its position.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Stylus {
+    /// The tool in use.
+    pub tool: StylusTool,
+    /// How hard the tip presses, from 0 (hovering or no pressure axis) to 1 (full pressure).
+    pub pressure: f32,
+    /// The tool's tilt along the window's horizontal axis in degrees, positive toward the right.
+    pub tilt_x: f32,
+    /// The tool's tilt along the window's vertical axis in degrees, positive toward the bottom.
+    pub tilt_y: f32,
 }
 
 /// A scroll event delivered to a widget.
@@ -251,6 +284,38 @@ pub enum Input {
     },
     /// All active touch points were cancelled by the compositor.
     TouchCancel,
+    /// A stylus came into range of the window or moved, hovering or touching it. The first
+    /// event after [`Input::StylusLeft`] brings the stylus into range.
+    StylusMoved {
+        /// Horizontal position.
+        x: f32,
+        /// Vertical position.
+        y: f32,
+        /// The tool, pressure and tilt.
+        stylus: Stylus,
+        /// Event timestamp in milliseconds.
+        time_ms: u32,
+    },
+    /// The stylus tip touched the window at the last stylus position.
+    StylusDown {
+        /// Event timestamp in milliseconds.
+        time_ms: u32,
+    },
+    /// The stylus tip lifted off the window.
+    StylusUp {
+        /// Event timestamp in milliseconds.
+        time_ms: u32,
+    },
+    /// A button on the stylus barrel went down or up at the last stylus position.
+    StylusButton {
+        /// The button: [`PointerButton::Right`] for the first barrel button,
+        /// [`PointerButton::Middle`] for the second.
+        button: PointerButton,
+        /// Whether it went down.
+        pressed: bool,
+    },
+    /// The stylus left the window or went out of the tablet's range.
+    StylusLeft,
     /// A key went down or up.
     Key(KeyEvent),
     /// An input method committed text.
@@ -307,21 +372,23 @@ pub enum Event {
     PointerCancelled,
     /// A scroll gesture or mouse wheel tick over the widget or its descendants.
     Scroll(ScrollEvent),
-    /// A touch drag began over the widget or its descendants.
-    TouchScrollStart {
+    /// A touch or stylus drag began over the widget or its descendants. A scroll container that
+    /// returns [`Status::Handled`](crate::Status::Handled) takes the drag: it receives the rest of
+    /// it, and the press it started with is cancelled.
+    DragScrollStart {
         /// Current horizontal position.
         x: f32,
         /// Current vertical position.
         y: f32,
-        /// Initial horizontal displacement since touch down.
+        /// Initial horizontal displacement since the finger or tip went down.
         dx: f32,
-        /// Initial vertical displacement since touch down.
+        /// Initial vertical displacement since the finger or tip went down.
         dy: f32,
         /// Event timestamp in milliseconds.
         time_ms: u32,
     },
-    /// A claimed touch scroll drag moved.
-    TouchScrollMove {
+    /// A drag the widget took with [`Event::DragScrollStart`] moved.
+    DragScrollMove {
         /// Current horizontal position.
         x: f32,
         /// Current vertical position.
@@ -333,13 +400,13 @@ pub enum Event {
         /// Event timestamp in milliseconds.
         time_ms: u32,
     },
-    /// A claimed touch scroll drag ended (finger lifted).
-    TouchScrollEnd {
+    /// A drag the widget took ended because the finger or tip lifted.
+    DragScrollEnd {
         /// Event timestamp in milliseconds.
         time_ms: u32,
     },
-    /// A claimed touch scroll drag was cancelled.
-    TouchScrollCancel,
+    /// A drag the widget took was cancelled.
+    DragScrollCancel,
     /// An animation tick requested with [`EventCx::request_animation_frame`](crate::EventCx::request_animation_frame).
     AnimationFrame {
         /// The current animation timestamp.

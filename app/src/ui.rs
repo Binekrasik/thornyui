@@ -7,7 +7,7 @@
 use crate::{
     event::{
         Cursor, Event, Input, Key, KeyEvent, Modifiers, PointerButton, PointerKind, ScrollEvent,
-        ScrollSource, ScrollUnit,
+        ScrollSource, ScrollUnit, Stylus,
     },
     text_edit::CursorBlink,
     window::{WindowAction, WindowState},
@@ -29,8 +29,15 @@ pub const MULTI_CLICK_DISTANCE: f32 = 4.0;
 /// How far apart, in logical pixels, two touch taps of a multiple tap may be.
 const MULTI_CLICK_DISTANCE_TOUCH: f32 = 16.0;
 
-/// How far a touch finger must move before a press becomes a touch scroll drag.
+/// How far apart, in logical pixels, two stylus taps of a multiple tap may be.
+const MULTI_CLICK_DISTANCE_STYLUS: f32 = 8.0;
+
+/// How far a touch finger must move before a press becomes a drag-scroll.
 const TOUCH_SLOP: f32 = 8.0;
+
+/// How far the stylus tip must move before a press becomes a drag-scroll. A tip is more precise
+/// than a finger, so it starts dragging sooner.
+const STYLUS_SLOP: f32 = 6.0;
 
 /// How long a wheel scroll gesture stays latched to one scroller without new ticks.
 const SCROLL_LATCH_TIMEOUT: Duration = Duration::from_millis(300);
@@ -551,6 +558,8 @@ pub struct EventCx<'a, M> {
     modifiers: Modifiers,
     has_focus: bool,
     pointer_kind: PointerKind,
+    stylus: Option<Stylus>,
+    drag_captured: &'a mut bool,
     now: Instant,
     scale: f32,
     reduce_motion: bool,
@@ -633,9 +642,22 @@ impl<'a, M> EventCx<'a, M> {
         self.has_focus
     }
 
-    /// Whether the current pointer event came from a mouse or a touchscreen.
+    /// Whether the current pointer event came from a mouse, a touchscreen or a stylus.
     pub const fn pointer_kind(&self) -> PointerKind {
         self.pointer_kind
+    }
+
+    /// The tool, pressure and tilt of the stylus when the current pointer event came from one.
+    pub const fn stylus(&self) -> Option<Stylus> {
+        self.stylus
+    }
+
+    /// Keeps the touch or stylus press this widget is handling from becoming a drag-scroll of an
+    /// enclosing scroll container. The widget then receives the drag as [`Event::PointerMoved`],
+    /// as it would from a mouse. Call it while handling [`Event::PointerPressed`], for example
+    /// when the press lands on a scrollbar thumb or a slider.
+    pub fn capture_drag(&mut self) {
+        *self.drag_captured = true;
     }
 
     /// The timestamp of this event.
@@ -714,14 +736,42 @@ struct ScrollLatch {
     pointer: (f32, f32),
 }
 
-/// Active primary touch gesture state.
+/// What a drag gesture comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GestureSource {
+    /// The touch point with this identifier.
+    Touch(i32),
+    /// The stylus tip.
+    Stylus,
+}
+
+impl GestureSource {
+    const fn kind(self) -> PointerKind {
+        match self {
+            Self::Touch(_) => PointerKind::Touch,
+            Self::Stylus => PointerKind::Stylus,
+        }
+    }
+}
+
+/// A finger or stylus tip that is down: a press until it moves past the slop, then possibly a
+/// drag-scroll that `scroller` took.
 #[derive(Clone, Debug)]
-struct TouchGesture {
-    id: i32,
+struct Gesture {
+    source: GestureSource,
     start: (f32, f32),
     last: (f32, f32),
     path: Vec<WidgetId>,
     scroller: Option<WidgetId>,
+    /// Whether the pressed widget keeps the drag for itself with [`EventCx::capture_drag`].
+    captured: bool,
+}
+
+/// A stylus in range of the window.
+#[derive(Clone, Copy, Debug)]
+struct StylusPointer {
+    position: (f32, f32),
+    info: Stylus,
 }
 
 /// One window's retained widget tree, interaction state and pending messages.
@@ -735,9 +785,12 @@ pub struct Ui<M> {
     interaction: Interaction,
     pointer: Option<(f32, f32)>,
     press_button: Option<PointerButton>,
+    /// The device that made the press in progress, whose release alone ends it.
+    press_kind: PointerKind,
     last_click: Option<Click>,
     scroll_latch: Option<ScrollLatch>,
-    touch: Option<TouchGesture>,
+    gesture: Option<Gesture>,
+    stylus: Option<StylusPointer>,
     modifiers: Modifiers,
     states: States,
     ime_cursors: HashMap<WidgetId, Bounds>,
@@ -768,9 +821,11 @@ impl<M> Ui<M> {
             interaction: Interaction::default(),
             pointer: None,
             press_button: None,
+            press_kind: PointerKind::Mouse,
             last_click: None,
             scroll_latch: None,
-            touch: None,
+            gesture: None,
+            stylus: None,
             modifiers: Modifiers::default(),
             states: States::new(),
             ime_cursors: HashMap::new(),
@@ -980,10 +1035,15 @@ impl<M> Ui<M> {
     }
 
     fn refresh_hover(&mut self) {
-        if self.touch.is_some() {
+        if self
+            .gesture
+            .as_ref()
+            .is_some_and(|g| g.source.kind() == PointerKind::Touch)
+        {
             return;
         }
-        if let (Some(root), Some((x, y))) = (&self.root, self.pointer) {
+        let point = self.stylus.map(|stylus| stylus.position).or(self.pointer);
+        if let (Some(root), Some((x, y))) = (&self.root, point) {
             let target = hit(root, x, y, &self.states);
             if target != self.interaction.hover {
                 self.interaction.hover = target;
@@ -1076,10 +1136,14 @@ impl<M> Ui<M> {
             Input::PointerLeft => {
                 self.pointer = None;
                 self.scroll_latch = None;
-                if self.interaction.hover.take().is_some() {
+                let target = self.stylus.and_then(|stylus| self.hit_at(stylus.position));
+                if target != self.interaction.hover {
+                    self.interaction.hover = target;
                     self.needs_paint = true;
                 }
-                self.cancel_press(now, text);
+                if self.press_kind == PointerKind::Mouse {
+                    self.cancel_press(now, text);
+                }
             }
             Input::PointerButton {
                 button,
@@ -1100,14 +1164,15 @@ impl<M> Ui<M> {
             } => self.scroll(
                 delta_x, delta_y, unit, source, stop_x, stop_y, time_ms, now, text,
             ),
-            Input::TouchDown { id, x, y, time_ms } => {
-                self.touch_down(id, x, y, time_ms, now, text);
-            }
-            Input::TouchMotion { id, x, y, time_ms } => {
-                self.touch_motion(id, x, y, time_ms, now, text);
-            }
-            Input::TouchUp { id, time_ms } => self.touch_up(id, time_ms, now, text),
-            Input::TouchCancel => self.touch_cancel(now, text),
+            Input::TouchDown { .. }
+            | Input::TouchMotion { .. }
+            | Input::TouchUp { .. }
+            | Input::TouchCancel
+            | Input::StylusMoved { .. }
+            | Input::StylusDown { .. }
+            | Input::StylusUp { .. }
+            | Input::StylusButton { .. }
+            | Input::StylusLeft => self.route_touch_or_stylus(&input, now, text),
             Input::Key(event) => return self.key(event, now, text),
             Input::Commit(committed) => {
                 let handled = self.interaction.focus.is_some_and(|focus| {
@@ -1156,13 +1221,74 @@ impl<M> Ui<M> {
                 } else {
                     self.modifiers = Modifiers::default();
                     self.scroll_latch = None;
-                    self.touch_cancel(now, text);
+                    self.cancel_gesture(now, text);
                     self.cancel_press(now, text);
                 }
             }
             Input::Modifiers(modifiers) => self.modifiers = modifiers,
         }
         None
+    }
+
+    fn route_touch_or_stylus(&mut self, input: &Input, now: Instant, text: &mut TextSystem) {
+        match *input {
+            Input::TouchDown { id, x, y, time_ms } => {
+                // A hand resting on the screen while a stylus is in range is not input.
+                if self.stylus.is_none() {
+                    self.begin_gesture(GestureSource::Touch(id), x, y, time_ms, now, text);
+                }
+            }
+            Input::TouchMotion { id, x, y, time_ms } => {
+                if self.gesture_from(GestureSource::Touch(id)) {
+                    self.gesture_motion(x, y, time_ms, now, text);
+                }
+            }
+            Input::TouchUp { id, time_ms } => {
+                if self.gesture_from(GestureSource::Touch(id)) {
+                    self.end_gesture(time_ms, now, text);
+                }
+            }
+            Input::TouchCancel => {
+                if self
+                    .gesture
+                    .as_ref()
+                    .is_some_and(|g| g.source.kind() == PointerKind::Touch)
+                {
+                    self.cancel_gesture(now, text);
+                }
+            }
+            Input::StylusMoved {
+                x,
+                y,
+                stylus,
+                time_ms,
+            } => self.stylus_moved(x, y, stylus, time_ms, now, text),
+            Input::StylusDown { time_ms } => {
+                if let Some(stylus) = self.stylus
+                    && self.gesture.is_none()
+                {
+                    let (x, y) = stylus.position;
+                    self.begin_gesture(GestureSource::Stylus, x, y, time_ms, now, text);
+                }
+            }
+            Input::StylusUp { time_ms } => {
+                if self.gesture_from(GestureSource::Stylus) {
+                    self.end_gesture(time_ms, now, text);
+                }
+            }
+            Input::StylusButton { button, pressed } => {
+                if let Some(stylus) = self.stylus {
+                    let (x, y) = stylus.position;
+                    if pressed {
+                        self.press_at(x, y, button, PointerKind::Stylus, now, text);
+                    } else {
+                        self.release_at(x, y, button, PointerKind::Stylus, now, text);
+                    }
+                }
+            }
+            Input::StylusLeft => self.stylus_left(now, text),
+            _ => {}
+        }
     }
 
     fn pointer_moved(&mut self, x: f32, y: f32, now: Instant, text: &mut TextSystem) {
@@ -1172,22 +1298,30 @@ impl<M> Ui<M> {
         {
             self.scroll_latch = None;
         }
+        self.hover_moved(x, y, PointerKind::Mouse, now, text);
+    }
+
+    /// Moves the hover to what a mouse or a hovering stylus points at, and sends the movement to
+    /// the widget that the same device pressed, or else to the hovered widget.
+    fn hover_moved(
+        &mut self,
+        x: f32,
+        y: f32,
+        kind: PointerKind,
+        now: Instant,
+        text: &mut TextSystem,
+    ) {
         let target = self.hit(x, y);
         if target != self.interaction.hover {
             self.interaction.hover = target;
             self.needs_paint = true;
         }
-        if let Some(pressed) = self.interaction.pressed {
+        let pressed = self.interaction.pressed.filter(|_| self.press_kind == kind);
+        if let Some(pressed) = pressed {
             self.interaction.press_inside = target == Some(pressed);
         }
-        if let Some(target) = self.interaction.pressed.or(target) {
-            self.dispatch_at(
-                target,
-                &Event::PointerMoved { x, y },
-                now,
-                PointerKind::Mouse,
-                text,
-            );
+        if let Some(target) = pressed.or(target) {
+            self.dispatch_at(target, &Event::PointerMoved { x, y }, now, kind, text);
         }
     }
 
@@ -1264,18 +1398,74 @@ impl<M> Ui<M> {
         }
     }
 
-    fn touch_down(
+    fn stylus_moved(
         &mut self,
-        id: i32,
+        x: f32,
+        y: f32,
+        stylus: Stylus,
+        time_ms: u32,
+        now: Instant,
+        text: &mut TextSystem,
+    ) {
+        let entering = self.stylus.is_none();
+        self.stylus = Some(StylusPointer {
+            position: (x, y),
+            info: stylus,
+        });
+        if entering
+            && self
+                .gesture
+                .as_ref()
+                .is_some_and(|g| g.source.kind() == PointerKind::Touch)
+        {
+            // Palm rejection: the hand holding the stylus rests on the screen.
+            self.cancel_gesture(now, text);
+        }
+        if self.gesture_from(GestureSource::Stylus) {
+            self.gesture_motion(x, y, time_ms, now, text);
+        } else {
+            self.hover_moved(x, y, PointerKind::Stylus, now, text);
+        }
+    }
+
+    fn stylus_left(&mut self, now: Instant, text: &mut TextSystem) {
+        if self.stylus.is_none() {
+            return;
+        }
+        if self.gesture_from(GestureSource::Stylus) {
+            self.cancel_gesture(now, text);
+        }
+        if self.press_kind == PointerKind::Stylus {
+            self.cancel_press(now, text);
+        }
+        self.stylus = None;
+        let target = self.pointer.and_then(|pointer| self.hit_at(pointer));
+        if target != self.interaction.hover {
+            self.interaction.hover = target;
+            self.needs_paint = true;
+        }
+    }
+
+    /// Whether the drag gesture in progress comes from `source`.
+    fn gesture_from(&self, source: GestureSource) -> bool {
+        self.gesture.as_ref().is_some_and(|g| g.source == source)
+    }
+
+    /// A finger or the stylus tip went down: a press that becomes a drag-scroll once it moves
+    /// far enough over a scroll container.
+    fn begin_gesture(
+        &mut self,
+        source: GestureSource,
         x: f32,
         y: f32,
         time_ms: u32,
         now: Instant,
         text: &mut TextSystem,
     ) {
-        if self.touch.is_some() {
+        if self.gesture.is_some() {
             return;
         }
+        let kind = source.kind();
         let path = self.hit_path(x, y);
         // If a scrollable ancestor on the path is actively flinging, catch the fling and swallow
         // the tap so it never accidentally activates a button.
@@ -1285,63 +1475,70 @@ impl<M> Ui<M> {
                     .is_flinging(self.states.get(&widget_id).map(Box::as_ref))
             });
             if flinging {
-                let start = Event::TouchScrollStart {
+                let start = Event::DragScrollStart {
                     x,
                     y,
                     dx: 0.0,
                     dy: 0.0,
                     time_ms,
                 };
-                self.dispatch_at(widget_id, &start, now, PointerKind::Touch, text);
-                self.touch = Some(TouchGesture {
-                    id,
+                self.dispatch_at(widget_id, &start, now, kind, text);
+                self.gesture = Some(Gesture {
+                    source,
                     start: (x, y),
                     last: (x, y),
                     path,
                     scroller: Some(widget_id),
+                    captured: false,
                 });
                 return;
             }
         }
-        self.touch = Some(TouchGesture {
-            id,
+        self.gesture = Some(Gesture {
+            source,
             start: (x, y),
             last: (x, y),
             path,
             scroller: None,
+            captured: false,
         });
-        self.press_at(x, y, PointerButton::Left, PointerKind::Touch, now, text);
+        self.press_at(x, y, PointerButton::Left, kind, now, text);
     }
 
-    fn touch_motion(
+    fn gesture_motion(
         &mut self,
-        id: i32,
         x: f32,
         y: f32,
         time_ms: u32,
         now: Instant,
         text: &mut TextSystem,
     ) {
-        let Some(gesture) = self.touch.as_mut().filter(|g| g.id == id) else {
+        let Some(gesture) = self.gesture.as_mut() else {
             return;
         };
+        let kind = gesture.source.kind();
         let (prev_x, prev_y) = gesture.last;
         let (start_x, start_y) = gesture.start;
         gesture.last = (x, y);
         if let Some(scroller) = gesture.scroller {
-            let event = Event::TouchScrollMove {
+            let event = Event::DragScrollMove {
                 x,
                 y,
                 dx: x - prev_x,
                 dy: y - prev_y,
                 time_ms,
             };
-            self.dispatch_at(scroller, &event, now, PointerKind::Touch, text);
+            self.dispatch_at(scroller, &event, now, kind, text);
             return;
         }
-        if (x - start_x).hypot(y - start_y) >= TOUCH_SLOP {
+        let slop = if kind == PointerKind::Stylus {
+            STYLUS_SLOP
+        } else {
+            TOUCH_SLOP
+        };
+        if !gesture.captured && (x - start_x).hypot(y - start_y) >= slop {
             let path = gesture.path.clone();
-            let start_event = Event::TouchScrollStart {
+            let start_event = Event::DragScrollStart {
                 x,
                 y,
                 dx: x - start_x,
@@ -1349,10 +1546,8 @@ impl<M> Ui<M> {
                 time_ms,
             };
             for widget_id in path.into_iter().rev() {
-                if self.dispatch_at(widget_id, &start_event, now, PointerKind::Touch, text)
-                    == Status::Handled
-                {
-                    if let Some(gesture) = self.touch.as_mut() {
+                if self.dispatch_at(widget_id, &start_event, now, kind, text) == Status::Handled {
+                    if let Some(gesture) = self.gesture.as_mut() {
                         gesture.scroller = Some(widget_id);
                     }
                     self.cancel_press(now, text);
@@ -1360,7 +1555,14 @@ impl<M> Ui<M> {
                 }
             }
         }
-        if let Some(pressed) = self.interaction.pressed {
+        if kind == PointerKind::Stylus {
+            let target = self.hit(x, y);
+            if target != self.interaction.hover {
+                self.interaction.hover = target;
+                self.needs_paint = true;
+            }
+        }
+        if let Some(pressed) = self.interaction.pressed.filter(|_| self.press_kind == kind) {
             let inside = self
                 .find(pressed)
                 .is_some_and(|el| el.bounds.contains(x, y));
@@ -1368,47 +1570,31 @@ impl<M> Ui<M> {
                 self.interaction.press_inside = inside;
                 self.needs_paint = true;
             }
-            self.dispatch_at(
-                pressed,
-                &Event::PointerMoved { x, y },
-                now,
-                PointerKind::Touch,
-                text,
-            );
+            self.dispatch_at(pressed, &Event::PointerMoved { x, y }, now, kind, text);
         }
     }
 
-    fn touch_up(&mut self, id: i32, time_ms: u32, now: Instant, text: &mut TextSystem) {
-        let Some(gesture) = self.touch.take_if(|g| g.id == id) else {
+    fn end_gesture(&mut self, time_ms: u32, now: Instant, text: &mut TextSystem) {
+        let Some(gesture) = self.gesture.take() else {
             return;
         };
+        let kind = gesture.source.kind();
         if let Some(scroller) = gesture.scroller {
-            self.dispatch_at(
-                scroller,
-                &Event::TouchScrollEnd { time_ms },
-                now,
-                PointerKind::Touch,
-                text,
-            );
+            self.dispatch_at(scroller, &Event::DragScrollEnd { time_ms }, now, kind, text);
             return;
         }
         let (x, y) = gesture.last;
-        self.release_at(x, y, PointerButton::Left, PointerKind::Touch, now, text);
+        self.release_at(x, y, PointerButton::Left, kind, now, text);
     }
 
-    fn touch_cancel(&mut self, now: Instant, text: &mut TextSystem) {
-        let Some(gesture) = self.touch.take() else {
+    fn cancel_gesture(&mut self, now: Instant, text: &mut TextSystem) {
+        let Some(gesture) = self.gesture.take() else {
             return;
         };
+        let kind = gesture.source.kind();
         if let Some(scroller) = gesture.scroller {
-            self.dispatch_at(
-                scroller,
-                &Event::TouchScrollCancel,
-                now,
-                PointerKind::Touch,
-                text,
-            );
-        } else {
+            self.dispatch_at(scroller, &Event::DragScrollCancel, now, kind, text);
+        } else if self.press_kind == kind {
             self.cancel_press(now, text);
         }
     }
@@ -1450,6 +1636,7 @@ impl<M> Ui<M> {
         let max_dist = match kind {
             PointerKind::Mouse => MULTI_CLICK_DISTANCE,
             PointerKind::Touch => MULTI_CLICK_DISTANCE_TOUCH,
+            PointerKind::Stylus => MULTI_CLICK_DISTANCE_STYLUS,
         };
         let clicks = match self.last_click {
             Some(last)
@@ -1473,6 +1660,7 @@ impl<M> Ui<M> {
         self.interaction.pressed = Some(target);
         self.interaction.press_inside = true;
         self.press_button = Some(button);
+        self.press_kind = kind;
         self.needs_paint = true;
         let event = Event::PointerPressed {
             x,
@@ -1497,7 +1685,7 @@ impl<M> Ui<M> {
         now: Instant,
         text: &mut TextSystem,
     ) {
-        if self.press_button != Some(button) {
+        if self.press_button != Some(button) || self.press_kind != kind {
             return;
         }
         self.press_button = None;
@@ -1523,7 +1711,7 @@ impl<M> Ui<M> {
                 pressed,
                 &Event::PointerCancelled,
                 now,
-                PointerKind::Mouse,
+                self.press_kind,
                 text,
             );
         }
@@ -1625,6 +1813,7 @@ impl<M> Ui<M> {
             return Status::Ignored;
         };
         let actions = self.actions.len();
+        let mut captured = false;
         let mut cx = EventCx {
             messages: &mut self.messages,
             actions: &mut self.actions,
@@ -1643,11 +1832,19 @@ impl<M> Ui<M> {
             modifiers: self.modifiers,
             has_focus: self.interaction.focus == Some(id),
             pointer_kind,
+            stylus: self
+                .stylus
+                .filter(|_| pointer_kind == PointerKind::Stylus)
+                .map(|stylus| stylus.info),
+            drag_captured: &mut captured,
             now,
             scale: self.scale,
             reduce_motion: self.reduce_motion,
         };
         let status = element.widget.event(&mut cx, event);
+        if captured && let Some(gesture) = &mut self.gesture {
+            gesture.captured = true;
+        }
         // A move or resize carries the window along with the pointer, so the next press lands
         // where the last one did without being a double click.
         if self.actions[actions..]
@@ -1663,6 +1860,10 @@ impl<M> Ui<M> {
         self.root
             .as_ref()
             .and_then(|root| hit(root, x, y, &self.states))
+    }
+
+    fn hit_at(&self, (x, y): (f32, f32)) -> Option<WidgetId> {
+        self.hit(x, y)
     }
 
     fn hit_path(&self, x: f32, y: f32) -> Vec<WidgetId> {
@@ -1751,9 +1952,14 @@ impl<M> Ui<M> {
         self.interaction.focus
     }
 
-    /// The element under the pointer.
+    /// The element under the pointer or the hovering stylus.
     pub const fn hover(&self) -> Option<WidgetId> {
         self.interaction.hover
+    }
+
+    /// The element a mouse button, finger or stylus is pressing.
+    pub const fn pressed(&self) -> Option<WidgetId> {
+        self.interaction.pressed
     }
 
     /// The identity and bounds of the element with automation name `name`.

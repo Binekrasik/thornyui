@@ -50,6 +50,7 @@ pub(super) const KEY_DOWN: u32 = 108;
 pub(super) const KEY_DELETE: u32 = 111;
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
+const BTN_STYLUS: u32 = 0x14b;
 const SHIFT_MASK: u32 = 1;
 const CTRL_MASK: u32 = 4;
 const XKB_V1: u32 = 1;
@@ -120,7 +121,11 @@ pub(super) struct Driver {
     outputs: ZwlrOutputManagerV1,
     keymap: PathBuf,
     touch_sock: PathBuf,
+    /// Sends to the virtual touchscreen and the virtual pen.
     touch_dgram: UnixDatagram,
+    tablet_sock: PathBuf,
+    /// Whether the virtual pen's tip is down.
+    pen_down: bool,
     time: u32,
     /// The interfaces of the compositor's globals.
     interfaces: Vec<String>,
@@ -161,6 +166,8 @@ impl Driver {
             keymap: runtime_dir.join("keymap.xkb"),
             touch_sock: runtime_dir.join("touch.sock"),
             touch_dgram,
+            tablet_sock: runtime_dir.join("tablet.sock"),
+            pen_down: false,
             time: 1,
             interfaces,
         };
@@ -454,6 +461,74 @@ impl Driver {
         if release {
             std::thread::sleep(Duration::from_millis(8));
             self.touch_up(id)?;
+        }
+        Ok(())
+    }
+
+    fn send_pen(&mut self, message: &str) -> Result<(), String> {
+        self.touch_dgram
+            .send_to(message.as_bytes(), &self.tablet_sock)
+            .map(drop)
+            .map_err(|e| format!("could not send virtual pen {message:?}: {e}"))?;
+        self.sync()
+    }
+
+    /// Moves the virtual pen to `(x, y)` in layout coordinates, bringing it into range of the
+    /// surface there. It presses lightly while the tip is down and tilts a little.
+    pub(super) fn pen_move(&mut self, (x, y): (f64, f64)) -> Result<(), String> {
+        let pressure = if self.pen_down { 0.6 } else { 0.0 };
+        self.send_pen(&format!("M {x:.3} {y:.3} {pressure} 12 -8"))
+    }
+
+    pub(super) fn pen_down(&mut self) -> Result<(), String> {
+        self.pen_down = true;
+        self.send_pen("D")
+    }
+
+    pub(super) fn pen_up(&mut self) -> Result<(), String> {
+        self.pen_down = false;
+        self.send_pen("U")
+    }
+
+    /// Presses or releases the pen's first barrel button.
+    pub(super) fn pen_barrel(&mut self, pressed: bool) -> Result<(), String> {
+        self.send_pen(&format!("B {BTN_STYLUS} {}", u8::from(pressed)))
+    }
+
+    /// Takes the pen out of range.
+    pub(super) fn pen_out(&mut self) -> Result<(), String> {
+        self.send_pen("O")
+    }
+
+    /// Hovers the pen over `pos`, then touches the tip down there and lifts it.
+    pub(super) fn pen_tap(&mut self, pos: (f64, f64)) -> Result<(), String> {
+        self.pen_move(pos)?;
+        self.pen_down()?;
+        std::thread::sleep(Duration::from_millis(15));
+        self.pen_up()
+    }
+
+    /// Hovers the pen over `from`, puts the tip down and draws it to `to` in `steps` increments,
+    /// lifting it at the end when `release` is set.
+    pub(super) fn pen_drag(
+        &mut self,
+        from: (f64, f64),
+        to: (f64, f64),
+        steps: usize,
+        release: bool,
+    ) -> Result<(), String> {
+        let steps = steps.max(1);
+        self.pen_move(from)?;
+        self.pen_down()?;
+        for step in 1..=steps {
+            std::thread::sleep(Duration::from_millis(12));
+            #[expect(clippy::cast_precision_loss, reason = "small step counts")]
+            let t = step as f64 / steps as f64;
+            self.pen_move((from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t))?;
+        }
+        if release {
+            std::thread::sleep(Duration::from_millis(8));
+            self.pen_up()?;
         }
         Ok(())
     }
