@@ -14,19 +14,25 @@ use std::{
 use thornyui::{Bounds, Quad, Rgba, Scene, Theme, theme::TEXT_CONTROL};
 
 /// Deceleration rate per millisecond during kinetic coasting (floaty, iOS-like glide).
-const DECEL_RATE: f64 = 0.998;
-/// Natural frequency (rad/s) for critically damped overscroll spring-back (~0.45 s settle).
-const SPRING_OMEGA: f64 = 2.0 * PI / 0.42;
-/// Exponential smoothing time constant (seconds) for smooth mouse wheel scrolling.
-const WHEEL_TAU: f64 = 0.045;
-/// Apple-style rubber-band resistance factor while pulling past an edge.
-const RUBBER_COEFF: f32 = 0.55;
+const DECEL_RATE: f64 = 0.996;
+/// Natural frequency (rad/s) for critically damped overscroll spring-back (~0.35 s settle).
+const SPRING_OMEGA: f64 = 2.0 * PI / 0.34;
+/// Duration (seconds) of the ease-out that carries the view to each new mouse wheel target.
+const WHEEL_DURATION_S: f64 = 0.18;
+/// Rubber-band resistance: visual pixels moved per pixel pulled just past an edge.
+const RUBBER_COEFF: f32 = 0.6;
+/// Share of the viewport that limits how far content can be pulled past an edge.
+const RUBBER_LIMIT_FRACTION: f32 = 0.15;
+/// Smallest and largest overscroll limit (logical px), whatever the viewport size.
+const RUBBER_LIMIT_RANGE: (f32, f32) = (48.0, 160.0);
+/// Share of the overscroll limit a fling that hits an edge may bounce past it.
+const EDGE_BOUNCE_FRACTION: f64 = 0.25;
 /// Minimum velocity (logical px/s) to launch kinetic coasting on finger lift.
 const MIN_FLING_VELOCITY: f32 = 50.0;
 /// Maximum clamped fling velocity (logical px/s).
 const MAX_FLING_VELOCITY: f32 = 8000.0;
 /// Velocity (logical px/s) below which a coast comes to rest.
-const STOP_VELOCITY: f32 = 10.0;
+const STOP_VELOCITY: f32 = 5.0;
 /// Maximum velocity sample age for the velocity tracker (seconds).
 const VELOCITY_WINDOW_S: f64 = 0.10;
 /// Pause gap (seconds) that resets velocity history before lift-off.
@@ -34,7 +40,7 @@ const VELOCITY_PAUSE_GAP_S: f64 = 0.045;
 /// Maximum samples kept in the velocity tracker.
 const MAX_VELOCITY_SAMPLES: usize = 20;
 /// Lines scrolled per standard mouse wheel detent.
-const LINES_PER_NOTCH: f32 = 3.0;
+const LINES_PER_NOTCH: f32 = 4.0;
 /// How long an auto-hiding scrollbar stays visible after scrolling ends.
 const SCROLLBAR_HOLD: Duration = Duration::from_millis(800);
 /// How long an auto-hiding scrollbar takes to fade out.
@@ -208,12 +214,18 @@ impl VelocityTracker {
     }
 }
 
-/// Rubber-band overscroll mapping: resists smoothly and asymptotically as `raw` grows past 0.
+/// The distance (logical px) that overscroll approaches but never reaches in a `viewport`.
+fn rubber_limit(viewport: f32) -> f32 {
+    (viewport * RUBBER_LIMIT_FRACTION).clamp(RUBBER_LIMIT_RANGE.0, RUBBER_LIMIT_RANGE.1)
+}
+
+/// Rubber-band overscroll mapping: resists smoothly as `raw` grows past 0 and approaches 30% of
+/// `viewport`, kept between 48 and 160 logical pixels.
 pub fn rubber_band(raw: f32, viewport: f32) -> f32 {
     if raw == 0.0 {
         return 0.0;
     }
-    let dim = viewport.clamp(120.0, 480.0);
+    let dim = rubber_limit(viewport);
     raw.signum() * (1.0 - 1.0 / (raw.abs() * RUBBER_COEFF / dim + 1.0)) * dim
 }
 
@@ -222,7 +234,7 @@ pub fn inv_rubber_band(visual: f32, viewport: f32) -> f32 {
     if visual == 0.0 {
         return 0.0;
     }
-    let dim = viewport.clamp(120.0, 480.0);
+    let dim = rubber_limit(viewport);
     let abs = visual.abs().min(dim * 0.95);
     visual.signum() * (abs * dim) / (RUBBER_COEFF * (dim - abs))
 }
@@ -246,8 +258,13 @@ enum AxisMode {
         x0: f32,
         v0: f32,
     },
-    /// Smooth exponential chase toward a mouse wheel target (always clamped, never overscrolls).
-    WheelSmooth { target: f32, last_at: Instant },
+    /// Cubic ease-out from `from` to a mouse wheel `target` over [`WHEEL_DURATION_S`]. Both ends
+    /// lie in `[0, max_scroll]`, so it never overscrolls.
+    WheelSmooth {
+        start_at: Instant,
+        from: f32,
+        target: f32,
+    },
 }
 
 /// Physics state for one scrolling axis (horizontal or vertical).
@@ -275,7 +292,8 @@ impl AxisPhysics {
                 self.offset = self.offset.clamp(0.0, self.max_scroll);
                 self.velocity = 0.0;
             }
-            AxisMode::WheelSmooth { target, .. } => {
+            AxisMode::WheelSmooth { from, target, .. } => {
+                *from = from.clamp(0.0, self.max_scroll);
                 *target = target.clamp(0.0, self.max_scroll);
                 self.offset = self.offset.clamp(0.0, self.max_scroll);
             }
@@ -448,11 +466,19 @@ impl AxisPhysics {
         };
     }
 
-    /// Applies a mouse wheel scroll delta (in pixels), smoothly chasing the clamped target
-    /// without overscrolling.
+    /// Applies a mouse wheel scroll delta (in pixels): eases from the current offset to the
+    /// clamped target over 110 ms without overscrolling. Steps that arrive during the
+    /// ease add to its target and restart it from where the view is at `now`.
     pub fn wheel_delta(&mut self, delta_px: f32, now: Instant, reduce_motion: bool) {
         let base = match self.mode {
-            AxisMode::WheelSmooth { target, .. } => target,
+            AxisMode::WheelSmooth {
+                start_at,
+                from,
+                target,
+            } => {
+                (self.offset, self.velocity) = wheel_ease(now, start_at, from, target);
+                target
+            }
             _ => self.offset.clamp(0.0, self.max_scroll),
         };
         let target = (base + delta_px).clamp(0.0, self.max_scroll);
@@ -464,8 +490,9 @@ impl AxisPhysics {
         }
         self.offset = self.offset.clamp(0.0, self.max_scroll);
         self.mode = AxisMode::WheelSmooth {
+            start_at: now,
+            from: self.offset,
             target,
-            last_at: now,
         };
     }
 
@@ -482,25 +509,21 @@ impl AxisPhysics {
         let eps = 0.25 / scale.max(1.0);
         match self.mode {
             AxisMode::Idle | AxisMode::Dragging { .. } => false,
-            AxisMode::WheelSmooth { target, last_at } => {
-                let dt = now.saturating_duration_since(last_at).as_secs_f64();
-                let factor = 1.0 - (-dt / WHEEL_TAU).exp();
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "scroll interpolation step is a small logical pixel delta"
-                )]
-                let step = (f64::from(target - self.offset) * factor) as f32;
-                self.offset = (self.offset + step).clamp(0.0, self.max_scroll);
-                if (target - self.offset).abs() <= eps {
+            AxisMode::WheelSmooth {
+                start_at,
+                from,
+                target,
+            } => {
+                let elapsed = now.saturating_duration_since(start_at).as_secs_f64();
+                if elapsed >= WHEEL_DURATION_S {
                     self.offset = target;
                     self.velocity = 0.0;
                     self.mode = AxisMode::Idle;
                     false
                 } else {
-                    self.mode = AxisMode::WheelSmooth {
-                        target,
-                        last_at: now,
-                    };
+                    let (offset, velocity) = wheel_ease(now, start_at, from, target);
+                    self.offset = offset.clamp(0.0, self.max_scroll);
+                    self.velocity = velocity;
                     true
                 }
             }
@@ -570,8 +593,9 @@ impl AxisPhysics {
                 0.0
             };
             let v_edge = v0 * (-t_edge / tau).exp();
-            // Cap edge impact velocity so peak overshoot v_e / (omega * e) <= viewport / 4.
-            let max_peak = f64::from(self.viewport.clamp(120.0, 480.0)) * 0.25;
+            // Cap edge impact velocity so the peak overshoot v_e / (omega * e) stays within
+            // EDGE_BOUNCE_FRACTION of the rubber-band limit.
+            let max_peak = f64::from(rubber_limit(self.viewport)) * EDGE_BOUNCE_FRACTION;
             let max_v_edge = max_peak * SPRING_OMEGA * std::f64::consts::E;
             #[expect(clippy::cast_possible_truncation, reason = "bounded velocity")]
             let capped_v = v_edge.clamp(-max_v_edge, max_v_edge) as f32;
@@ -635,6 +659,21 @@ impl AxisPhysics {
             true
         }
     }
+}
+
+/// Offset and velocity (logical px/s) `now` on the cubic ease-out from `from` to `target` that
+/// started at `start_at` and lasts [`WHEEL_DURATION_S`].
+fn wheel_ease(now: Instant, start_at: Instant, from: f32, target: f32) -> (f32, f32) {
+    let elapsed = now.saturating_duration_since(start_at).as_secs_f64();
+    let remaining = 1.0 - (elapsed / WHEEL_DURATION_S).min(1.0);
+    let distance = f64::from(target - from);
+    let offset = f64::from(from) + distance * (1.0 - remaining.powi(3));
+    let velocity = 3.0 * distance * remaining.powi(2) / WHEEL_DURATION_S;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "offset lies between two scroll offsets and velocity is a few thousand px/s"
+    )]
+    (offset as f32, velocity as f32)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1448,7 +1487,7 @@ mod tests {
         let c = rubber_band(2000.0, view);
         assert!(a > 0.0 && a < 40.0, "a={a}");
         assert!(b > a && b < 200.0, "b={b}");
-        assert!(c > b && c < view, "c={c}");
+        assert!(c > b && c < rubber_limit(view), "c={c}");
         let back = inv_rubber_band(b, view);
         assert!((back - 200.0).abs() < 0.1, "back={back}");
         assert!((rubber_band(-80.0, view) + rubber_band(80.0, view)).abs() < 1e-4);
@@ -1560,6 +1599,64 @@ mod tests {
     }
 
     #[test]
+    fn overscroll_stays_within_a_fraction_of_the_viewport() {
+        for view in [100.0, 300.0, 600.0, 1400.0] {
+            let limit = rubber_limit(view);
+            assert!(
+                limit <= view * 0.5 && limit <= RUBBER_LIMIT_RANGE.1,
+                "limit={limit}"
+            );
+            assert!(rubber_band(1.0e6, view) < limit);
+        }
+        // Pulling 100 px past the edge of a 600 px view shows a fraction of that pull.
+        let shown = rubber_band(100.0, 600.0);
+        assert!(shown > 20.0 && shown < 40.0, "shown={shown}");
+    }
+
+    #[test]
+    fn wheel_step_finishes_after_its_duration() {
+        let t0 = Instant::now();
+        let mut axis = AxisPhysics::default();
+        axis.set_bounds(2000.0, 400.0);
+        axis.wheel_delta(60.0, t0, false);
+        let early = t0 + Duration::from_secs_f64(WHEEL_DURATION_S / 4.0);
+        assert!(axis.tick(early, 1.0, false));
+        assert!(
+            axis.offset > 60.0 * 0.5,
+            "front-loaded ease: {}",
+            axis.offset
+        );
+        let end = t0 + Duration::from_secs_f64(WHEEL_DURATION_S);
+        assert!(!axis.tick(end, 1.0, false));
+        assert!((axis.offset - 60.0).abs() < 1e-4, "offset={}", axis.offset);
+    }
+
+    #[test]
+    fn rapid_wheel_steps_keep_moving_forward() {
+        let t0 = Instant::now();
+        let mut axis = AxisPhysics::default();
+        axis.set_bounds(4000.0, 400.0);
+        let mut t = t0;
+        let mut last = 0.0;
+        for step in 0..12 {
+            if step % 2 == 0 {
+                axis.wheel_delta(60.0, t, false);
+            }
+            t += Duration::from_millis(16);
+            axis.tick(t, 1.0, false);
+            assert!(
+                axis.offset >= last,
+                "moved backwards: {last} -> {}",
+                axis.offset
+            );
+            last = axis.offset;
+        }
+        t += Duration::from_secs_f64(WHEEL_DURATION_S);
+        assert!(!axis.tick(t, 1.0, false));
+        assert!((axis.offset - 360.0).abs() < 1e-3, "offset={}", axis.offset);
+    }
+
+    #[test]
     fn coasting_into_boundary_overscrolls_and_springs_back() {
         let t0 = Instant::now();
         let mut axis = AxisPhysics::default();
@@ -1572,6 +1669,7 @@ mod tests {
             start_velocity: -2500.0,
         };
         let mut saw_overscroll = false;
+        let mut peak = 0.0_f32;
         let mut t = t0;
         for _ in 0..100 {
             t += Duration::from_millis(16);
@@ -1579,6 +1677,7 @@ mod tests {
             if axis.offset < -2.0 {
                 saw_overscroll = true;
             }
+            peak = peak.max(-axis.offset);
             if !active {
                 break;
             }
@@ -1586,6 +1685,10 @@ mod tests {
         assert!(
             saw_overscroll,
             "high-speed coast into boundary should visibly bounce"
+        );
+        assert!(
+            peak <= rubber_limit(200.0) * 0.25 + 0.5,
+            "bounce stays small: {peak}"
         );
         assert!(!axis.is_animating());
         assert!(
