@@ -19,11 +19,13 @@ use super::{APP_ID, DIALOG_APP_ID, RENAMED, SECOND_APP_ID, TITLE};
 use std::{process::ExitCode, sync::Arc};
 use thornyui_app::{
     Anchor, App, AppContext, AppEvent, Decorations, Element, Icon, Key, KeyboardInteractivity,
-    Layer, LayerSettings, PopupEdge, PopupPlacement, PopupSettings, Size, ToplevelSettings,
-    WidgetExt, WindowAction, WindowId, WindowState, hstack,
+    Layer, LayerSettings, PopupEdge, PopupPlacement, PopupSettings, ScrollbarVisibility, Size,
+    ToplevelSettings, WidgetExt, WindowAction, WindowId, WindowState, hstack,
     thornyui::{Accent, Image, Theme, ThemeOptions, Transparency, rgba},
     vstack,
-    widgets::{button, text, text_input, title_bar},
+    widgets::{
+        button, carousel, list_view, multiline_text, text, text_area, text_input, title_bar,
+    },
 };
 
 /// The main window's first icon color, straight RGBA.
@@ -53,14 +55,27 @@ enum Style {
     Frameless,
 }
 
+/// Which screen the main window renders.
+#[derive(Clone, Copy, Debug, Default)]
+enum MainMode {
+    #[default]
+    Counter,
+    Lab,
+    SurfaceFit,
+    SurfaceOverflow,
+}
+
 #[derive(Default)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "independent switches the keys flip"
 )]
 struct Demo {
+    mode: MainMode,
     count: i32,
     value: String,
+    lab_input: String,
+    lab_area: String,
     style: Style,
     fullscreen: bool,
     renamed: bool,
@@ -99,6 +114,12 @@ enum Message {
     PanelRun,
     OverlayEdited(String),
     OverlaySubmit,
+    LabInput(String),
+    LabInputSubmit,
+    LabArea(String),
+    LabAreaSubmit,
+    LabRow(usize),
+    LabCard(usize),
 }
 
 fn report(line: impl AsRef<str>) {
@@ -198,8 +219,36 @@ impl Demo {
                     ..LayerSettings::default()
                 }));
             }
+            "w" => self.mode = MainMode::Lab,
+            "v" => {
+                self.mode = match self.mode {
+                    MainMode::SurfaceFit => MainMode::SurfaceOverflow,
+                    _ => MainMode::SurfaceFit,
+                };
+            }
+            "b" => Self::report_probe(cx),
             _ => {}
         }
+    }
+
+    fn report_probe(cx: &AppContext) {
+        for name in [
+            "short-item",
+            "row-0",
+            "card-0",
+            "surf-top",
+            "lab-list",
+            "lab-carousel",
+            "lab-area",
+        ] {
+            if let Some(bounds) = cx.bounds(WindowId::MAIN, name) {
+                report(format!(
+                    "probe {name} {} {} {} {}",
+                    bounds.x, bounds.y, bounds.width, bounds.height
+                ));
+            }
+        }
+        report("probe done");
     }
 
     fn open_menu(&mut self, cx: &mut AppContext) {
@@ -228,26 +277,112 @@ impl Demo {
     }
 
     fn main_view(&self) -> Element<Message> {
-        vstack![
-            text(format!("Count: {}", self.count))
-                .size(20.0)
-                .name("count"),
-            hstack![
-                button("Increment")
-                    .primary()
-                    .on_press(Message::Increment)
-                    .name("increment"),
-                button("Reset").on_press(Message::Reset).name("reset"),
-                button("Menu").on_press(Message::OpenMenu).name("menu"),
-            ],
-            text_input("Type here", self.value.clone())
-                .on_input(Message::Edited)
-                .on_submit(Message::Submit)
-                .name("input"),
-            text(format!("You typed: {}", self.value)),
+        match self.mode {
+            MainMode::Counter => vstack![
+                text(format!("Count: {}", self.count))
+                    .size(20.0)
+                    .name("count"),
+                hstack![
+                    button("Increment")
+                        .primary()
+                        .on_press(Message::Increment)
+                        .name("increment"),
+                    button("Reset").on_press(Message::Reset).name("reset"),
+                    button("Menu").on_press(Message::OpenMenu).name("menu"),
+                ],
+                text_input("Type here", self.value.clone())
+                    .on_input(Message::Edited)
+                    .on_submit(Message::Submit)
+                    .name("input"),
+                text(format!("You typed: {}", self.value)),
+            ]
+            .padding(24.0)
+            .into(),
+            MainMode::Lab => self.lab_view(),
+            MainMode::SurfaceFit => Self::surface_view(4),
+            MainMode::SurfaceOverflow => Self::surface_view(45),
+        }
+    }
+
+    fn lab_view(&self) -> Element<Message> {
+        let short_list = list_view([]).width(460.0).height(76.0).padding(8.0).push(
+            button("Short item")
+                .on_press(Message::LabRow(999))
+                .name("short-item"),
+        );
+
+        let mut tall_list = list_view([])
+            .width(460.0)
+            .height(220.0)
+            .spacing(6.0)
+            .padding(8.0)
+            .scrollbars(ScrollbarVisibility::Always);
+        for index in 0..24 {
+            tall_list = tall_list.push(
+                button(format!("Row {index}"))
+                    .on_press(Message::LabRow(index))
+                    .name(format!("row-{index}")),
+            );
+        }
+
+        let mut strip = carousel([])
+            .width(460.0)
+            .height(56.0)
+            .spacing(8.0)
+            .padding(8.0)
+            .snap(true)
+            .scrollbars(ScrollbarVisibility::Always);
+        for index in 0..10 {
+            strip = strip.push(
+                button(format!("Card {index}"))
+                    .on_press(Message::LabCard(index))
+                    .name(format!("card-{index}")),
+            );
+        }
+
+        let left = vstack![
+            multiline_text("Plain label\nNot selectable by default").name("plain-label"),
+            multiline_text("Alpha beta gamma\nSecond selectable line")
+                .selectable(true)
+                .name("sel-label"),
+            text_input("Paste here", self.lab_input.clone())
+                .on_input(Message::LabInput)
+                .on_submit(Message::LabInputSubmit)
+                .width(460.0)
+                .name("lab-input"),
+            text_area("Multi-line editor", self.lab_area.clone())
+                .on_input(Message::LabArea)
+                .on_submit(Message::LabAreaSubmit)
+                .width(460.0)
+                .height(120.0)
+                .scrollbars(ScrollbarVisibility::Always)
+                .name("lab-area"),
+            strip.name("lab-carousel"),
         ]
-        .padding(24.0)
-        .into()
+        .spacing(10.0);
+
+        let right =
+            vstack![short_list.name("short-list"), tall_list.name("lab-list"),].spacing(12.0);
+
+        hstack![left, right].padding(16.0).spacing(16.0).into()
+    }
+
+    fn surface_view(rows: usize) -> Element<Message> {
+        let mut items: Vec<Element<Message>> = Vec::with_capacity(rows);
+        for index in 0..rows {
+            let label = text(format!("Surface line {index}"));
+            items.push(if index == 0 {
+                label.name("surf-top")
+            } else if index + 1 == rows {
+                label.name("surf-bottom")
+            } else {
+                label.into()
+            });
+        }
+        thornyui_app::widgets::vstack(items)
+            .padding(16.0)
+            .spacing(12.0)
+            .into()
     }
 }
 
@@ -367,6 +502,23 @@ impl App for Demo {
                     cx.close(overlay);
                 }
             }
+            Message::LabInput(value) => {
+                report(format!("lab input {value}"));
+                self.lab_input = value;
+            }
+            Message::LabInputSubmit => report(format!("lab input submit {}", self.lab_input)),
+            Message::LabArea(value) => {
+                report(format!("lab area {}", value.replace('\n', "\\n")));
+                self.lab_area = value;
+            }
+            Message::LabAreaSubmit => {
+                report(format!(
+                    "lab area submit {}",
+                    self.lab_area.replace('\n', "\\n")
+                ));
+            }
+            Message::LabRow(index) => report(format!("lab row {index}")),
+            Message::LabCard(index) => report(format!("lab card {index}")),
         }
     }
 
@@ -450,6 +602,11 @@ impl App for Demo {
                 return Some(Message::Fullscreen(*fullscreen));
             }
             AppEvent::Fullscreen(fullscreen) => format!("{window} fullscreen {fullscreen}"),
+            AppEvent::Key(key)
+                if key.modifiers.control || key.modifiers.alt || key.modifiers.logo =>
+            {
+                format!("key {window} modified {:?}", key.key)
+            }
             AppEvent::Key(key) => return Some(Message::Key(window, key.key.clone())),
             AppEvent::Text(text) => format!("{window} unhandled text {text}"),
             AppEvent::Closed => return Some(Message::Closed(window)),

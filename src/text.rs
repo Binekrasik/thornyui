@@ -1,14 +1,25 @@
-//! Single-line text shaping, measurement and glyph rasterization.
-use crate::{fonts, images::Image, theme::LINE_HEIGHT};
+//! Single-line and multi-line text shaping, layout, hit-testing and glyph rasterization.
+use crate::{Bounds, fonts, images::Image, theme::LINE_HEIGHT};
 use cosmic_text::{
-    Align, Attrs, Buffer, CacheKey, Family, FontSystem, Metrics, Shaping, SwashCache, SwashContent,
-    Weight, Wrap, fontdb,
+    Align, Attrs, Buffer, CacheKey, Cursor as CosmicCursor, Family, FontSystem, Metrics, Shaping,
+    SwashCache, SwashContent, Weight, Wrap, fontdb,
 };
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    hash::{DefaultHasher, Hash, Hasher},
+    ops::Range,
+    sync::Arc,
+};
 
 const ELLIPSIS: &str = "…";
 /// Longest input considered by [`single_line`], in characters, before control filtering.
 pub const MAX_LABEL_CHARS: usize = 1024;
+/// Most cached multi-line layouts kept in [`TextSystem`].
+const MAX_LAYOUTS: usize = 512;
+/// How many frames an unused cached layout stays before [`TextSystem::end_frame`] evicts it.
+const LAYOUT_TTL_FRAMES: u64 = 4;
+/// Width of the highlight drawn for a selected line break, in logical pixels.
+const NEWLINE_HIGHLIGHT_WIDTH: f32 = 4.0;
 
 /// Removes control characters and limits `text` to [`MAX_LABEL_CHARS`] before filtering.
 ///
@@ -21,7 +32,7 @@ pub fn single_line(text: &str) -> String {
 }
 
 /// The inline direction of the shell's language.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Direction {
     /// English and other left-to-right languages.
     #[default]
@@ -35,6 +46,142 @@ impl Direction {
     pub const fn is_rtl(self) -> bool {
         matches!(self, Self::RightToLeft)
     }
+}
+
+/// How lines wrap when text exceeds a maximum width.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextWrap {
+    /// Never wrap; lines break only on explicit newlines.
+    None,
+    /// Wrap at word boundaries.
+    Word,
+    /// Wrap at any glyph boundary.
+    Glyph,
+    /// Wrap at word boundaries, breaking long words that do not fit on one line.
+    #[default]
+    WordOrGlyph,
+}
+
+impl TextWrap {
+    const fn to_cosmic(self) -> Wrap {
+        match self {
+            Self::None => Wrap::None,
+            Self::Word => Wrap::Word,
+            Self::Glyph => Wrap::Glyph,
+            Self::WordOrGlyph => Wrap::WordOrGlyph,
+        }
+    }
+}
+
+/// Horizontal alignment of laid-out text within its available width.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextAlign {
+    /// The start edge of the text's [`Direction`].
+    #[default]
+    Start,
+    /// Centered within the available width.
+    Center,
+    /// The end edge of the text's [`Direction`].
+    End,
+}
+
+impl TextAlign {
+    const fn to_cosmic(self, direction: Direction) -> Align {
+        match (self, direction) {
+            (Self::Start, Direction::LeftToRight) | (Self::End, Direction::RightToLeft) => {
+                Align::Left
+            }
+            (Self::Center, _) => Align::Center,
+            (Self::End, Direction::LeftToRight) | (Self::Start, Direction::RightToLeft) => {
+                Align::Right
+            }
+        }
+    }
+}
+
+/// Which side of a soft line wrap a caret at the wrap boundary belongs to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Affinity {
+    /// At the end of the preceding visual line.
+    Before,
+    /// At the start of the following visual line.
+    #[default]
+    After,
+}
+
+impl Affinity {
+    const fn from_cosmic(affinity: cosmic_text::Affinity) -> Self {
+        match affinity {
+            cosmic_text::Affinity::Before => Self::Before,
+            cosmic_text::Affinity::After => Self::After,
+        }
+    }
+}
+
+/// Parameters controlling how [`TextSystem::layout_text`] shapes and wraps text.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextStyle {
+    /// Font size in logical pixels.
+    pub size: f32,
+    /// Font weight.
+    pub weight: FontWeight,
+    /// Line-wrapping rule.
+    pub wrap: TextWrap,
+    /// Horizontal alignment.
+    pub align: TextAlign,
+    /// Base inline direction for [`TextAlign::Start`] and [`TextAlign::End`].
+    pub direction: Direction,
+    /// Maximum number of visual lines to keep before truncating with an ellipsis.
+    pub max_lines: Option<usize>,
+    /// Line height as a multiple of [`size`](Self::size).
+    pub line_height: f32,
+}
+
+impl TextStyle {
+    /// A single-line style at `size` logical pixels.
+    pub const fn single_line(size: f32, weight: FontWeight) -> Self {
+        Self {
+            size,
+            weight,
+            wrap: TextWrap::None,
+            align: TextAlign::Start,
+            direction: Direction::LeftToRight,
+            max_lines: Some(1),
+            line_height: LINE_HEIGHT,
+        }
+    }
+
+    /// A wrapping multi-line style at `size` logical pixels.
+    pub const fn multiline(size: f32, weight: FontWeight) -> Self {
+        Self {
+            size,
+            weight,
+            wrap: TextWrap::WordOrGlyph,
+            align: TextAlign::Start,
+            direction: Direction::LeftToRight,
+            max_lines: None,
+            line_height: LINE_HEIGHT,
+        }
+    }
+}
+
+/// Metrics of one visual line in a [`TextLayout`], in logical pixels.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LineMetrics {
+    /// Top edge relative to the layout's origin.
+    pub top: f32,
+    /// Baseline Y offset relative to the layout's origin.
+    pub baseline: f32,
+    /// Line box height.
+    pub height: f32,
+    /// Rendered advance width of this visual line.
+    pub width: f32,
+    /// Byte range in the original text covered by this visual line (excluding trailing line break).
+    pub range: Range<usize>,
+    /// Zero-based paragraph (logical line) index.
+    pub paragraph: usize,
+    /// Whether this paragraph is right-to-left.
+    pub rtl: bool,
 }
 
 /// A font weight from 100 (thin) to 900 (black).
@@ -62,13 +209,36 @@ struct Raster {
     mask: bool,
 }
 
-/// Fonts, shaping and a bounded cache of rasterized glyphs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct LayoutKey {
+    text_hash: u64,
+    text_len: usize,
+    size_bits: u32,
+    line_height_bits: u32,
+    weight: FontWeight,
+    wrap: TextWrap,
+    align: TextAlign,
+    direction: Direction,
+    max_lines: Option<usize>,
+    width_key: Option<u32>,
+    scale_bits: u32,
+}
+
+struct CachedLayout {
+    text: String,
+    layout: Arc<TextLayout>,
+    last_used: u64,
+}
+
+/// Fonts, shaping and bounded caches of rasterized glyphs and laid-out text.
 ///
 /// Building one scans the system's fonts, which takes a moment, so keep one per application.
 pub struct TextSystem {
     fonts: FontSystem,
     rasterizer: SwashCache,
     glyphs: HashMap<CacheKey, Option<Raster>>,
+    layouts: HashMap<LayoutKey, CachedLayout>,
+    frame: u64,
 }
 
 impl TextSystem {
@@ -97,12 +267,22 @@ impl TextSystem {
             fonts,
             rasterizer: SwashCache::new(),
             glyphs: HashMap::new(),
+            layouts: HashMap::new(),
+            frame: 0,
         }
     }
 
     /// The underlying font system, for loading more fonts.
     pub fn font_system_mut(&mut self) -> &mut FontSystem {
         &mut self.fonts
+    }
+
+    /// Advances the frame counter and evicts cached [`TextLayout`] entries that were not used
+    /// recently.
+    pub fn end_frame(&mut self) {
+        self.frame = self.frame.wrapping_add(1);
+        let cutoff = self.frame.saturating_sub(LAYOUT_TTL_FRAMES);
+        self.layouts.retain(|_, entry| entry.last_used >= cutoff);
     }
 
     /// The width of `text` at `size` logical pixels in the shell font and weight.
@@ -117,11 +297,7 @@ impl TextSystem {
     /// Shapes `text` as one line at `size` logical pixels and rasterizes it at `scale` physical
     /// pixels per logical pixel.
     pub fn shape(&mut self, text: &str, size: f32, weight: FontWeight, scale: f32) -> ShapedLine {
-        let scale = if scale.is_finite() && scale > 0.0 {
-            scale
-        } else {
-            1.0
-        };
+        let scale = valid_scale(scale);
         let buffer = self.layout(text, size * scale, weight);
         let mut placed = Vec::new();
         let mut width = 0.0_f32;
@@ -150,17 +326,298 @@ impl TextSystem {
         }
     }
 
-    fn layout(&mut self, text: &str, size: f32, weight: FontWeight) -> Buffer {
-        let size = if size.is_finite() { size.max(1.0) } else { 1.0 };
-        let mut buffer = Buffer::new(&mut self.fonts, Metrics::new(size, size * LINE_HEIGHT));
-        buffer.set_wrap(Wrap::None);
-        buffer.set_size(None, None);
+    /// Shapes, wraps and caches `text` according to `style`, constrained to `max_width` logical
+    /// pixels (when `Some` and finite) and rasterized at `scale`.
+    pub fn layout_text(
+        &mut self,
+        text: &str,
+        style: &TextStyle,
+        max_width: Option<f32>,
+        scale: f32,
+    ) -> Arc<TextLayout> {
+        let scale = valid_scale(scale);
+        let size = if style.size.is_finite() {
+            style.size.max(1.0)
+        } else {
+            1.0
+        };
+        let line_mult = if style.line_height.is_finite() && style.line_height > 0.0 {
+            style.line_height
+        } else {
+            LINE_HEIGHT
+        };
+        let max_width = max_width
+            .filter(|w| w.is_finite() && *w >= 0.0)
+            .map(|w| (w * scale).round() / scale);
+        let key = layout_key(text, size, line_mult, style, max_width, scale);
+        if let Some(entry) = self.layouts.get_mut(&key)
+            && entry.text == text
+        {
+            entry.last_used = self.frame;
+            return Arc::clone(&entry.layout);
+        }
+
+        let built = Arc::new(self.build_layout(text, size, line_mult, style, max_width, scale));
+        if self.layouts.len() >= MAX_LAYOUTS {
+            let cutoff = self.frame.saturating_sub(1);
+            self.layouts.retain(|_, entry| entry.last_used >= cutoff);
+            if self.layouts.len() >= MAX_LAYOUTS {
+                self.layouts.clear();
+            }
+        }
+        self.layouts.insert(
+            key,
+            CachedLayout {
+                text: text.to_owned(),
+                layout: Arc::clone(&built),
+                last_used: self.frame,
+            },
+        );
+        built
+    }
+
+    fn build_layout(
+        &mut self,
+        text: &str,
+        size: f32,
+        line_mult: f32,
+        style: &TextStyle,
+        max_width: Option<f32>,
+        scale: f32,
+    ) -> TextLayout {
+        let physical_size = size * scale;
+        let physical_line_height = physical_size * line_mult;
+        let physical_width = max_width.map(|w| w * scale);
+        let cosmic_align = style.align.to_cosmic(style.direction);
+
+        let mut buffer = self.shape_buffer(
+            text,
+            physical_size,
+            physical_line_height,
+            style.weight,
+            style.wrap.to_cosmic(),
+            cosmic_align,
+            physical_width,
+        );
+
+        let mut truncated = false;
+        let mut effective_text_len = text.len();
+
+        if let Some(max_lines) = style.max_lines
+            && max_lines > 0
+            && let Some(clipped) = self.truncate_to_max_lines(
+                text,
+                &buffer,
+                max_lines,
+                size,
+                style,
+                max_width,
+                physical_width,
+            )
+        {
+            truncated = true;
+            effective_text_len = clipped.len();
+            buffer = self.shape_buffer(
+                &clipped,
+                physical_size,
+                physical_line_height,
+                style.weight,
+                style.wrap.to_cosmic(),
+                cosmic_align,
+                physical_width,
+            );
+        }
+
+        let line_starts = compute_line_starts(&buffer);
+        let line_lens: Vec<usize> = buffer.lines.iter().map(|line| line.text().len()).collect();
+        let line_endings: Vec<usize> = buffer
+            .lines
+            .iter()
+            .map(|line| line.ending().as_str().len())
+            .collect();
+        let logical_line_height = size * line_mult;
+        let (lines, glyphs, width, height) = self.collect_runs(
+            &buffer,
+            &line_starts,
+            scale,
+            logical_line_height,
+            style.direction.is_rtl(),
+        );
+
+        TextLayout {
+            width,
+            height,
+            line_height: logical_line_height,
+            scale,
+            text_len: effective_text_len,
+            truncated,
+            lines,
+            line_starts,
+            line_lens,
+            line_endings,
+            glyphs,
+            buffer,
+        }
+    }
+
+    fn collect_runs(
+        &mut self,
+        buffer: &Buffer,
+        line_starts: &[usize],
+        scale: f32,
+        logical_line_height: f32,
+        rtl: bool,
+    ) -> (Vec<LineMetrics>, Vec<ShapedGlyph>, f32, f32) {
+        let mut lines = Vec::new();
+        let mut glyphs = Vec::new();
+        let mut width = 0.0_f32;
+        let mut height = 0.0_f32;
+
+        for run in buffer.layout_runs() {
+            let base = line_starts.get(run.line_i).copied().unwrap_or(0);
+            let (start, end) = if run.glyphs.is_empty() {
+                (base, base)
+            } else {
+                let min_start = run.glyphs.iter().map(|g| g.start).min().unwrap_or(0);
+                let max_end = run.glyphs.iter().map(|g| g.end).max().unwrap_or(min_start);
+                (base + min_start, base + max_end)
+            };
+            let line_w = run.line_w / scale;
+            let line_top = run.line_top / scale;
+            let line_h = run.line_height / scale;
+            width = width.max(line_w);
+            height = height.max(line_top + line_h);
+            lines.push(LineMetrics {
+                top: line_top,
+                baseline: run.line_y / scale,
+                height: line_h,
+                width: line_w,
+                range: start..end,
+                paragraph: run.line_i,
+                rtl: run.rtl,
+            });
+            for glyph in run.glyphs {
+                let physical = glyph.physical((0.0, run.line_y), 1.0);
+                if let Some(raster) = self.raster(physical.cache_key) {
+                    glyphs.push(ShapedGlyph {
+                        image: raster.image,
+                        x: physical.x + raster.left,
+                        y: physical.y - raster.top,
+                        mask: raster.mask,
+                    });
+                }
+            }
+        }
+
+        if self.glyphs.len() > MAX_GLYPHS {
+            self.glyphs.clear();
+        }
+        if lines.is_empty() {
+            height = logical_line_height;
+            lines.push(LineMetrics {
+                top: 0.0,
+                baseline: logical_line_height * 0.8,
+                height: logical_line_height,
+                width: 0.0,
+                range: 0..0,
+                paragraph: 0,
+                rtl,
+            });
+        }
+        (lines, glyphs, width, height)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper truncating text to max_lines"
+    )]
+    fn truncate_to_max_lines(
+        &mut self,
+        text: &str,
+        buffer: &Buffer,
+        max_lines: usize,
+        size: f32,
+        style: &TextStyle,
+        max_width: Option<f32>,
+        physical_width: Option<f32>,
+    ) -> Option<String> {
+        let run_count = buffer.layout_runs().count();
+        let single_line_overflow = max_lines == 1
+            && style.wrap == TextWrap::None
+            && physical_width.is_some_and(|w| {
+                buffer
+                    .layout_runs()
+                    .next()
+                    .is_some_and(|run| run.line_w > w + 0.5)
+            });
+        if run_count <= max_lines && !single_line_overflow {
+            return None;
+        }
+        let line_starts = compute_line_starts(buffer);
+        let target_index = (max_lines - 1).min(run_count.saturating_sub(1));
+        let cut = buffer
+            .layout_runs()
+            .nth(target_index)
+            .map_or((0, text.len()), |run| {
+                let base = line_starts.get(run.line_i).copied().unwrap_or(0);
+                let run_start = run.glyphs.first().map_or(0, |g| g.start);
+                let prefix_end = (base + run_start).min(text.len());
+                let rest_end = base + run.text.len();
+                (prefix_end, rest_end.min(text.len()))
+            });
+
+        let mut clipped = text[..cut.0].to_owned();
+        let tail_source = &text[cut.0..cut.1];
+        let fitted_tail = if let Some(width) = max_width {
+            fit_text(tail_source, width, |candidate| {
+                self.measure(candidate, size, style.weight)
+            })
+        } else {
+            format!("{tail_source}{ELLIPSIS}")
+        };
+        clipped.push_str(&fitted_tail);
+        Some(clipped)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper constructing a cosmic-text Buffer"
+    )]
+    fn shape_buffer(
+        &mut self,
+        text: &str,
+        physical_size: f32,
+        physical_line_height: f32,
+        weight: FontWeight,
+        wrap: Wrap,
+        align: Align,
+        physical_width: Option<f32>,
+    ) -> Buffer {
+        let mut buffer = Buffer::new(
+            &mut self.fonts,
+            Metrics::new(physical_size, physical_line_height),
+        );
+        buffer.set_wrap(wrap);
+        buffer.set_size(physical_width, None);
         let attrs = Attrs::new()
             .family(Family::Name(crate::FONT_FAMILY))
             .weight(Weight(weight.0));
-        buffer.set_text(text, &attrs, Shaping::Advanced, Some(Align::Left));
+        buffer.set_text(text, &attrs, Shaping::Advanced, Some(align));
         buffer.shape_until_scroll(&mut self.fonts, false);
         buffer
+    }
+
+    fn layout(&mut self, text: &str, size: f32, weight: FontWeight) -> Buffer {
+        let size = if size.is_finite() { size.max(1.0) } else { 1.0 };
+        self.shape_buffer(
+            text,
+            size,
+            size * LINE_HEIGHT,
+            weight,
+            Wrap::None,
+            Align::Left,
+            None,
+        )
     }
 
     fn raster(&mut self, key: CacheKey) -> Option<Raster> {
@@ -247,6 +704,310 @@ impl ShapedLine {
 
     pub(crate) fn glyphs(&self) -> &[ShapedGlyph] {
         &self.glyphs
+    }
+}
+
+/// A laid-out and rasterized block of single-line or multi-line text, ready for painting,
+/// hit-testing, caret positioning and selection highlighting.
+pub struct TextLayout {
+    width: f32,
+    height: f32,
+    line_height: f32,
+    scale: f32,
+    text_len: usize,
+    truncated: bool,
+    lines: Vec<LineMetrics>,
+    line_starts: Vec<usize>,
+    line_lens: Vec<usize>,
+    line_endings: Vec<usize>,
+    glyphs: Vec<ShapedGlyph>,
+    buffer: Buffer,
+}
+
+impl TextLayout {
+    /// Widest visual line in logical pixels.
+    pub const fn width(&self) -> f32 {
+        self.width
+    }
+
+    /// Total height of all visual lines in logical pixels.
+    pub const fn height(&self) -> f32 {
+        self.height
+    }
+
+    /// Height of one line box in logical pixels.
+    pub const fn line_height(&self) -> f32 {
+        self.line_height
+    }
+
+    /// Physical pixels per logical pixel the glyphs were rasterized at.
+    pub const fn scale(&self) -> f32 {
+        self.scale
+    }
+
+    /// Metrics for every visual line, top to bottom.
+    pub fn lines(&self) -> &[LineMetrics] {
+        &self.lines
+    }
+
+    /// Number of visual lines.
+    pub fn line_count(&self) -> usize {
+        self.lines.len()
+    }
+
+    /// Whether [`TextStyle::max_lines`] truncated the text.
+    pub const fn is_truncated(&self) -> bool {
+        self.truncated
+    }
+
+    pub(crate) fn glyphs(&self) -> &[ShapedGlyph] {
+        &self.glyphs
+    }
+
+    /// The byte offset and wrap affinity nearest to `(x, y)` in logical pixels relative to the
+    /// layout's top-left corner.
+    pub fn hit(&self, x: f32, y: f32) -> (usize, Affinity) {
+        if self.lines.is_empty() {
+            return (0, Affinity::After);
+        }
+        let clamped_y = y.clamp(
+            self.lines[0].top + 0.5,
+            (self.height - 0.5).max(self.lines[0].top + 0.5),
+        );
+        let px = x * self.scale;
+        let py = clamped_y * self.scale;
+        if let Some(cursor) = self.buffer.hit(px, py) {
+            return (
+                self.cursor_to_offset(cursor),
+                Affinity::from_cosmic(cursor.affinity),
+            );
+        }
+        let Some(line) = self
+            .lines
+            .iter()
+            .find(|line| clamped_y >= line.top && clamped_y < line.top + line.height)
+            .or_else(|| self.lines.last())
+        else {
+            return (0, Affinity::After);
+        };
+        if x <= 0.0 {
+            (line.range.start, Affinity::After)
+        } else {
+            (line.range.end, Affinity::Before)
+        }
+    }
+
+    /// The visual line index containing `(offset, affinity)`.
+    pub fn line_for_offset(&self, offset: usize, affinity: Affinity) -> usize {
+        let offset = offset.min(self.text_len);
+        let paragraph = self.paragraph_for_offset(offset);
+        let mut first_in_paragraph = None;
+        let mut last_in_paragraph = None;
+        for (idx, line) in self.lines.iter().enumerate() {
+            if line.paragraph != paragraph {
+                continue;
+            }
+            if first_in_paragraph.is_none() {
+                first_in_paragraph = Some(idx);
+            }
+            last_in_paragraph = Some(idx);
+            let inside = if affinity == Affinity::Before {
+                offset > line.range.start && offset <= line.range.end
+            } else {
+                offset >= line.range.start && offset < line.range.end
+            };
+            if inside {
+                return idx;
+            }
+        }
+        for (idx, line) in self.lines.iter().enumerate() {
+            if line.paragraph == paragraph && offset >= line.range.start && offset <= line.range.end
+            {
+                return idx;
+            }
+        }
+        last_in_paragraph.or(first_in_paragraph).unwrap_or(0)
+    }
+
+    /// Logical bounds of a 1 px caret at `(offset, affinity)` relative to the layout's origin.
+    pub fn caret_rect(&self, offset: usize, affinity: Affinity) -> Bounds {
+        let offset = offset.min(self.text_len);
+        let vis_idx = self.line_for_offset(offset, affinity);
+        let line = &self.lines[vis_idx];
+        let cursor = self.offset_to_cursor(offset, affinity);
+        let x = self.buffer.layout_runs().nth(vis_idx).map_or(0.0, |run| {
+            let fallback = if offset <= line.range.start {
+                if run.rtl { run.line_w } else { 0.0 }
+            } else if run.rtl {
+                0.0
+            } else {
+                run.line_w
+            };
+            let px = run.cursor_position(&cursor).unwrap_or(fallback);
+            px / self.scale
+        });
+        Bounds::new(x, line.top, 1.0, line.height)
+    }
+
+    /// Logical highlight rectangles covering the byte range `range`.
+    pub fn selection_rects(&self, range: Range<usize>) -> Vec<Bounds> {
+        let start = range.start.min(self.text_len);
+        let end = range.end.min(self.text_len);
+        if start >= end {
+            return Vec::new();
+        }
+        let start_cursor = self.offset_to_cursor(start, Affinity::After);
+        let end_cursor = self.offset_to_cursor(end, Affinity::Before);
+        let mut rects = Vec::new();
+        let runs: Vec<_> = self.buffer.layout_runs().collect();
+        for (idx, run) in runs.iter().enumerate() {
+            if run.line_i < start_cursor.line || run.line_i > end_cursor.line {
+                continue;
+            }
+            let top = run.line_top / self.scale;
+            let height = run.line_height / self.scale;
+            let mut had_span = false;
+            for (left, width) in run.highlight(start_cursor, end_cursor) {
+                let x = left / self.scale;
+                let w = width / self.scale;
+                if w > 0.0 {
+                    rects.push(Bounds::new(x, top, w, height));
+                    had_span = true;
+                }
+            }
+            let is_last_visual_of_para = runs
+                .get(idx + 1)
+                .is_none_or(|next| next.line_i != run.line_i);
+            let para_start = self.line_starts.get(run.line_i).copied().unwrap_or(0);
+            let para_len = self.line_lens.get(run.line_i).copied().unwrap_or(0);
+            let para_ending = self.line_endings.get(run.line_i).copied().unwrap_or(0);
+            let includes_newline =
+                is_last_visual_of_para && para_ending > 0 && end > para_start + para_len;
+            if includes_newline {
+                let end_x = run.line_w / self.scale;
+                if had_span
+                    && let Some(last) = rects.last_mut()
+                    && (last.right() - end_x).abs() < 1.0
+                {
+                    last.width += NEWLINE_HIGHLIGHT_WIDTH;
+                } else {
+                    rects.push(Bounds::new(end_x, top, NEWLINE_HIGHLIGHT_WIDTH, height));
+                }
+            }
+        }
+        rects
+    }
+
+    /// Moves a caret up (`delta_lines < 0`) or down (`delta_lines > 0`) by visual lines,
+    /// preserving `preferred_x` when supplied. Returns `(new_offset, new_affinity, target_x)`.
+    pub fn move_vertical(
+        &self,
+        offset: usize,
+        affinity: Affinity,
+        preferred_x: Option<f32>,
+        delta_lines: isize,
+    ) -> (usize, Affinity, f32) {
+        let caret = self.caret_rect(offset, affinity);
+        let target_x = preferred_x.unwrap_or(caret.x);
+        if self.lines.is_empty() {
+            return (0, Affinity::After, target_x);
+        }
+        let current = self.line_for_offset(offset, affinity);
+        let target = current.checked_add_signed(delta_lines);
+        match target {
+            None => (0, Affinity::After, target_x),
+            Some(idx) if idx >= self.lines.len() => (self.text_len, Affinity::Before, target_x),
+            Some(idx) => {
+                let line = &self.lines[idx];
+                let (new_offset, new_affinity) = self.hit(target_x, line.top + line.height * 0.5);
+                (new_offset, new_affinity, target_x)
+            }
+        }
+    }
+
+    /// Byte range of the visual line containing `(offset, affinity)`.
+    pub fn visual_line_bounds(&self, offset: usize, affinity: Affinity) -> Range<usize> {
+        let idx = self.line_for_offset(offset, affinity);
+        self.lines.get(idx).map_or(0..0, |line| line.range.clone())
+    }
+
+    /// Byte range of the paragraph (logical line, excluding its trailing newline) containing
+    /// `offset`.
+    pub fn paragraph_bounds(&self, offset: usize) -> Range<usize> {
+        let paragraph = self.paragraph_for_offset(offset.min(self.text_len));
+        let start = self.line_starts.get(paragraph).copied().unwrap_or(0);
+        let len = self.line_lens.get(paragraph).copied().unwrap_or(0);
+        start..start + len
+    }
+
+    fn paragraph_for_offset(&self, offset: usize) -> usize {
+        if self.line_starts.is_empty() {
+            return 0;
+        }
+        self.line_starts
+            .partition_point(|&start| start <= offset)
+            .saturating_sub(1)
+    }
+
+    fn offset_to_cursor(&self, offset: usize, affinity: Affinity) -> CosmicCursor {
+        let paragraph = self.paragraph_for_offset(offset);
+        let start = self.line_starts.get(paragraph).copied().unwrap_or(0);
+        let len = self.line_lens.get(paragraph).copied().unwrap_or(0);
+        let index = offset.saturating_sub(start).min(len);
+        let cosmic_affinity = match affinity {
+            Affinity::Before => cosmic_text::Affinity::Before,
+            Affinity::After => cosmic_text::Affinity::After,
+        };
+        CosmicCursor::new_with_affinity(paragraph, index, cosmic_affinity)
+    }
+
+    fn cursor_to_offset(&self, cursor: CosmicCursor) -> usize {
+        let start = self.line_starts.get(cursor.line).copied().unwrap_or(0);
+        let len = self.line_lens.get(cursor.line).copied().unwrap_or(0);
+        (start + cursor.index.min(len)).min(self.text_len)
+    }
+}
+
+fn valid_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
+}
+
+fn compute_line_starts(buffer: &Buffer) -> Vec<usize> {
+    let mut starts = Vec::with_capacity(buffer.lines.len());
+    let mut offset = 0;
+    for line in &buffer.lines {
+        starts.push(offset);
+        offset += line.text().len() + line.ending().as_str().len();
+    }
+    starts
+}
+
+fn layout_key(
+    text: &str,
+    size: f32,
+    line_mult: f32,
+    style: &TextStyle,
+    max_width: Option<f32>,
+    scale: f32,
+) -> LayoutKey {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    LayoutKey {
+        text_hash: hasher.finish(),
+        text_len: text.len(),
+        size_bits: size.to_bits(),
+        line_height_bits: line_mult.to_bits(),
+        weight: style.weight,
+        wrap: style.wrap,
+        align: style.align,
+        direction: style.direction,
+        max_lines: style.max_lines,
+        width_key: max_width.map(f32::to_bits),
+        scale_bits: scale.to_bits(),
     }
 }
 
@@ -358,5 +1119,72 @@ mod tests {
             .min()
             .expect("glyphs");
         assert!((0..3).contains(&left), "{left}");
+    }
+
+    #[test]
+    fn multiline_layout_wraps_hit_tests_and_selects() {
+        let mut text = TextSystem::bundled_only();
+        let content = "Hello world\nSecond line here\r\n\nFourth";
+        let style = TextStyle::multiline(14.0, FontWeight::NORMAL);
+        let layout = text.layout_text(content, &style, Some(90.0), 1.0);
+        assert!(layout.line_count() >= 4, "got {}", layout.line_count());
+        assert!(layout.width() <= 92.0, "width {}", layout.width());
+        assert!(layout.height() >= layout.line_height() * 4.0 - 0.5);
+
+        // Caret at start is at (0, 0)
+        let start_caret = layout.caret_rect(0, Affinity::After);
+        assert!(
+            start_caret.x.abs() < 1.0 && start_caret.y.abs() < 1.0,
+            "{start_caret:?}"
+        );
+
+        // Hit testing near caret returns that byte offset
+        let fourth = content.find("Fourth").expect("Fourth");
+        let fourth_caret = layout.caret_rect(fourth, Affinity::After);
+        let (hit_off, _) = layout.hit(
+            fourth_caret.x + 1.0,
+            fourth_caret.y + fourth_caret.height * 0.5,
+        );
+        assert_eq!(hit_off, fourth);
+
+        // Selection spanning multiple lines including an empty line yields multiple rects
+        let rects = layout.selection_rects(0..content.len());
+        assert!(rects.len() >= 4, "selection rects: {rects:?}");
+
+        // Vertical navigation down from start moves to second line, and up returns to line 0
+        let (next_offset, next_affinity, pref_x) =
+            layout.move_vertical(0, Affinity::After, None, 1);
+        assert!(next_offset > 0);
+        let (back_offset, _, _) =
+            layout.move_vertical(next_offset, next_affinity, Some(pref_x), -1);
+        assert_eq!(back_offset, 0);
+
+        // Paragraph bounds exclude trailing newline
+        assert_eq!(layout.paragraph_bounds(2), 0..11);
+        let second = content.find("Second").expect("Second");
+        assert_eq!(
+            layout.paragraph_bounds(second + 2),
+            second..second + "Second line here".len()
+        );
+    }
+
+    #[test]
+    fn max_lines_truncates_and_cache_reuses_and_evicts() {
+        let mut text = TextSystem::bundled_only();
+        let mut style = TextStyle::multiline(14.0, FontWeight::NORMAL);
+        style.max_lines = Some(2);
+        let sample = "One two three four five six seven eight nine ten eleven twelve";
+        let a = text.layout_text(sample, &style, Some(80.0), 2.0);
+        assert!(a.is_truncated());
+        assert!(a.line_count() <= 2, "lines {}", a.line_count());
+
+        let b = text.layout_text(sample, &style, Some(80.0), 2.0);
+        assert!(Arc::ptr_eq(&a, &b), "identical request hits cache");
+
+        for _ in 0..=LAYOUT_TTL_FRAMES + 1 {
+            text.end_frame();
+        }
+        let c = text.layout_text(sample, &style, Some(80.0), 2.0);
+        assert!(!Arc::ptr_eq(&a, &c), "unused layout evicted after TTL");
     }
 }

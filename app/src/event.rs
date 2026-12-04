@@ -1,6 +1,61 @@
 //! Input as widgets and applications see it, independent of the windowing library.
 //!
 //! Positions are logical pixels from the window's top-left corner.
+use crate::ui::WidgetId;
+use std::time::Instant;
+
+/// How a scroll delta is measured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ScrollUnit {
+    /// Scroll amount in logical lines (for example, mouse wheel detents).
+    Lines,
+    /// Scroll amount in logical pixels (for example, trackpad two-finger scroll).
+    Pixels,
+}
+
+/// Which physical input device produced a scroll event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ScrollSource {
+    /// A mouse scroll wheel (discrete notches or high-resolution wheel).
+    Wheel,
+    /// Fingers on a trackpad; supports kinetic coasting and animated overscroll.
+    Finger,
+    /// A continuous device such as a trackpoint.
+    Continuous,
+}
+
+/// Whether a pointer interaction came from a mouse or a touchscreen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PointerKind {
+    /// A mouse or trackpad pointer.
+    #[default]
+    Mouse,
+    /// A finger on a touchscreen.
+    Touch,
+}
+
+/// A scroll event delivered to a widget.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollEvent {
+    /// Pointer horizontal position in window coordinates.
+    pub x: f32,
+    /// Pointer vertical position in window coordinates.
+    pub y: f32,
+    /// Horizontal scroll delta (positive scrolls content right / moves viewport right).
+    pub delta_x: f32,
+    /// Vertical scroll delta (positive scrolls content down / moves viewport down).
+    pub delta_y: f32,
+    /// Whether `delta_x` and `delta_y` are in lines or logical pixels.
+    pub unit: ScrollUnit,
+    /// The device that produced the scroll.
+    pub source: ScrollSource,
+    /// Whether horizontal finger scrolling stopped (fingers lifted).
+    pub stop_x: bool,
+    /// Whether vertical finger scrolling stopped (fingers lifted).
+    pub stop_y: bool,
+    /// Compositor event timestamp in milliseconds, if available.
+    pub time_ms: u32,
+}
 
 /// A key, after the keyboard layout has been applied.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -148,12 +203,67 @@ pub enum Input {
         /// Whether it went down.
         pressed: bool,
     },
+    /// A scroll gesture or wheel tick at the current pointer position.
+    Scroll {
+        /// Horizontal scroll delta (positive moves the viewport right).
+        delta_x: f32,
+        /// Vertical scroll delta (positive moves the viewport down).
+        delta_y: f32,
+        /// Whether the deltas are in lines or logical pixels.
+        unit: ScrollUnit,
+        /// The device that produced the scroll.
+        source: ScrollSource,
+        /// Whether horizontal continuous scrolling stopped.
+        stop_x: bool,
+        /// Whether vertical continuous scrolling stopped.
+        stop_y: bool,
+        /// Event timestamp in milliseconds.
+        time_ms: u32,
+    },
+    /// A finger touched down on the window.
+    TouchDown {
+        /// Touch point identifier.
+        id: i32,
+        /// Horizontal position.
+        x: f32,
+        /// Vertical position.
+        y: f32,
+        /// Event timestamp in milliseconds.
+        time_ms: u32,
+    },
+    /// A touch point moved.
+    TouchMotion {
+        /// Touch point identifier.
+        id: i32,
+        /// Horizontal position.
+        x: f32,
+        /// Vertical position.
+        y: f32,
+        /// Event timestamp in milliseconds.
+        time_ms: u32,
+    },
+    /// A touch point lifted.
+    TouchUp {
+        /// Touch point identifier.
+        id: i32,
+        /// Event timestamp in milliseconds.
+        time_ms: u32,
+    },
+    /// All active touch points were cancelled by the compositor.
+    TouchCancel,
     /// A key went down or up.
     Key(KeyEvent),
     /// An input method committed text.
     Commit(String),
     /// An input method's uncommitted text changed. Empty text clears it.
     Preedit(String),
+    /// Clipboard text delivered in response to a paste request.
+    Paste {
+        /// The widget that requested the paste, or `None` for the currently focused widget.
+        target: Option<WidgetId>,
+        /// The pasted text.
+        text: String,
+    },
     /// The window gained or lost keyboard focus.
     WindowFocused(bool),
     /// The held modifiers changed.
@@ -195,12 +305,54 @@ pub enum Event {
     /// The press ended without a release, for example because the pointer left the window or
     /// the window lost focus. The widget should forget the press.
     PointerCancelled,
+    /// A scroll gesture or mouse wheel tick over the widget or its descendants.
+    Scroll(ScrollEvent),
+    /// A touch drag began over the widget or its descendants.
+    TouchScrollStart {
+        /// Current horizontal position.
+        x: f32,
+        /// Current vertical position.
+        y: f32,
+        /// Initial horizontal displacement since touch down.
+        dx: f32,
+        /// Initial vertical displacement since touch down.
+        dy: f32,
+        /// Event timestamp in milliseconds.
+        time_ms: u32,
+    },
+    /// A claimed touch scroll drag moved.
+    TouchScrollMove {
+        /// Current horizontal position.
+        x: f32,
+        /// Current vertical position.
+        y: f32,
+        /// Horizontal step since the previous event.
+        dx: f32,
+        /// Vertical step since the previous event.
+        dy: f32,
+        /// Event timestamp in milliseconds.
+        time_ms: u32,
+    },
+    /// A claimed touch scroll drag ended (finger lifted).
+    TouchScrollEnd {
+        /// Event timestamp in milliseconds.
+        time_ms: u32,
+    },
+    /// A claimed touch scroll drag was cancelled.
+    TouchScrollCancel,
+    /// An animation tick requested with [`EventCx::request_animation_frame`](crate::EventCx::request_animation_frame).
+    AnimationFrame {
+        /// The current animation timestamp.
+        now: Instant,
+    },
     /// A key event for the focused widget.
     Key(KeyEvent),
     /// Text to insert, typed or committed by an input method.
     Text(String),
     /// The input method's uncommitted text for the focused widget. Empty text clears it.
     Preedit(String),
+    /// Clipboard text to paste at the caret.
+    Paste(String),
     /// The widget received keyboard focus.
     FocusGained,
     /// The widget lost keyboard focus.

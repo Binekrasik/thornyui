@@ -28,6 +28,9 @@ pub use glyphs::{Glyph, Glyphs};
 pub use images::Image;
 pub use renderer::{Headless, Renderer};
 pub use scene::{Quad, Scene};
-pub use text::{Direction, FontWeight, TextSystem};
+pub use text::{
+    Affinity, Direction, FontWeight, LineMetrics, TextAlign, TextLayout, TextStyle, TextSystem,
+    TextWrap,
+};
 pub use theme::{Accent, Theme, ThemeOptions, Transparency};
 pub use wgpu;

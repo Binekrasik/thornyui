@@ -78,7 +78,9 @@
 mod app;
 pub mod event;
 mod runtime;
+pub mod scroll;
 pub mod settings;
+pub mod text_edit;
 mod ui;
 pub mod widgets;
 pub mod window;
@@ -89,15 +91,20 @@ mod tests;
 mod window_tests;
 
 pub use app::{App, AppContext, AppEvent};
-pub use event::{Cursor, Event, Input, Key, KeyEvent, Modifiers, PointerButton};
+pub use event::{
+    Cursor, Event, Input, Key, KeyEvent, Modifiers, PointerButton, PointerKind, ScrollEvent,
+    ScrollSource, ScrollUnit,
+};
 pub use runtime::{Error, run};
+pub use scroll::{ScrollAxes, ScrollPolicy, ScrollbarVisibility};
 pub use settings::{
     Anchor, Icon, KeyboardInteractivity, Layer, LayerSettings, Margin, PopupConstraints, PopupEdge,
     PopupPlacement, PopupSettings, ToplevelSettings, WindowId, WindowKind, WindowSettings,
 };
+pub use text_edit::CursorBlink;
 pub use thornyui;
 pub use ui::{
-    Axis, Element, EventCx, LayoutCx, MULTI_CLICK_DISTANCE, MULTI_CLICK_INTERVAL, PaintCx, Size,
-    Status, Ui, Unhandled, Widget, WidgetExt, WidgetId,
+    Axis, ClipboardRequest, Element, EventCx, LayoutCx, MULTI_CLICK_DISTANCE, MULTI_CLICK_INTERVAL,
+    PaintCx, Size, Status, Ui, Unhandled, Widget, WidgetExt, WidgetId,
 };
-pub use window::{Decorations, ResizeEdge, WindowAction, WindowState, decorate};
+pub use window::{Decorations, Overflow, ResizeEdge, WindowAction, WindowState, decorate};

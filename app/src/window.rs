@@ -21,8 +21,10 @@
 //!   from a custom widget or from [`App::update`](crate::App::update).
 use crate::{
     event::{Cursor, Event, PointerButton},
+    scroll::{ScrollAxes, ScrollPolicy, ScrollbarVisibility},
     settings::{Anchor, KeyboardInteractivity, Layer, Margin, PopupPlacement, WindowKind},
-    ui::{Element, EventCx, LayoutCx, PaintCx, Size, Status, Widget},
+    ui::{Element, EventCx, LayoutCx, PaintCx, Size, Status, Widget, WidgetExt},
+    widgets::scroll_view,
 };
 use thornyui::{Bounds, Quad, Rgba};
 
@@ -188,6 +190,17 @@ pub enum WindowAction {
     Reposition(PopupPlacement),
 }
 
+/// How a window surface handles content taller than its viewport.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Overflow {
+    /// Scrolling is off while content fits, and activates automatically when content overflows
+    /// vertically beyond the surface bounds.
+    #[default]
+    Auto,
+    /// Never scroll at the surface level; content is clipped to the surface bounds.
+    Clip,
+}
+
 enum Kind<M> {
     Compositor,
     Client(Option<Element<M>>),
@@ -198,6 +211,7 @@ pub struct Decorations<M> {
     kind: Kind<M>,
     resize_border: f32,
     outline: bool,
+    overflow: Overflow,
 }
 
 impl<M: 'static> Decorations<M> {
@@ -209,6 +223,7 @@ impl<M: 'static> Decorations<M> {
             kind: Kind::Compositor,
             resize_border: 0.0,
             outline: false,
+            overflow: Overflow::Auto,
         }
     }
 
@@ -222,6 +237,7 @@ impl<M: 'static> Decorations<M> {
             kind: Kind::Client(Some(title_bar.into())),
             resize_border: RESIZE_BORDER,
             outline: true,
+            overflow: Overflow::Auto,
         }
     }
 
@@ -232,6 +248,7 @@ impl<M: 'static> Decorations<M> {
             kind: Kind::Client(None),
             resize_border: RESIZE_BORDER,
             outline: true,
+            overflow: Overflow::Auto,
         }
     }
 
@@ -270,6 +287,15 @@ impl<M: 'static> Decorations<M> {
         self
     }
 
+    /// How the window surface handles content taller than its viewport. Defaults to
+    /// [`Overflow::Auto`], which keeps scrolling off while content fits and enables it on
+    /// overflow.
+    #[must_use]
+    pub const fn overflow(mut self, overflow: Overflow) -> Self {
+        self.overflow = overflow;
+        self
+    }
+
     /// Whether the compositor draws the decorations.
     pub const fn is_compositor(&self) -> bool {
         matches!(self.kind, Kind::Compositor)
@@ -303,7 +329,15 @@ pub fn decorate<M: 'static>(
         children.push(bar.key("thornyui.title-bar"));
         title_bar = true;
     }
-    children.push(content.key("thornyui.content"));
+    let body = match decorations.overflow {
+        Overflow::Auto => scroll_view(content.key("thornyui.content.inner"))
+            .axes(ScrollAxes::Vertical)
+            .policy(ScrollPolicy::OverflowOnly)
+            .scrollbars(ScrollbarVisibility::Auto)
+            .key("thornyui.content"),
+        Overflow::Clip => content.key("thornyui.content"),
+    };
+    children.push(body);
     let border = decorations.resize_border;
     let handles = client && border > 0.0 && window.resizable && window.is_floating();
     let edges = if handles {

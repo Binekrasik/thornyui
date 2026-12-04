@@ -1,0 +1,1715 @@
+//! Physics-based scrolling, animated overscroll and overlay scrollbars.
+//!
+//! All inertial coasting and overscroll spring animations are evaluated in closed form from their
+//! start instant so motion is frame-rate independent and deterministic in tests.
+use crate::{
+    event::{ScrollEvent, ScrollSource, ScrollUnit},
+    ui::Axis,
+};
+use std::{
+    collections::VecDeque,
+    f64::consts::PI,
+    time::{Duration, Instant},
+};
+use thornyui::{Bounds, Quad, Rgba, Scene, Theme, theme::TEXT_CONTROL};
+
+/// Deceleration rate per millisecond during kinetic coasting (floaty, iOS-like glide).
+const DECEL_RATE: f64 = 0.998;
+/// Natural frequency (rad/s) for critically damped overscroll spring-back (~0.45 s settle).
+const SPRING_OMEGA: f64 = 2.0 * PI / 0.42;
+/// Exponential smoothing time constant (seconds) for smooth mouse wheel scrolling.
+const WHEEL_TAU: f64 = 0.045;
+/// Apple-style rubber-band resistance factor while pulling past an edge.
+const RUBBER_COEFF: f32 = 0.55;
+/// Minimum velocity (logical px/s) to launch kinetic coasting on finger lift.
+const MIN_FLING_VELOCITY: f32 = 50.0;
+/// Maximum clamped fling velocity (logical px/s).
+const MAX_FLING_VELOCITY: f32 = 8000.0;
+/// Velocity (logical px/s) below which a coast comes to rest.
+const STOP_VELOCITY: f32 = 10.0;
+/// Maximum velocity sample age for the velocity tracker (seconds).
+const VELOCITY_WINDOW_S: f64 = 0.10;
+/// Pause gap (seconds) that resets velocity history before lift-off.
+const VELOCITY_PAUSE_GAP_S: f64 = 0.045;
+/// Maximum samples kept in the velocity tracker.
+const MAX_VELOCITY_SAMPLES: usize = 20;
+/// Lines scrolled per standard mouse wheel detent.
+const LINES_PER_NOTCH: f32 = 3.0;
+/// How long an auto-hiding scrollbar stays visible after scrolling ends.
+const SCROLLBAR_HOLD: Duration = Duration::from_millis(800);
+/// How long an auto-hiding scrollbar takes to fade out.
+const SCROLLBAR_FADE: Duration = Duration::from_millis(300);
+
+/// Initial travel (logical px) used to lock a 2D finger/touch gesture onto one axis.
+const AXIS_LOCK_DECIDE_PX: f32 = 6.0;
+/// Minor/major ratio at gesture start that opts directly into free 2D panning (~33°–57°).
+const AXIS_LOCK_DIAGONAL_RATIO: f32 = 0.65;
+/// Cross/primary ratio absorbed as natural hand angle while locked (~26.5° cone).
+const AXIS_LOCK_CONE_RATIO: f32 = 0.50;
+/// Net deliberate cross-axis travel (logical px) beyond the cone needed to unlock 2D panning.
+const AXIS_LOCK_BREAK_PX: f32 = 48.0;
+/// Idle gap between trackpad events that starts a fresh axis-lock decision.
+const AXIS_LOCK_IDLE_RESET: Duration = Duration::from_millis(180);
+
+/// Hit-target thickness of an overlay scrollbar track, in logical pixels.
+pub const SCROLLBAR_HIT_WIDTH: f32 = 12.0;
+/// Resting visual thickness of an overlay scrollbar thumb, in logical pixels.
+const SCROLLBAR_THIN: f32 = 4.0;
+/// Expanded visual thickness of a hovered or dragged scrollbar thumb, in logical pixels.
+const SCROLLBAR_WIDE: f32 = 7.0;
+/// Margin between the scrollbar and the viewport edge.
+const SCROLLBAR_MARGIN: f32 = 2.0;
+/// Minimum scrollbar thumb length along the scrolling axis.
+const SCROLLBAR_MIN_THUMB: f32 = 28.0;
+
+fn decel_tau() -> f64 {
+    -1.0 / (1000.0 * DECEL_RATE.ln())
+}
+
+/// Which axes a scrollable container may scroll along.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ScrollAxes {
+    /// Scroll vertically only.
+    #[default]
+    Vertical,
+    /// Scroll horizontally only.
+    Horizontal,
+    /// Scroll along both axes.
+    Both,
+}
+
+impl ScrollAxes {
+    /// Whether horizontal scrolling is allowed.
+    pub const fn horizontal(self) -> bool {
+        matches!(self, Self::Horizontal | Self::Both)
+    }
+
+    /// Whether vertical scrolling is allowed.
+    pub const fn vertical(self) -> bool {
+        matches!(self, Self::Vertical | Self::Both)
+    }
+}
+
+/// When overlay scrollbars are shown.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ScrollbarVisibility {
+    /// Overlay scrollbars fade in while scrolling or hovering and fade out when idle.
+    #[default]
+    Auto,
+    /// Scrollbars stay visible whenever the axis overflows.
+    Always,
+    /// Scrollbars are never drawn.
+    Never,
+}
+
+/// Whether scrolling activates only when content overflows or is always enabled (with bounce).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ScrollPolicy {
+    /// Scrolling is disabled while content fits within bounds and turns on only on overflow.
+    #[default]
+    OverflowOnly,
+    /// Scrolling and trackpad/touch overscroll bounce are active even when content fits, as on
+    /// list views and carousels.
+    Always,
+}
+
+/// Least-squares velocity estimator over a sliding window of gesture samples.
+#[derive(Clone, Debug, Default)]
+pub struct VelocityTracker {
+    samples: VecDeque<(f64, f64)>,
+    cumulative: f64,
+    origin: Option<Instant>,
+}
+
+impl VelocityTracker {
+    /// Clears all recorded samples.
+    pub fn reset(&mut self) {
+        self.samples.clear();
+        self.cumulative = 0.0;
+        self.origin = None;
+    }
+
+    /// Records an incremental displacement `delta` at `now`.
+    pub fn add_delta(&mut self, delta: f32, now: Instant) {
+        let origin = *self.origin.get_or_insert(now);
+        let t = now.saturating_duration_since(origin).as_secs_f64();
+        if let Some(&(last_t, _)) = self.samples.back()
+            && t - last_t > VELOCITY_PAUSE_GAP_S
+        {
+            self.samples.clear();
+            self.cumulative = 0.0;
+            self.origin = Some(now);
+            self.samples.push_back((0.0, 0.0));
+            self.cumulative = f64::from(delta);
+            self.samples.push_back((0.001, self.cumulative));
+            return;
+        }
+        if self.samples.is_empty() {
+            self.samples.push_back((t, 0.0));
+        }
+        self.cumulative += f64::from(delta);
+        // If two events share the exact same Instant, nudge slightly or replace the last point
+        // while keeping the cumulative displacement intact.
+        if let Some(last) = self.samples.back_mut()
+            && (t - last.0).abs() < 1e-6
+        {
+            last.1 = self.cumulative;
+        } else {
+            self.samples.push_back((t, self.cumulative));
+        }
+        while self.samples.len() > MAX_VELOCITY_SAMPLES {
+            self.samples.pop_front();
+        }
+        let cutoff = t - VELOCITY_WINDOW_S;
+        while self.samples.len() > 2 && self.samples.front().is_some_and(|&(st, _)| st < cutoff) {
+            self.samples.pop_front();
+        }
+    }
+
+    /// Estimates velocity in logical pixels per second at `now`, clamped to `±MAX_FLING_VELOCITY`.
+    pub fn velocity(&self, now: Instant) -> f32 {
+        let Some(origin) = self.origin else {
+            return 0.0;
+        };
+        let now_t = now.saturating_duration_since(origin).as_secs_f64();
+        let Some(&(last_t, _)) = self.samples.back() else {
+            return 0.0;
+        };
+        if now_t - last_t > VELOCITY_PAUSE_GAP_S || self.samples.len() < 2 {
+            return 0.0;
+        }
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "sample count is at most MAX_VELOCITY_SAMPLES (20)"
+        )]
+        let n = self.samples.len() as f64;
+        let mean_t = self.samples.iter().map(|&(t, _)| t).sum::<f64>() / n;
+        let mean_x = self.samples.iter().map(|&(_, x)| x).sum::<f64>() / n;
+        let mut num = 0.0;
+        let mut den = 0.0;
+        for &(t, x) in &self.samples {
+            let dt = t - mean_t;
+            num += dt * (x - mean_x);
+            den += dt * dt;
+        }
+        if den < 1e-8 {
+            return 0.0;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "velocity is clamped to ±8000 px/s"
+        )]
+        let velocity = (num / den) as f32;
+        if velocity.abs() < MIN_FLING_VELOCITY {
+            0.0
+        } else {
+            velocity.clamp(-MAX_FLING_VELOCITY, MAX_FLING_VELOCITY)
+        }
+    }
+}
+
+/// Rubber-band overscroll mapping: resists smoothly and asymptotically as `raw` grows past 0.
+pub fn rubber_band(raw: f32, viewport: f32) -> f32 {
+    if raw == 0.0 {
+        return 0.0;
+    }
+    let dim = viewport.clamp(120.0, 480.0);
+    raw.signum() * (1.0 - 1.0 / (raw.abs() * RUBBER_COEFF / dim + 1.0)) * dim
+}
+
+/// Inverse of [`rubber_band`], used so grabbing mid-bounce preserves continuity without jumping.
+pub fn inv_rubber_band(visual: f32, viewport: f32) -> f32 {
+    if visual == 0.0 {
+        return 0.0;
+    }
+    let dim = viewport.clamp(120.0, 480.0);
+    let abs = visual.abs().min(dim * 0.95);
+    visual.signum() * (abs * dim) / (RUBBER_COEFF * (dim - abs))
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+enum AxisMode {
+    #[default]
+    Idle,
+    /// Direct 1:1 tracking (trackpad fingers down or touch drag active).
+    Dragging { raw_overscroll: f32 },
+    /// Inertial kinetic coasting after fingers lift.
+    Coasting {
+        start_at: Instant,
+        start_offset: f32,
+        start_velocity: f32,
+    },
+    /// Critically-damped spring returning from overscroll or snapping to a target.
+    Spring {
+        start_at: Instant,
+        target: f32,
+        x0: f32,
+        v0: f32,
+    },
+    /// Smooth exponential chase toward a mouse wheel target (always clamped, never overscrolls).
+    WheelSmooth { target: f32, last_at: Instant },
+}
+
+/// Physics state for one scrolling axis (horizontal or vertical).
+#[derive(Clone, Debug, Default)]
+pub struct AxisPhysics {
+    /// Visual scroll offset in logical pixels (`< 0` or `> max_scroll` during overscroll).
+    pub offset: f32,
+    /// Current instantaneous velocity in logical pixels per second.
+    pub velocity: f32,
+    /// Maximum clamped scroll offset `(content - viewport).max(0.0)`.
+    pub max_scroll: f32,
+    /// Viewport extent along this axis.
+    pub viewport: f32,
+    mode: AxisMode,
+    tracker: VelocityTracker,
+}
+
+impl AxisPhysics {
+    /// Updates the axis bounds after layout. Clamps idle/wheel offsets if content shrank.
+    pub fn set_bounds(&mut self, content: f32, viewport: f32) {
+        self.viewport = viewport.max(0.0);
+        self.max_scroll = (content - self.viewport).max(0.0);
+        match &mut self.mode {
+            AxisMode::Idle => {
+                self.offset = self.offset.clamp(0.0, self.max_scroll);
+                self.velocity = 0.0;
+            }
+            AxisMode::WheelSmooth { target, .. } => {
+                *target = target.clamp(0.0, self.max_scroll);
+                self.offset = self.offset.clamp(0.0, self.max_scroll);
+            }
+            AxisMode::Dragging { .. } | AxisMode::Coasting { .. } | AxisMode::Spring { .. } => {}
+        }
+    }
+
+    /// Whether this axis currently has room to scroll (`max_scroll > 0`).
+    pub fn overflows(&self) -> bool {
+        self.max_scroll > 0.5
+    }
+
+    /// Whether the axis is currently overscrolled past either edge.
+    pub fn is_overscrolled(&self) -> bool {
+        self.offset < -0.01 || self.offset > self.max_scroll + 0.01
+    }
+
+    /// Whether this axis is currently animating (coasting, springing or smoothing a wheel step).
+    pub const fn is_animating(&self) -> bool {
+        matches!(
+            self.mode,
+            AxisMode::Coasting { .. } | AxisMode::Spring { .. } | AxisMode::WheelSmooth { .. }
+        )
+    }
+
+    /// Whether this axis is actively coasting fast enough that a touch down should stop it.
+    pub fn is_flinging(&self) -> bool {
+        matches!(self.mode, AxisMode::Coasting { .. }) && self.velocity.abs() > MIN_FLING_VELOCITY
+    }
+
+    /// Begins a direct-manipulation drag (trackpad or touchscreen), immediately catching any
+    /// ongoing fling or spring without jumping.
+    pub fn begin_drag(&mut self) {
+        let raw_overscroll = if self.offset < 0.0 {
+            inv_rubber_band(self.offset, self.viewport)
+        } else if self.offset > self.max_scroll {
+            inv_rubber_band(self.offset - self.max_scroll, self.viewport)
+        } else {
+            0.0
+        };
+        self.mode = AxisMode::Dragging { raw_overscroll };
+        self.velocity = 0.0;
+        self.tracker.reset();
+    }
+
+    /// Applies a direct-manipulation pixel `delta` (positive moves the viewport forward through
+    /// content). When `allow_overscroll` is true, pulling past `[0, max_scroll]` rubber-bands.
+    pub fn drag_delta(&mut self, delta: f32, allow_overscroll: bool, now: Instant) {
+        if !matches!(self.mode, AxisMode::Dragging { .. }) {
+            self.begin_drag();
+        }
+        self.tracker.add_delta(delta, now);
+        let AxisMode::Dragging { raw_overscroll } = &mut self.mode else {
+            return;
+        };
+        if !allow_overscroll {
+            *raw_overscroll = 0.0;
+            self.offset = (self.offset + delta).clamp(0.0, self.max_scroll);
+            return;
+        }
+        if *raw_overscroll < 0.0 {
+            let next = *raw_overscroll + delta;
+            if next <= 0.0 {
+                *raw_overscroll = next;
+                self.offset = rubber_band(next, self.viewport);
+            } else {
+                *raw_overscroll = 0.0;
+                self.offset = 0.0;
+                self.apply_in_bounds_or_overscroll(next);
+            }
+        } else if *raw_overscroll > 0.0 {
+            let next = *raw_overscroll + delta;
+            if next >= 0.0 {
+                *raw_overscroll = next;
+                self.offset = self.max_scroll + rubber_band(next, self.viewport);
+            } else {
+                *raw_overscroll = 0.0;
+                self.offset = self.max_scroll;
+                self.apply_in_bounds_or_overscroll(next);
+            }
+        } else {
+            self.apply_in_bounds_or_overscroll(delta);
+        }
+    }
+
+    fn apply_in_bounds_or_overscroll(&mut self, delta: f32) {
+        let next = self.offset + delta;
+        let AxisMode::Dragging { raw_overscroll } = &mut self.mode else {
+            return;
+        };
+        if next < 0.0 {
+            *raw_overscroll = next;
+            self.offset = rubber_band(next, self.viewport);
+        } else if next > self.max_scroll {
+            let over = next - self.max_scroll;
+            *raw_overscroll = over;
+            self.offset = self.max_scroll + rubber_band(over, self.viewport);
+        } else {
+            *raw_overscroll = 0.0;
+            self.offset = next;
+        }
+    }
+
+    /// Ends a direct-manipulation drag and launches either spring-back (if overscrolled),
+    /// snap-to-target spring (if `snap` returns `Some(target)`), or kinetic coasting.
+    pub fn end_drag(
+        &mut self,
+        now: Instant,
+        reduce_motion: bool,
+        snap: Option<&dyn Fn(f32) -> f32>,
+    ) {
+        let velocity = self.tracker.velocity(now);
+        self.tracker.reset();
+        if reduce_motion {
+            let target = snap.map_or_else(
+                || self.offset.clamp(0.0, self.max_scroll),
+                |s| s(self.offset).clamp(0.0, self.max_scroll),
+            );
+            self.offset = target;
+            self.velocity = 0.0;
+            self.mode = AxisMode::Idle;
+            return;
+        }
+        if self.offset < 0.0 {
+            self.start_spring(0.0, velocity * 0.5, now);
+            return;
+        }
+        if self.offset > self.max_scroll {
+            self.start_spring(self.max_scroll, velocity * 0.5, now);
+            return;
+        }
+        if let Some(snap_fn) = snap {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "projected offset is a small logical pixel coordinate"
+            )]
+            let projected = (f64::from(self.offset) + f64::from(velocity) * decel_tau()) as f32;
+            let target = snap_fn(projected).clamp(0.0, self.max_scroll);
+            if (target - self.offset).abs() > 0.25 || velocity.abs() > MIN_FLING_VELOCITY {
+                self.start_spring(target, velocity, now);
+            } else {
+                self.offset = target;
+                self.velocity = 0.0;
+                self.mode = AxisMode::Idle;
+            }
+            return;
+        }
+        if velocity.abs() >= MIN_FLING_VELOCITY {
+            self.velocity = velocity;
+            self.mode = AxisMode::Coasting {
+                start_at: now,
+                start_offset: self.offset,
+                start_velocity: velocity,
+            };
+        } else {
+            self.velocity = 0.0;
+            self.mode = AxisMode::Idle;
+        }
+    }
+
+    /// Launches a critically-damped spring from the current offset to `target`.
+    pub fn start_spring(&mut self, target: f32, velocity: f32, now: Instant) {
+        self.velocity = velocity;
+        self.mode = AxisMode::Spring {
+            start_at: now,
+            target,
+            x0: self.offset - target,
+            v0: velocity,
+        };
+    }
+
+    /// Applies a mouse wheel scroll delta (in pixels), smoothly chasing the clamped target
+    /// without overscrolling.
+    pub fn wheel_delta(&mut self, delta_px: f32, now: Instant, reduce_motion: bool) {
+        let base = match self.mode {
+            AxisMode::WheelSmooth { target, .. } => target,
+            _ => self.offset.clamp(0.0, self.max_scroll),
+        };
+        let target = (base + delta_px).clamp(0.0, self.max_scroll);
+        if reduce_motion {
+            self.offset = target;
+            self.velocity = 0.0;
+            self.mode = AxisMode::Idle;
+            return;
+        }
+        self.offset = self.offset.clamp(0.0, self.max_scroll);
+        self.mode = AxisMode::WheelSmooth {
+            target,
+            last_at: now,
+        };
+    }
+
+    /// Applies a direct pixel offset (e.g. continuous trackpoint or scrollbar drag), clamped.
+    pub fn set_offset_clamped(&mut self, offset: f32) {
+        self.offset = offset.clamp(0.0, self.max_scroll);
+        self.velocity = 0.0;
+        self.mode = AxisMode::Idle;
+        self.tracker.reset();
+    }
+
+    /// Advances the active animation to `now`. Returns `true` if still animating.
+    pub fn tick(&mut self, now: Instant, scale: f32, allow_overscroll: bool) -> bool {
+        let eps = 0.25 / scale.max(1.0);
+        match self.mode {
+            AxisMode::Idle | AxisMode::Dragging { .. } => false,
+            AxisMode::WheelSmooth { target, last_at } => {
+                let dt = now.saturating_duration_since(last_at).as_secs_f64();
+                let factor = 1.0 - (-dt / WHEEL_TAU).exp();
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "scroll interpolation step is a small logical pixel delta"
+                )]
+                let step = (f64::from(target - self.offset) * factor) as f32;
+                self.offset = (self.offset + step).clamp(0.0, self.max_scroll);
+                if (target - self.offset).abs() <= eps {
+                    self.offset = target;
+                    self.velocity = 0.0;
+                    self.mode = AxisMode::Idle;
+                    false
+                } else {
+                    self.mode = AxisMode::WheelSmooth {
+                        target,
+                        last_at: now,
+                    };
+                    true
+                }
+            }
+            AxisMode::Coasting {
+                start_at,
+                start_offset,
+                start_velocity,
+            } => self.tick_coasting(
+                now,
+                start_at,
+                start_offset,
+                start_velocity,
+                eps,
+                allow_overscroll,
+            ),
+            AxisMode::Spring {
+                start_at,
+                target,
+                x0,
+                v0,
+            } => self.tick_spring(now, start_at, target, x0, v0, eps),
+        }
+    }
+
+    fn tick_coasting(
+        &mut self,
+        now: Instant,
+        start_at: Instant,
+        start_offset: f32,
+        start_velocity: f32,
+        eps: f32,
+        allow_overscroll: bool,
+    ) -> bool {
+        let tau = decel_tau();
+        let t = now.saturating_duration_since(start_at).as_secs_f64();
+        let v0 = f64::from(start_velocity);
+        let x0 = f64::from(start_offset);
+        let decay = (-t / tau).exp();
+        let x = x0 + v0 * tau * (1.0 - decay);
+        let v = v0 * decay;
+        let max = f64::from(self.max_scroll);
+
+        // Check if coast crossed either boundary.
+        let hit_edge = if x < 0.0 && v0 < 0.0 {
+            Some(0.0_f64)
+        } else if x > max && v0 > 0.0 {
+            Some(max)
+        } else {
+            None
+        };
+
+        if let Some(edge) = hit_edge {
+            if !allow_overscroll {
+                #[expect(clippy::cast_possible_truncation, reason = "scroll edge")]
+                let edge_f32 = edge as f32;
+                self.offset = edge_f32;
+                self.velocity = 0.0;
+                self.mode = AxisMode::Idle;
+                return false;
+            }
+            // Solve analytically for the exact instant the fling hits `edge`:
+            // x0 + v0 * tau * (1 - exp(-t_e / tau)) = edge
+            let ratio = (edge - x0) / (v0 * tau);
+            let t_edge = if ratio > 0.0 && ratio < 1.0 {
+                -tau * (1.0 - ratio).ln()
+            } else {
+                0.0
+            };
+            let v_edge = v0 * (-t_edge / tau).exp();
+            // Cap edge impact velocity so peak overshoot v_e / (omega * e) <= viewport / 4.
+            let max_peak = f64::from(self.viewport.clamp(120.0, 480.0)) * 0.25;
+            let max_v_edge = max_peak * SPRING_OMEGA * std::f64::consts::E;
+            #[expect(clippy::cast_possible_truncation, reason = "bounded velocity")]
+            let capped_v = v_edge.clamp(-max_v_edge, max_v_edge) as f32;
+            #[expect(clippy::cast_possible_truncation, reason = "scroll edge")]
+            let edge_f32 = edge as f32;
+            let edge_instant = start_at + Duration::from_secs_f64(t_edge.max(0.0));
+            self.offset = edge_f32;
+            self.mode = AxisMode::Spring {
+                start_at: edge_instant,
+                target: edge_f32,
+                x0: 0.0,
+                v0: capped_v,
+            };
+            return self.tick_spring(now, edge_instant, edge_f32, 0.0, capped_v, eps);
+        }
+
+        #[expect(clippy::cast_possible_truncation, reason = "scroll coordinates")]
+        let (x_f32, v_f32) = (x as f32, v as f32);
+        self.offset = x_f32;
+        self.velocity = v_f32;
+        let remaining = (v * tau).abs();
+        if v.abs() < f64::from(STOP_VELOCITY) || remaining < f64::from(eps) {
+            self.offset = self.offset.clamp(0.0, self.max_scroll);
+            self.velocity = 0.0;
+            self.mode = AxisMode::Idle;
+            false
+        } else {
+            true
+        }
+    }
+
+    fn tick_spring(
+        &mut self,
+        now: Instant,
+        start_at: Instant,
+        target: f32,
+        x0: f32,
+        v0: f32,
+        eps: f32,
+    ) -> bool {
+        let t = now.saturating_duration_since(start_at).as_secs_f64();
+        let x0 = f64::from(x0);
+        let v0 = f64::from(v0);
+        let omega = SPRING_OMEGA;
+        let exp = (-omega * t).exp();
+        let c2 = v0 + omega * x0;
+        let disp = (x0 + c2 * t) * exp;
+        let vel = (v0 - omega * c2 * t) * exp;
+
+        #[expect(clippy::cast_possible_truncation, reason = "scroll coordinates")]
+        let (offset, velocity) = ((f64::from(target) + disp) as f32, vel as f32);
+        self.offset = offset;
+        self.velocity = velocity;
+
+        if t > 0.01 && disp.abs() < f64::from(eps) && vel.abs() < 2.0 {
+            self.offset = target;
+            self.velocity = 0.0;
+            self.mode = AxisMode::Idle;
+            false
+        } else {
+            true
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum AxisLock {
+    Undecided { acc_x: f32, acc_y: f32 },
+    LockedVertical { cross_drift: f32 },
+    LockedHorizontal { cross_drift: f32 },
+    Free,
+}
+
+impl Default for AxisLock {
+    fn default() -> Self {
+        Self::Undecided {
+            acc_x: 0.0,
+            acc_y: 0.0,
+        }
+    }
+}
+
+fn advance_cross_drift(mut drift: f32, d_cross: f32, d_primary: f32) -> f32 {
+    drift += d_cross;
+    let bleed = d_primary.abs() * AXIS_LOCK_CONE_RATIO;
+    if drift.abs() <= bleed {
+        0.0
+    } else {
+        drift - drift.signum() * bleed
+    }
+}
+
+/// Retained state for a 2D scrollable container, including scrollbar fade and drag state.
+#[derive(Clone, Debug, Default)]
+pub struct ScrollState {
+    /// Horizontal physics.
+    pub x: AxisPhysics,
+    /// Vertical physics.
+    pub y: AxisPhysics,
+    /// Current overlay scrollbar opacity from 0 to 1.
+    pub bar_opacity: f32,
+    /// Last instant scrolling or scrollbar hover activity occurred.
+    bar_active_at: Option<Instant>,
+    /// Which scrollbar is hovered.
+    pub bar_hovered: Option<Axis>,
+    /// Active scrollbar thumb drag: `(axis, grab_offset_in_thumb)`.
+    pub bar_drag: Option<(Axis, f32)>,
+    /// Directional axis lock for 2D trackpad/touch gestures.
+    axis_lock: AxisLock,
+    /// Timestamp of the last 2D finger/touch sample, for resetting the axis lock after a pause.
+    last_gesture_at: Option<Instant>,
+}
+
+impl ScrollState {
+    /// Updates content and viewport dimensions for both axes.
+    pub fn set_bounds(&mut self, content_w: f32, content_h: f32, view_w: f32, view_h: f32) {
+        self.x.set_bounds(content_w, view_w);
+        self.y.set_bounds(content_h, view_h);
+    }
+
+    /// Visual scroll offset snapped to physical pixels so text does not shimmer during motion.
+    pub fn snapped_offset(&self, scale: f32) -> (f32, f32) {
+        let s = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        (
+            (self.x.offset * s).round() / s,
+            (self.y.offset * s).round() / s,
+        )
+    }
+
+    /// Whether either axis is actively flinging.
+    pub fn is_flinging(&self) -> bool {
+        self.x.is_flinging() || self.y.is_flinging()
+    }
+
+    /// Marks the overlay scrollbar as active (visible) at `now`.
+    pub fn poke_scrollbar(&mut self, now: Instant) {
+        self.bar_opacity = 1.0;
+        self.bar_active_at = Some(now);
+    }
+
+    /// Whether any scroll physics or scrollbar fade animation is currently running.
+    pub fn is_animating(&self, visibility: ScrollbarVisibility) -> bool {
+        let bar_fading = visibility == ScrollbarVisibility::Auto
+            && self.bar_opacity > 0.0
+            && self.bar_hovered.is_none()
+            && self.bar_drag.is_none();
+        self.x.is_animating() || self.y.is_animating() || bar_fading
+    }
+
+    /// Handles a Wayland/pointer [`ScrollEvent`]. Returns `true` if the container consumed it.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "scroll handling takes axes, policy, line height, snap hook and timing"
+    )]
+    pub fn handle_scroll(
+        &mut self,
+        event: &ScrollEvent,
+        axes: ScrollAxes,
+        policy: ScrollPolicy,
+        line_height: f32,
+        now: Instant,
+        reduce_motion: bool,
+        snap_x: Option<&dyn Fn(f32) -> f32>,
+        snap_y: Option<&dyn Fn(f32) -> f32>,
+    ) -> bool {
+        let can_x = axes.horizontal() && (policy == ScrollPolicy::Always || self.x.overflows());
+        let can_y = axes.vertical() && (policy == ScrollPolicy::Always || self.y.overflows());
+        if !can_x && !can_y {
+            return false;
+        }
+
+        // For horizontal-only scrollers (like carousels), map vertical wheel motion to horizontal.
+        let (mut dx, mut dy) = (event.delta_x, event.delta_y);
+        let (mut stop_x, mut stop_y) = (event.stop_x, event.stop_y);
+        if can_x && !can_y && dx == 0.0 && dy != 0.0 {
+            dx = dy;
+            dy = 0.0;
+        }
+        if can_x && !can_y && !stop_x && stop_y {
+            stop_x = true;
+            stop_y = false;
+        }
+
+        let handled = match event.source {
+            ScrollSource::Wheel => self.handle_wheel(
+                dx,
+                dy,
+                event.unit,
+                can_x,
+                can_y,
+                line_height,
+                now,
+                reduce_motion,
+                snap_x,
+                snap_y,
+            ),
+            ScrollSource::Finger => self.handle_finger(
+                (dx, dy),
+                (stop_x, stop_y),
+                event.unit,
+                (can_x, can_y),
+                line_height,
+                now,
+                reduce_motion,
+                snap_x,
+                snap_y,
+            ),
+            ScrollSource::Continuous => {
+                self.handle_continuous(dx, dy, event.unit, can_x, can_y, line_height)
+            }
+        };
+        if handled {
+            self.poke_scrollbar(now);
+        }
+        handled
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper for mouse wheel scroll"
+    )]
+    fn handle_wheel(
+        &mut self,
+        dx: f32,
+        dy: f32,
+        unit: ScrollUnit,
+        can_x: bool,
+        can_y: bool,
+        line_height: f32,
+        now: Instant,
+        reduce_motion: bool,
+        snap_x: Option<&dyn Fn(f32) -> f32>,
+        snap_y: Option<&dyn Fn(f32) -> f32>,
+    ) -> bool {
+        let to_px = |delta: f32, viewport: f32| match unit {
+            ScrollUnit::Lines => {
+                let step = (line_height * LINES_PER_NOTCH).min((viewport * 0.8).max(24.0));
+                delta * step
+            }
+            ScrollUnit::Pixels => delta,
+        };
+        let mut handled = false;
+        for (can, delta, phys, snap) in [
+            (can_x, dx, &mut self.x, snap_x),
+            (can_y, dy, &mut self.y, snap_y),
+        ] {
+            if !can || delta == 0.0 || !phys.overflows() {
+                continue;
+            }
+            let px = to_px(delta, phys.viewport);
+            let at_start = phys.offset <= 0.0 && px < 0.0;
+            let at_end = phys.offset >= phys.max_scroll && px > 0.0;
+            if at_start || at_end {
+                continue;
+            }
+            if let Some(snap_fn) = snap {
+                let target = snap_fn(phys.offset + px).clamp(0.0, phys.max_scroll);
+                if reduce_motion {
+                    phys.set_offset_clamped(target);
+                } else {
+                    phys.start_spring(target, 0.0, now);
+                }
+            } else {
+                phys.wheel_delta(px, now, reduce_motion);
+            }
+            handled = true;
+        }
+        handled
+    }
+
+    fn reset_axis_lock(&mut self) {
+        self.axis_lock = AxisLock::default();
+        self.last_gesture_at = None;
+    }
+
+    fn filter_2d_delta(&mut self, dx: f32, dy: f32, now: Instant) -> (f32, f32) {
+        if self
+            .last_gesture_at
+            .is_some_and(|at| now.saturating_duration_since(at) > AXIS_LOCK_IDLE_RESET)
+        {
+            self.axis_lock = AxisLock::default();
+        }
+        self.last_gesture_at = Some(now);
+        match self.axis_lock {
+            AxisLock::Undecided {
+                mut acc_x,
+                mut acc_y,
+            } => {
+                acc_x += dx;
+                acc_y += dy;
+                if acc_x.hypot(acc_y) < AXIS_LOCK_DECIDE_PX {
+                    self.axis_lock = AxisLock::Undecided { acc_x, acc_y };
+                    return if acc_y.abs() >= acc_x.abs() {
+                        (0.0, dy)
+                    } else {
+                        (dx, 0.0)
+                    };
+                }
+                let major = acc_x.abs().max(acc_y.abs());
+                let minor = acc_x.abs().min(acc_y.abs());
+                if minor >= major * AXIS_LOCK_DIAGONAL_RATIO {
+                    self.axis_lock = AxisLock::Free;
+                    (dx, dy)
+                } else if acc_y.abs() >= acc_x.abs() {
+                    self.axis_lock = AxisLock::LockedVertical { cross_drift: 0.0 };
+                    (0.0, dy)
+                } else {
+                    self.axis_lock = AxisLock::LockedHorizontal { cross_drift: 0.0 };
+                    (dx, 0.0)
+                }
+            }
+            AxisLock::LockedVertical { cross_drift } => {
+                let next = advance_cross_drift(cross_drift, dx, dy);
+                if next.abs() >= AXIS_LOCK_BREAK_PX {
+                    self.axis_lock = AxisLock::Free;
+                    let excess = next - next.signum() * AXIS_LOCK_BREAK_PX;
+                    let clamped = excess.clamp(-dx.abs(), dx.abs());
+                    (clamped, dy)
+                } else {
+                    self.axis_lock = AxisLock::LockedVertical { cross_drift: next };
+                    (0.0, dy)
+                }
+            }
+            AxisLock::LockedHorizontal { cross_drift } => {
+                let next = advance_cross_drift(cross_drift, dy, dx);
+                if next.abs() >= AXIS_LOCK_BREAK_PX {
+                    self.axis_lock = AxisLock::Free;
+                    let excess = next - next.signum() * AXIS_LOCK_BREAK_PX;
+                    let clamped = excess.clamp(-dy.abs(), dy.abs());
+                    (dx, clamped)
+                } else {
+                    self.axis_lock = AxisLock::LockedHorizontal { cross_drift: next };
+                    (dx, 0.0)
+                }
+            }
+            AxisLock::Free => (dx, dy),
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper for trackpad finger scroll"
+    )]
+    fn handle_finger(
+        &mut self,
+        delta: (f32, f32),
+        stop: (bool, bool),
+        unit: ScrollUnit,
+        can: (bool, bool),
+        line_height: f32,
+        now: Instant,
+        reduce_motion: bool,
+        snap_x: Option<&dyn Fn(f32) -> f32>,
+        snap_y: Option<&dyn Fn(f32) -> f32>,
+    ) -> bool {
+        let to_px = |d: f32| match unit {
+            ScrollUnit::Pixels => d,
+            ScrollUnit::Lines => d * line_height,
+        };
+        let (mut px_x, mut px_y) = (
+            if can.0 { to_px(delta.0) } else { 0.0 },
+            if can.1 { to_px(delta.1) } else { 0.0 },
+        );
+        let raw_any = (can.0 && delta.0 != 0.0) || (can.1 && delta.1 != 0.0);
+        if can.0 && can.1 && raw_any {
+            (px_x, px_y) = self.filter_2d_delta(px_x, px_y, now);
+        }
+
+        let mut handled = raw_any;
+        for (allowed, px, stopped, phys, snap) in [
+            (can.0, px_x, stop.0, &mut self.x, snap_x),
+            (can.1, px_y, stop.1, &mut self.y, snap_y),
+        ] {
+            if !allowed || (px == 0.0 && !stopped) {
+                continue;
+            }
+            if px != 0.0 {
+                phys.drag_delta(px, true, now);
+            }
+            if stopped {
+                phys.end_drag(now, reduce_motion, snap);
+            }
+            handled = true;
+        }
+        let reset = match self.axis_lock {
+            AxisLock::LockedVertical { .. } => stop.1,
+            AxisLock::LockedHorizontal { .. } => stop.0,
+            AxisLock::Undecided { .. } | AxisLock::Free => stop.0 || stop.1,
+        };
+        if reset {
+            self.reset_axis_lock();
+        }
+        handled
+    }
+
+    fn handle_continuous(
+        &mut self,
+        dx: f32,
+        dy: f32,
+        unit: ScrollUnit,
+        can_x: bool,
+        can_y: bool,
+        line_height: f32,
+    ) -> bool {
+        let mut handled = false;
+        for (can, delta, phys) in [(can_x, dx, &mut self.x), (can_y, dy, &mut self.y)] {
+            if !can || delta == 0.0 || !phys.overflows() {
+                continue;
+            }
+            let px = match unit {
+                ScrollUnit::Pixels => delta,
+                ScrollUnit::Lines => delta * line_height,
+            };
+            phys.set_offset_clamped(phys.offset + px);
+            handled = true;
+        }
+        handled
+    }
+
+    /// Starts a touchscreen drag if this container can scroll along the drag's dominant axis.
+    ///
+    /// Note: finger movement `(dx, dy)` in screen space moves content with the finger, so scroll
+    /// offset changes by `(-dx, -dy)`.
+    pub fn handle_touch_start(
+        &mut self,
+        dx: f32,
+        dy: f32,
+        axes: ScrollAxes,
+        policy: ScrollPolicy,
+        now: Instant,
+    ) -> bool {
+        let can_x = axes.horizontal() && (policy == ScrollPolicy::Always || self.x.overflows());
+        let can_y = axes.vertical() && (policy == ScrollPolicy::Always || self.y.overflows());
+        if !can_x && !can_y {
+            return false;
+        }
+        // Catching an active fling always succeeds even with (0, 0).
+        if dx == 0.0 && dy == 0.0 {
+            self.reset_axis_lock();
+            if can_x {
+                self.x.begin_drag();
+            }
+            if can_y {
+                self.y.begin_drag();
+            }
+            self.poke_scrollbar(now);
+            return true;
+        }
+        // Only claim the drag if the gesture has meaningful component along an enabled axis.
+        let horiz_dominant = dx.abs() >= dy.abs();
+        if horiz_dominant && !can_x {
+            return false;
+        }
+        if !horiz_dominant && !can_y {
+            return false;
+        }
+        self.reset_axis_lock();
+        let (step_x, step_y) = if can_x && can_y {
+            self.filter_2d_delta(-dx, -dy, now)
+        } else {
+            (-dx, -dy)
+        };
+        if can_x {
+            self.x.begin_drag();
+            if step_x != 0.0 {
+                self.x.drag_delta(step_x, true, now);
+            }
+        }
+        if can_y {
+            self.y.begin_drag();
+            if step_y != 0.0 {
+                self.y.drag_delta(step_y, true, now);
+            }
+        }
+        self.poke_scrollbar(now);
+        true
+    }
+
+    /// Continues a claimed touchscreen drag with incremental finger step `(dx, dy)`.
+    pub fn handle_touch_move(
+        &mut self,
+        dx: f32,
+        dy: f32,
+        axes: ScrollAxes,
+        policy: ScrollPolicy,
+        now: Instant,
+    ) {
+        let can_x = axes.horizontal() && (policy == ScrollPolicy::Always || self.x.overflows());
+        let can_y = axes.vertical() && (policy == ScrollPolicy::Always || self.y.overflows());
+        let (step_x, step_y) = if can_x && can_y {
+            self.filter_2d_delta(-dx, -dy, now)
+        } else {
+            (-dx, -dy)
+        };
+        if can_x && step_x != 0.0 {
+            self.x.drag_delta(step_x, true, now);
+        }
+        if can_y && step_y != 0.0 {
+            self.y.drag_delta(step_y, true, now);
+        }
+        self.poke_scrollbar(now);
+    }
+
+    /// Ends a touchscreen drag and starts kinetic coasting / overscroll spring-back.
+    pub fn handle_touch_end(
+        &mut self,
+        axes: ScrollAxes,
+        policy: ScrollPolicy,
+        now: Instant,
+        reduce_motion: bool,
+        snap_x: Option<&dyn Fn(f32) -> f32>,
+        snap_y: Option<&dyn Fn(f32) -> f32>,
+    ) {
+        self.reset_axis_lock();
+        if axes.horizontal() && (policy == ScrollPolicy::Always || self.x.overflows()) {
+            self.x.end_drag(now, reduce_motion, snap_x);
+        }
+        if axes.vertical() && (policy == ScrollPolicy::Always || self.y.overflows()) {
+            self.y.end_drag(now, reduce_motion, snap_y);
+        }
+        self.poke_scrollbar(now);
+    }
+
+    /// Advances scroll physics and overlay scrollbar fade to `now`.
+    /// Returns `(moved, still_animating)`.
+    pub fn tick(
+        &mut self,
+        now: Instant,
+        scale: f32,
+        visibility: ScrollbarVisibility,
+    ) -> (bool, bool) {
+        let prev_x = self.x.offset;
+        let prev_y = self.y.offset;
+        let anim_x = self.x.tick(now, scale, true);
+        let anim_y = self.y.tick(now, scale, true);
+        let moved = (self.x.offset - prev_x).abs() > 1e-4 || (self.y.offset - prev_y).abs() > 1e-4;
+
+        let mut bar_anim = false;
+        if visibility == ScrollbarVisibility::Auto {
+            let active = anim_x
+                || anim_y
+                || matches!(self.x.mode, AxisMode::Dragging { .. })
+                || matches!(self.y.mode, AxisMode::Dragging { .. })
+                || self.bar_hovered.is_some()
+                || self.bar_drag.is_some();
+            if active {
+                self.bar_opacity = 1.0;
+                self.bar_active_at = Some(now);
+                bar_anim = true;
+            } else if let Some(active_at) = self.bar_active_at {
+                let elapsed = now.saturating_duration_since(active_at);
+                if elapsed < SCROLLBAR_HOLD {
+                    self.bar_opacity = 1.0;
+                    bar_anim = true;
+                } else {
+                    let fade_elapsed = elapsed.saturating_sub(SCROLLBAR_HOLD);
+                    if fade_elapsed < SCROLLBAR_FADE {
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            reason = "fade ratio is in [0, 1]"
+                        )]
+                        let ratio =
+                            (fade_elapsed.as_secs_f64() / SCROLLBAR_FADE.as_secs_f64()) as f32;
+                        self.bar_opacity = (1.0 - ratio).clamp(0.0, 1.0);
+                        bar_anim = true;
+                    } else {
+                        self.bar_opacity = 0.0;
+                        self.bar_active_at = None;
+                    }
+                }
+            }
+        }
+        (moved, anim_x || anim_y || bar_anim)
+    }
+
+    /// Computes the hit track bounds and visual thumb bounds for `axis` within `viewport`, or
+    /// `None` if that axis does not overflow.
+    pub fn scrollbar_geometry(
+        &self,
+        viewport: Bounds,
+        axis: Axis,
+        both_bars: bool,
+    ) -> Option<(Bounds, Bounds)> {
+        let phys = match axis {
+            Axis::Horizontal => &self.x,
+            Axis::Vertical => &self.y,
+        };
+        if !phys.overflows() {
+            return None;
+        }
+        let corner = if both_bars { SCROLLBAR_HIT_WIDTH } else { 0.0 };
+        let content = phys.viewport + phys.max_scroll;
+        let active =
+            self.bar_hovered == Some(axis) || self.bar_drag.is_some_and(|(a, _)| a == axis);
+        let thick = if active {
+            SCROLLBAR_WIDE
+        } else {
+            SCROLLBAR_THIN
+        };
+
+        match axis {
+            Axis::Vertical => {
+                let track_len = (viewport.height - 2.0 * SCROLLBAR_MARGIN - corner).max(1.0);
+                let track = Bounds::new(
+                    viewport.right() - SCROLLBAR_HIT_WIDTH,
+                    viewport.y + SCROLLBAR_MARGIN,
+                    SCROLLBAR_HIT_WIDTH,
+                    track_len,
+                );
+                let (thumb_start, thumb_len) = thumb_metrics(
+                    phys.offset,
+                    phys.max_scroll,
+                    phys.viewport,
+                    content,
+                    track_len,
+                );
+                let thumb = Bounds::new(
+                    viewport.right() - SCROLLBAR_MARGIN - thick,
+                    track.y + thumb_start,
+                    thick,
+                    thumb_len,
+                );
+                Some((track, thumb))
+            }
+            Axis::Horizontal => {
+                let track_len = (viewport.width - 2.0 * SCROLLBAR_MARGIN - corner).max(1.0);
+                let track = Bounds::new(
+                    viewport.x + SCROLLBAR_MARGIN,
+                    viewport.bottom() - SCROLLBAR_HIT_WIDTH,
+                    track_len,
+                    SCROLLBAR_HIT_WIDTH,
+                );
+                let (thumb_start, thumb_len) = thumb_metrics(
+                    phys.offset,
+                    phys.max_scroll,
+                    phys.viewport,
+                    content,
+                    track_len,
+                );
+                let thumb = Bounds::new(
+                    track.x + thumb_start,
+                    viewport.bottom() - SCROLLBAR_MARGIN - thick,
+                    thumb_len,
+                    thick,
+                );
+                Some((track, thumb))
+            }
+        }
+    }
+
+    /// Paints overlay scrollbars for `axes` into `scene`.
+    pub fn paint_scrollbars(
+        &self,
+        scene: &mut Scene,
+        viewport: Bounds,
+        theme: &Theme,
+        axes: ScrollAxes,
+        visibility: ScrollbarVisibility,
+    ) {
+        if visibility == ScrollbarVisibility::Never {
+            return;
+        }
+        let opacity = match visibility {
+            ScrollbarVisibility::Always => 1.0,
+            ScrollbarVisibility::Auto => self.bar_opacity,
+            ScrollbarVisibility::Never => 0.0,
+        };
+        if opacity <= 0.005 {
+            return;
+        }
+        let show_v = axes.vertical() && self.y.overflows();
+        let show_h = axes.horizontal() && self.x.overflows();
+        let both = show_v && show_h;
+        for (show, axis) in [(show_v, Axis::Vertical), (show_h, Axis::Horizontal)] {
+            if !show {
+                continue;
+            }
+            let Some((track, thumb)) = self.scrollbar_geometry(viewport, axis, both) else {
+                continue;
+            };
+            let active =
+                self.bar_hovered == Some(axis) || self.bar_drag.is_some_and(|(a, _)| a == axis);
+            if active {
+                let mut track_fill = theme.hover;
+                track_fill.alpha *= 0.65 * opacity;
+                scene.quad(Quad::filled(track, track_fill).rounded(SCROLLBAR_HIT_WIDTH * 0.5));
+            }
+            let mut thumb_fill = if active {
+                theme.text_primary
+            } else {
+                theme.running_mark
+            };
+            let base_alpha = if active { 0.72 } else { 0.55 };
+            thumb_fill.alpha =
+                (thumb_fill.alpha.max(base_alpha) * base_alpha * opacity).clamp(0.0, 1.0);
+            let radius = thumb.width.min(thumb.height) * 0.5;
+            scene.quad(Quad::filled(thumb, thumb_fill).rounded(radius));
+        }
+    }
+
+    /// Handles a pointer press on the scrollbar track/thumb. Returns `true` if a scrollbar
+    /// consumed the press.
+    pub fn scrollbar_press(
+        &mut self,
+        viewport: Bounds,
+        axes: ScrollAxes,
+        visibility: ScrollbarVisibility,
+        position: (f32, f32),
+        now: Instant,
+        reduce_motion: bool,
+    ) -> bool {
+        let (x, y) = position;
+        if visibility == ScrollbarVisibility::Never {
+            return false;
+        }
+        let show_v = axes.vertical() && self.y.overflows();
+        let show_h = axes.horizontal() && self.x.overflows();
+        let both = show_v && show_h;
+        for (show, axis) in [(show_v, Axis::Vertical), (show_h, Axis::Horizontal)] {
+            if !show {
+                continue;
+            }
+            let Some((track, thumb)) = self.scrollbar_geometry(viewport, axis, both) else {
+                continue;
+            };
+            if !track.contains(x, y) {
+                continue;
+            }
+            self.poke_scrollbar(now);
+            let (pos, thumb_start, thumb_len, track_start, track_len) = match axis {
+                Axis::Vertical => (y, thumb.y, thumb.height, track.y, track.height),
+                Axis::Horizontal => (x, thumb.x, thumb.width, track.x, track.width),
+            };
+            if pos >= thumb_start && pos <= thumb_start + thumb_len {
+                self.bar_drag = Some((axis, pos - thumb_start));
+            } else {
+                // Jump smoothly to center the thumb on the clicked point along the track.
+                let travel = (track_len - thumb_len).max(1.0);
+                let ratio = ((pos - track_start - thumb_len * 0.5) / travel).clamp(0.0, 1.0);
+                let phys = match axis {
+                    Axis::Vertical => &mut self.y,
+                    Axis::Horizontal => &mut self.x,
+                };
+                let target = ratio * phys.max_scroll;
+                phys.wheel_delta(target - phys.offset, now, reduce_motion);
+                self.bar_drag = Some((axis, thumb_len * 0.5));
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Handles pointer motion while hovering or dragging a scrollbar. Returns `(consumed, changed)`.
+    pub fn scrollbar_move(
+        &mut self,
+        viewport: Bounds,
+        axes: ScrollAxes,
+        visibility: ScrollbarVisibility,
+        x: f32,
+        y: f32,
+        now: Instant,
+    ) -> (bool, bool) {
+        if visibility == ScrollbarVisibility::Never {
+            return (false, false);
+        }
+        let show_v = axes.vertical() && self.y.overflows();
+        let show_h = axes.horizontal() && self.x.overflows();
+        let both = show_v && show_h;
+
+        if let Some((axis, grab)) = self.bar_drag {
+            if let Some((track, thumb)) = self.scrollbar_geometry(viewport, axis, both) {
+                let (pos, track_start, track_len, thumb_len) = match axis {
+                    Axis::Vertical => (y, track.y, track.height, thumb.height),
+                    Axis::Horizontal => (x, track.x, track.width, thumb.width),
+                };
+                let travel = (track_len - thumb_len).max(1.0);
+                let ratio = ((pos - grab - track_start) / travel).clamp(0.0, 1.0);
+                let phys = match axis {
+                    Axis::Vertical => &mut self.y,
+                    Axis::Horizontal => &mut self.x,
+                };
+                let target = ratio * phys.max_scroll;
+                phys.set_offset_clamped(target);
+                self.poke_scrollbar(now);
+            }
+            return (true, true);
+        }
+
+        let mut hovered = None;
+        for (show, axis) in [(show_v, Axis::Vertical), (show_h, Axis::Horizontal)] {
+            if show
+                && let Some((track, _)) = self.scrollbar_geometry(viewport, axis, both)
+                && track.contains(x, y)
+            {
+                hovered = Some(axis);
+                break;
+            }
+        }
+        let changed = hovered != self.bar_hovered;
+        self.bar_hovered = hovered;
+        if hovered.is_some() {
+            self.poke_scrollbar(now);
+        }
+        (false, changed)
+    }
+
+    /// Ends an active scrollbar thumb drag. Returns `true` if a drag was active.
+    pub const fn scrollbar_release(&mut self) -> bool {
+        self.bar_drag.take().is_some()
+    }
+
+    /// Clears scrollbar hover (e.g. on pointer leave).
+    pub fn clear_scrollbar_hover(&mut self) -> bool {
+        self.bar_hovered.take().is_some()
+    }
+}
+
+/// Computes `(thumb_start, thumb_len)` along a track of `track_len`, compressing the thumb when
+/// `offset` overscrolls past `0` or `max_scroll`.
+fn thumb_metrics(
+    offset: f32,
+    max_scroll: f32,
+    viewport: f32,
+    content: f32,
+    track_len: f32,
+) -> (f32, f32) {
+    let ratio = (viewport / content.max(1.0)).clamp(0.0, 1.0);
+    let base_len = (track_len * ratio).max(SCROLLBAR_MIN_THUMB).min(track_len);
+    let overscroll = if offset < 0.0 {
+        -offset
+    } else if offset > max_scroll {
+        offset - max_scroll
+    } else {
+        0.0
+    };
+    let thumb_len = (base_len - overscroll * 0.6)
+        .max((SCROLLBAR_MIN_THUMB * 0.5).min(base_len))
+        .min(track_len);
+    let travel = (track_len - thumb_len).max(0.0);
+    let progress = if max_scroll > 0.0 {
+        (offset / max_scroll).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (progress * travel, thumb_len)
+}
+
+/// Helper: standard line height for wheel scrolling from a theme.
+pub fn wheel_line_height(theme: &Theme) -> f32 {
+    thornyui::geometry::coordinate(theme.line_height(TEXT_CONTROL))
+}
+
+/// Computes a smooth opaque-ish highlight fill color from the theme accent for text selection.
+pub fn selection_fill(theme: &Theme) -> Rgba {
+    let mut color = theme.accent;
+    color.alpha = 0.35;
+    color
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rubber_band_is_monotonic_bounded_and_invertible() {
+        let view = 300.0;
+        let a = rubber_band(40.0, view);
+        let b = rubber_band(200.0, view);
+        let c = rubber_band(2000.0, view);
+        assert!(a > 0.0 && a < 40.0, "a={a}");
+        assert!(b > a && b < 200.0, "b={b}");
+        assert!(c > b && c < view, "c={c}");
+        let back = inv_rubber_band(b, view);
+        assert!((back - 200.0).abs() < 0.1, "back={back}");
+        assert!((rubber_band(-80.0, view) + rubber_band(80.0, view)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn finger_fling_coasts_smoothly_and_bounces_at_edge() {
+        let t0 = Instant::now();
+        let mut axis = AxisPhysics::default();
+        axis.set_bounds(1000.0, 200.0);
+        axis.begin_drag();
+        for i in 1..=5 {
+            let t = t0 + Duration::from_millis(i * 10);
+            axis.drag_delta(20.0, true, t);
+        }
+        assert!((axis.offset - 100.0).abs() < 0.1);
+        let release_t = t0 + Duration::from_millis(55);
+        axis.end_drag(release_t, false, None);
+        assert!(axis.is_flinging(), "velocity={}", axis.velocity);
+
+        let mid = release_t + Duration::from_millis(120);
+        assert!(axis.tick(mid, 1.0, true));
+        assert!(
+            axis.offset > 150.0,
+            "should have coasted forward: {}",
+            axis.offset
+        );
+
+        // Now fling hard backward into the top edge and verify animated overscroll & spring-back!
+        axis.set_offset_clamped(40.0);
+        let t1 = release_t + Duration::from_millis(500);
+        axis.begin_drag();
+        for i in 1..=4 {
+            axis.drag_delta(-30.0, true, t1 + Duration::from_millis(i * 8));
+        }
+        assert!(
+            axis.offset < 0.0,
+            "dragged into negative overscroll: {}",
+            axis.offset
+        );
+        let lift = t1 + Duration::from_millis(36);
+        axis.end_drag(lift, false, None);
+        assert!(axis.is_animating());
+
+        // Mid-spring it moves back toward 0, and after 1s it settles cleanly at 0.
+        let mut t = lift;
+        for _ in 0..80 {
+            t += Duration::from_millis(16);
+            if !axis.tick(t, 1.0, true) {
+                break;
+            }
+        }
+        assert!(
+            !axis.is_animating(),
+            "spring should settle: offset={}",
+            axis.offset
+        );
+        assert!(
+            axis.offset.abs() < 0.01,
+            "settled at 0, got {}",
+            axis.offset
+        );
+    }
+
+    #[test]
+    fn wheel_scroll_is_smooth_and_never_overscrolls() {
+        let t0 = Instant::now();
+        let mut axis = AxisPhysics::default();
+        axis.set_bounds(500.0, 200.0);
+        // Wheel upward at offset 0 stays clamped at 0.
+        axis.wheel_delta(-100.0, t0, false);
+        axis.tick(t0 + Duration::from_millis(16), 1.0, false);
+        assert!(axis.offset >= 0.0);
+
+        // Wheel downward eases smoothly toward target (not instant teleport).
+        axis.wheel_delta(120.0, t0, false);
+        assert!(axis.is_animating());
+        axis.tick(t0 + Duration::from_millis(16), 1.0, false);
+        assert!(
+            axis.offset > 10.0 && axis.offset < 110.0,
+            "smooth intermediate position: {}",
+            axis.offset
+        );
+        let mut t = t0 + Duration::from_millis(16);
+        for _ in 0..60 {
+            t += Duration::from_millis(16);
+            if !axis.tick(t, 1.0, false) {
+                break;
+            }
+        }
+        assert!(
+            (axis.offset - 120.0).abs() < 0.5,
+            "settled at target: {}",
+            axis.offset
+        );
+
+        // Wheel past max_scroll clamps at max_scroll (300.0) without overscrolling.
+        axis.wheel_delta(500.0, t, false);
+        for _ in 0..60 {
+            t += Duration::from_millis(16);
+            axis.tick(t, 1.0, false);
+            assert!(
+                axis.offset <= 300.0 + 1e-3,
+                "wheel never overscrolls: {}",
+                axis.offset
+            );
+        }
+        assert!((axis.offset - 300.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn coasting_into_boundary_overscrolls_and_springs_back() {
+        let t0 = Instant::now();
+        let mut axis = AxisPhysics::default();
+        axis.set_bounds(400.0, 200.0);
+        axis.set_offset_clamped(50.0);
+        // Launch a fast upward coast straight toward edge 0.
+        axis.mode = AxisMode::Coasting {
+            start_at: t0,
+            start_offset: 50.0,
+            start_velocity: -2500.0,
+        };
+        let mut saw_overscroll = false;
+        let mut t = t0;
+        for _ in 0..100 {
+            t += Duration::from_millis(16);
+            let active = axis.tick(t, 1.0, true);
+            if axis.offset < -2.0 {
+                saw_overscroll = true;
+            }
+            if !active {
+                break;
+            }
+        }
+        assert!(
+            saw_overscroll,
+            "high-speed coast into boundary should visibly bounce"
+        );
+        assert!(!axis.is_animating());
+        assert!(
+            axis.offset.abs() < 0.01,
+            "settled cleanly at 0: {}",
+            axis.offset
+        );
+    }
+
+    #[test]
+    fn scrollbar_thumb_compresses_on_overscroll() {
+        let (_, normal) = thumb_metrics(0.0, 600.0, 200.0, 800.0, 200.0);
+        let (start, squished) = thumb_metrics(-40.0, 600.0, 200.0, 800.0, 200.0);
+        assert!(squished < normal, "normal={normal}, squished={squished}");
+        assert!(start.abs() < 1e-4);
+    }
+
+    #[test]
+    fn axis_lock_holds_single_direction_until_strong_sideways_force() {
+        let mut state = ScrollState::default();
+        state.set_bounds(1200.0, 1200.0, 300.0, 300.0);
+        let t0 = Instant::now();
+        let scroll = |dx, dy, stop_x, stop_y| ScrollEvent {
+            x: 100.0,
+            y: 100.0,
+            delta_x: dx,
+            delta_y: dy,
+            unit: ScrollUnit::Pixels,
+            source: ScrollSource::Finger,
+            stop_x,
+            stop_y,
+            time_ms: 0,
+        };
+
+        // 1. Vertical scroll with ~20% sideways jitter stays strictly locked vertically.
+        let mut t = t0;
+        for _ in 0..16 {
+            t += Duration::from_millis(12);
+            state.handle_scroll(
+                &scroll(4.0, 20.0, false, false),
+                ScrollAxes::Both,
+                ScrollPolicy::OverflowOnly,
+                20.0,
+                t,
+                false,
+                None,
+                None,
+            );
+        }
+        assert!(state.y.offset > 250.0);
+        assert!(state.x.offset.abs() < 1e-4);
+
+        // 2. Modest sideways twitch (< 48 px) stays locked vertically.
+        for _ in 0..2 {
+            t += Duration::from_millis(12);
+            state.handle_scroll(
+                &scroll(10.0, 0.0, false, false),
+                ScrollAxes::Both,
+                ScrollPolicy::OverflowOnly,
+                20.0,
+                t,
+                false,
+                None,
+                None,
+            );
+        }
+        assert!(state.x.offset.abs() < 1e-4);
+
+        // 3. Strong deliberate sideways force (> 48 px) breaks smoothly into 2D without jump.
+        for _ in 0..5 {
+            t += Duration::from_millis(12);
+            state.handle_scroll(
+                &scroll(14.0, 2.0, false, false),
+                ScrollAxes::Both,
+                ScrollPolicy::OverflowOnly,
+                20.0,
+                t,
+                false,
+                None,
+                None,
+            );
+        }
+        assert!(state.x.offset > 10.0 && state.x.offset < 60.0);
+
+        // 4. Subsequent diagonal motion scrolls both axes freely until fingers lift.
+        let (x_before, y_before) = (state.x.offset, state.y.offset);
+        t += Duration::from_millis(12);
+        state.handle_scroll(
+            &scroll(10.0, 10.0, false, false),
+            ScrollAxes::Both,
+            ScrollPolicy::OverflowOnly,
+            20.0,
+            t,
+            false,
+            None,
+            None,
+        );
+        assert!((state.x.offset - (x_before + 10.0)).abs() < 1e-3);
+        assert!((state.y.offset - (y_before + 10.0)).abs() < 1e-3);
+
+        // 5. Ending the gesture resets the lock so a fresh horizontal swipe locks horizontally.
+        t += Duration::from_millis(12);
+        state.handle_scroll(
+            &scroll(0.0, 0.0, true, true),
+            ScrollAxes::Both,
+            ScrollPolicy::OverflowOnly,
+            20.0,
+            t,
+            true,
+            None,
+            None,
+        );
+        let y_after_stop = state.y.offset;
+        for _ in 0..8 {
+            t += Duration::from_millis(12);
+            state.handle_scroll(
+                &scroll(20.0, 3.0, false, false),
+                ScrollAxes::Both,
+                ScrollPolicy::OverflowOnly,
+                20.0,
+                t,
+                false,
+                None,
+                None,
+            );
+        }
+        assert!((state.y.offset - y_after_stop).abs() < 1e-4);
+    }
+}

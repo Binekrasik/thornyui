@@ -2,7 +2,12 @@
 //!
 //! Positions are logical pixels; the scene's scale maps them to the target's physical pixels.
 //! Later primitives draw over earlier ones.
-use crate::{Rgba, geometry::Bounds, images::Image, text::ShapedLine};
+use crate::{
+    Rgba,
+    geometry::Bounds,
+    images::Image,
+    text::{ShapedGlyph, ShapedLine, TextLayout},
+};
 use std::sync::Arc;
 
 /// A filled, optionally outlined, optionally rounded box.
@@ -174,9 +179,19 @@ impl Scene {
     ///
     /// The line box's origin snaps to the nearest physical pixel so glyphs stay sharp.
     pub fn text(&mut self, line: &ShapedLine, x: f32, y: f32, color: Rgba) {
-        let scale = line.scale();
+        self.draw_glyphs(line.glyphs(), line.scale(), x, y, color);
+    }
+
+    /// Draws a laid-out text block with its top-left corner at `(x, y)`.
+    ///
+    /// The origin snaps to the nearest physical pixel so glyphs stay sharp.
+    pub fn text_layout(&mut self, layout: &TextLayout, x: f32, y: f32, color: Rgba) {
+        self.draw_glyphs(layout.glyphs(), layout.scale(), x, y, color);
+    }
+
+    fn draw_glyphs(&mut self, glyphs: &[ShapedGlyph], scale: f32, x: f32, y: f32, color: Rgba) {
         let (origin_x, origin_y) = ((x * scale).round(), (y * scale).round());
-        for glyph in line.glyphs() {
+        for glyph in glyphs {
             let bounds = Bounds::new(
                 (origin_x + physical(glyph.x)) / scale,
                 (origin_y + physical(glyph.y)) / scale,

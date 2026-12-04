@@ -1,10 +1,13 @@
 //! Behavior of the widget tree without a window: layout, input routing and widget state.
 use crate::{
-    Element, Input, Key, KeyEvent, Modifiers, PointerButton, Size, Ui, Unhandled, WidgetExt,
+    ClipboardRequest, CursorBlink, Decorations, Element, Input, Key, KeyEvent, Modifiers,
+    PointerButton, ScrollSource, ScrollUnit, ScrollbarVisibility, Size, Ui, Unhandled, WidgetExt,
+    WindowState, decorate,
     event::Cursor,
     hstack, vstack,
-    widgets::{button, spacer, text, text_input},
+    widgets::{button, carousel, list_view, multiline_text, spacer, text, text_area, text_input},
 };
+use std::time::{Duration, Instant};
 use thornyui::{Bounds, Scene, TextSystem, Theme, ThemeOptions};
 
 /// Drives a [`Ui`] the way the runtime does: input, then update, then a fresh view.
@@ -376,7 +379,7 @@ fn shortcuts_do_not_type() {
         control: true,
         ..Modifiers::default()
     };
-    let unhandled = harness.press_with(Key::Character("a".into()), Some("a"), control);
+    let unhandled = harness.press_with(Key::Character("k".into()), Some("k"), control);
     assert_eq!(harness.state.value, "");
     assert!(matches!(unhandled, Some(Unhandled::Key(_))));
 }
@@ -487,4 +490,651 @@ fn layout_follows_the_window_size() {
     let input = harness.bounds("input");
     assert!(close(input.width, 180.0), "{input:?}");
     assert!(close(harness.ui.scale(), 2.0));
+}
+
+#[test]
+fn text_selection_is_off_by_default_and_enabled_when_specified() {
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "views take the state by reference"
+    )]
+    fn view(_: &()) -> Element<()> {
+        vstack![
+            text("Plain label").name("plain"),
+            multiline_text("Plain line 1\nPlain line 2").name("plain-multi"),
+            text("Copyable label").selectable(true).name("selectable"),
+            multiline_text("First line\nSecond line")
+                .selectable(true)
+                .name("selectable-multi"),
+            button("Btn").on_press(()).name("btn"),
+        ]
+        .padding(10.0)
+        .into()
+    }
+    let mut harness = Harness::new((), view, |(), ()| {});
+
+    // Non-selectable labels have default cursor, cannot be focused, and do not copy.
+    harness.move_to_named("plain");
+    assert_eq!(harness.ui.cursor(), Cursor::Default);
+    harness.click("plain");
+    assert_eq!(harness.ui.focus(), None);
+    harness.click("plain-multi");
+    assert_eq!(harness.ui.focus(), None);
+
+    // Multi-line label is taller than a single-line label.
+    assert!(
+        harness.bounds("plain-multi").height > harness.bounds("plain").height * 1.5,
+        "multiline text should span two lines"
+    );
+
+    // Selectable labels have I-beam cursor, take focus on click, and copy on Ctrl+A / Ctrl+C,
+    // without becoming Tab stops.
+    harness.move_to_named("selectable");
+    assert_eq!(harness.ui.cursor(), Cursor::Text);
+    harness.click("selectable");
+    assert_eq!(harness.focused_name().as_deref(), Some("selectable"));
+
+    let ctrl = Modifiers {
+        control: true,
+        ..Modifiers::default()
+    };
+    harness.press_with(Key::Character("a".into()), Some("a"), ctrl);
+    harness.press_with(Key::Character("c".into()), Some("c"), ctrl);
+    assert_eq!(
+        harness.ui.take_clipboard_requests(),
+        [ClipboardRequest::Copy("Copyable label".to_owned())]
+    );
+
+    // Tab skips selectable labels and only visits the button.
+    harness.press(Key::Tab, Some("\t"));
+    assert_eq!(harness.focused_name().as_deref(), Some("btn"));
+    harness.press(Key::Tab, Some("\t"));
+    assert_eq!(harness.focused_name().as_deref(), Some("btn"));
+
+    // Selectable multi-line label supports Ctrl+A / Ctrl+C preserving newlines.
+    harness.click("selectable-multi");
+    harness.press_with(Key::Character("a".into()), Some("a"), ctrl);
+    harness.press_with(Key::Character("c".into()), Some("c"), ctrl);
+    assert_eq!(
+        harness.ui.take_clipboard_requests(),
+        [ClipboardRequest::Copy("First line\nSecond line".to_owned())]
+    );
+}
+
+#[test]
+fn text_input_selection_clipboard_and_undo_redo() {
+    let mut harness = form();
+    harness.click("input");
+    harness.type_text("hello world");
+    assert_eq!(harness.state.value, "hello world");
+
+    let ctrl = Modifiers {
+        control: true,
+        ..Modifiers::default()
+    };
+    let shift = Modifiers {
+        shift: true,
+        ..Modifiers::default()
+    };
+
+    // Select last 5 characters ("world") with Shift+Left and copy.
+    for _ in 0..5 {
+        harness.press_with(Key::ArrowLeft, None, shift);
+    }
+    harness.press_with(Key::Character("c".into()), Some("c"), ctrl);
+    assert_eq!(
+        harness.ui.take_clipboard_requests(),
+        [ClipboardRequest::Copy("world".to_owned())]
+    );
+
+    // Typing replaces the selection.
+    harness.type_text("rust");
+    assert_eq!(harness.state.value, "hello rust");
+
+    // Ctrl+X cuts selection after Ctrl+A.
+    harness.press_with(Key::Character("a".into()), Some("a"), ctrl);
+    harness.press_with(Key::Character("x".into()), Some("x"), ctrl);
+    assert_eq!(harness.state.value, "");
+    assert_eq!(
+        harness.ui.take_clipboard_requests(),
+        [ClipboardRequest::Copy("hello rust".to_owned())]
+    );
+
+    // Ctrl+V requests paste; feeding Input::Paste inserts it.
+    harness.press_with(Key::Character("v".into()), Some("v"), ctrl);
+    let reqs = harness.ui.take_clipboard_requests();
+    assert!(matches!(reqs.as_slice(), [ClipboardRequest::Paste(_)]));
+    let ClipboardRequest::Paste(target) = reqs[0] else {
+        panic!("expected paste request");
+    };
+    harness.input(Input::Paste {
+        target: Some(target),
+        text: "pasted\ntext".to_owned(),
+    });
+    assert_eq!(harness.state.value, "pasted text");
+
+    // Undo and redo.
+    harness.press_with(Key::Character("z".into()), Some("z"), ctrl);
+    assert_eq!(harness.state.value, "");
+    harness.press_with(Key::Character("y".into()), Some("y"), ctrl);
+    assert_eq!(harness.state.value, "pasted text");
+}
+
+#[test]
+fn text_area_edits_multiline_navigates_and_scrolls() {
+    #[derive(Default)]
+    struct Doc {
+        text: String,
+        submitted: u32,
+    }
+    #[derive(Clone)]
+    enum Msg {
+        Changed(String),
+        Submit,
+    }
+    fn view(doc: &Doc) -> Element<Msg> {
+        vstack![
+            text_area("Write notes...", doc.text.clone())
+                .lines(3)
+                .scrollbars(ScrollbarVisibility::Always)
+                .on_input(Msg::Changed)
+                .on_submit(Msg::Submit)
+                .name("notes"),
+        ]
+        .padding(10.0)
+        .into()
+    }
+    fn update(doc: &mut Doc, msg: Msg) {
+        match msg {
+            Msg::Changed(value) => doc.text = value,
+            Msg::Submit => doc.submitted += 1,
+        }
+    }
+
+    let mut harness = Harness::new(Doc::default(), view, update);
+    harness.click("notes");
+    assert!(harness.ui.ime_multiline());
+    assert!(harness.ui.ime_area().is_some());
+
+    harness.type_text("alpha");
+    harness.press(Key::Enter, Some("\r"));
+    harness.type_text("beta");
+    harness.press(Key::Enter, Some("\r"));
+    harness.type_text("gamma");
+    assert_eq!(harness.state.text, "alpha\nbeta\ngamma");
+
+    // ArrowUp moves to line 2 ("beta") and typing inserts there.
+    harness.press(Key::ArrowUp, None);
+    harness.type_text("!");
+    assert_eq!(harness.state.text, "alpha\nbeta!\ngamma");
+
+    // Ctrl+Enter submits.
+    let ctrl = Modifiers {
+        control: true,
+        ..Modifiers::default()
+    };
+    harness.press_with(Key::Enter, None, ctrl);
+    assert_eq!(harness.state.submitted, 1);
+
+    // Paint succeeds cleanly even with many overflowing lines.
+    for i in 0..15 {
+        harness.press(Key::Enter, Some("\r"));
+        harness.type_text(&format!("line {i}"));
+    }
+    let mut scene = Scene::new(1.0);
+    harness.ui.paint(&mut scene, &mut harness.text);
+    assert!(!scene.is_empty());
+}
+
+#[test]
+fn surface_scrolling_is_off_by_default_and_activates_only_on_overflow() {
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "views take the state by reference"
+    )]
+    fn short_view(_: &()) -> Element<()> {
+        vstack![text("Short content").name("item")]
+            .padding(10.0)
+            .into()
+    }
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "views take the state by reference"
+    )]
+    fn tall_view(_: &()) -> Element<()> {
+        let mut stack = vstack![].padding(10.0).spacing(8.0);
+        for i in 0..30 {
+            stack = stack.push(
+                button(format!("Row {i}"))
+                    .on_press(())
+                    .name(format!("row-{i}")),
+            );
+        }
+        stack.into()
+    }
+
+    let mut text_sys = TextSystem::bundled_only();
+    let window = WindowState {
+        focused: true,
+        ..WindowState::default()
+    };
+
+    // Short surface: scrolling stays off (even trackpad finger pull does NOT move or bounce).
+    let mut short_ui = Ui::new(Theme::new(ThemeOptions::default()));
+    short_ui.resize(Size::new(300.0, 200.0), 1.0);
+    short_ui.set_root(decorate(Decorations::frameless(), short_view(&()), &window));
+    short_ui.layout(&mut text_sys);
+    let before = short_ui.find_named("item").expect("item").1;
+    let t0 = Instant::now();
+    short_ui.input_at(
+        Input::PointerMoved { x: 100.0, y: 100.0 },
+        t0,
+        &mut text_sys,
+    );
+    short_ui.input_at(
+        Input::Scroll {
+            delta_x: 0.0,
+            delta_y: -40.0,
+            unit: ScrollUnit::Pixels,
+            source: ScrollSource::Finger,
+            stop_x: false,
+            stop_y: false,
+            time_ms: 10,
+        },
+        t0,
+        &mut text_sys,
+    );
+    short_ui.layout(&mut text_sys);
+    let after = short_ui.find_named("item").expect("item").1;
+    assert!(
+        close(before.y, after.y),
+        "short surface must not scroll: {before:?} -> {after:?}"
+    );
+    assert!(!short_ui.is_animating());
+
+    // Tall surface: overflows viewport -> wheel & trackpad scrolling activate automatically!
+    let mut tall_ui = Ui::new(Theme::new(ThemeOptions::default()));
+    tall_ui.resize(Size::new(300.0, 200.0), 1.0);
+    tall_ui.set_root(decorate(Decorations::frameless(), tall_view(&()), &window));
+    tall_ui.layout(&mut text_sys);
+    let row0_start = tall_ui.find_named("row-0").expect("row-0").1;
+    tall_ui.input_at(
+        Input::PointerMoved { x: 100.0, y: 100.0 },
+        t0,
+        &mut text_sys,
+    );
+    tall_ui.input_at(
+        Input::Scroll {
+            delta_x: 0.0,
+            delta_y: 2.0,
+            unit: ScrollUnit::Lines,
+            source: ScrollSource::Wheel,
+            stop_x: false,
+            stop_y: false,
+            time_ms: 10,
+        },
+        t0,
+        &mut text_sys,
+    );
+    assert!(tall_ui.is_animating(), "wheel scroll animates smoothly");
+    let mut t = t0;
+    for _ in 0..40 {
+        t += Duration::from_millis(16);
+        tall_ui.animate_at(t, &mut text_sys);
+    }
+    let row0_scrolled = tall_ui.find_named("row-0").expect("row-0").1;
+    assert!(
+        row0_scrolled.y < row0_start.y - 50.0,
+        "overflowing surface scrolled up: {} -> {}",
+        row0_start.y,
+        row0_scrolled.y
+    );
+}
+
+#[test]
+fn list_view_and_carousel_scroll_and_bounce_by_default() {
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "views take the state by reference"
+    )]
+    fn view(_: &u32) -> Element<u32> {
+        let short_list = list_view([])
+            .height(120.0)
+            .padding(8.0)
+            .push(button("Only item").on_press(1).name("only"));
+        let mut strip = carousel([])
+            .height(60.0)
+            .snap(true)
+            .spacing(8.0)
+            .padding(8.0);
+        for i in 0..8 {
+            strip = strip.push(
+                button(format!("Card {i}"))
+                    .on_press(10 + i)
+                    .name(format!("card-{i}")),
+            );
+        }
+        vstack![short_list.name("list"), strip.name("carousel")]
+            .padding(8.0)
+            .into()
+    }
+
+    let mut harness = Harness::new(0_u32, view, |count, msg| *count += msg);
+    let t0 = Instant::now();
+
+    // Even a short ListView bounces on trackpad pull past top edge and springs back.
+    let list = harness.bounds("list");
+    let only_before = harness.bounds("only");
+    let mv = |x, y| Input::PointerMoved { x, y };
+    let scroll = |dy, unit, source, stop_y, time_ms| Input::Scroll {
+        delta_x: 0.0,
+        delta_y: dy,
+        unit,
+        source,
+        stop_x: false,
+        stop_y,
+        time_ms,
+    };
+    harness
+        .ui
+        .input_at(mv(list.x + 20.0, list.y + 20.0), t0, &mut harness.text);
+    harness.ui.input_at(
+        scroll(-60.0, ScrollUnit::Pixels, ScrollSource::Finger, false, 10),
+        t0,
+        &mut harness.text,
+    );
+    let only_pulled = harness.bounds("only");
+    assert!(only_pulled.y > only_before.y + 10.0);
+    let mut t = t0 + Duration::from_millis(10);
+    harness.ui.input_at(
+        scroll(0.0, ScrollUnit::Pixels, ScrollSource::Finger, true, 20),
+        t,
+        &mut harness.text,
+    );
+    for _ in 0..80 {
+        t += Duration::from_millis(16);
+        harness.ui.animate_at(t, &mut harness.text);
+    }
+    assert!((harness.bounds("only").y - only_before.y).abs() < 1.0);
+
+    // Carousel maps vertical wheel ticks to horizontal scroll and snaps cleanly.
+    let car = harness.bounds("carousel");
+    let card0_before = harness.bounds("card-0");
+    harness
+        .ui
+        .input_at(mv(car.x + 30.0, car.y + 30.0), t, &mut harness.text);
+    harness.ui.input_at(
+        scroll(1.0, ScrollUnit::Lines, ScrollSource::Wheel, false, 100),
+        t,
+        &mut harness.text,
+    );
+    for _ in 0..60 {
+        t += Duration::from_millis(16);
+        harness.ui.animate_at(t, &mut harness.text);
+    }
+    assert!(harness.bounds("card-0").x < card0_before.x - 20.0);
+}
+
+#[test]
+fn touch_drag_scrolls_cancels_child_press_and_tap_activates() {
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "views take the state by reference"
+    )]
+    fn view(_: &u32) -> Element<u32> {
+        let mut lv = list_view([]).height(180.0).spacing(8.0).padding(8.0);
+        for i in 0..20 {
+            lv = lv.push(
+                button(format!("Item {i}"))
+                    .on_press(1)
+                    .name(format!("item-{i}")),
+            );
+        }
+        lv.name("lv")
+    }
+
+    let mut harness = Harness::new(0_u32, view, |count, delta| *count += delta);
+    let item0 = harness.bounds("item-0");
+    let cx = item0.x + item0.width * 0.5;
+    let cy = item0.y + item0.height * 0.5;
+    let t0 = Instant::now();
+
+    // Short tap activates the button.
+    harness.ui.input_at(
+        Input::TouchDown {
+            id: 0,
+            x: cx,
+            y: cy,
+            time_ms: 1,
+        },
+        t0,
+        &mut harness.text,
+    );
+    harness.ui.input_at(
+        Input::TouchUp { id: 0, time_ms: 20 },
+        t0 + Duration::from_millis(19),
+        &mut harness.text,
+    );
+    for m in harness.ui.take_messages() {
+        harness.state += m;
+    }
+    assert_eq!(harness.state, 1, "touch tap activates button");
+
+    // Touch drag past slop cancels button press, scrolls the list, and flings!
+    let t1 = t0 + Duration::from_millis(600);
+    harness.ui.input_at(
+        Input::TouchDown {
+            id: 1,
+            x: cx,
+            y: cy + 80.0,
+            time_ms: 600,
+        },
+        t1,
+        &mut harness.text,
+    );
+    for step in 1_u16..=6 {
+        harness.ui.input_at(
+            Input::TouchMotion {
+                id: 1,
+                x: cx,
+                y: cy + 80.0 - f32::from(step) * 14.0,
+                time_ms: 600 + u32::from(step) * 10,
+            },
+            t1 + Duration::from_millis(u64::from(step) * 10),
+            &mut harness.text,
+        );
+    }
+    harness.ui.input_at(
+        Input::TouchUp {
+            id: 1,
+            time_ms: 665,
+        },
+        t1 + Duration::from_millis(65),
+        &mut harness.text,
+    );
+    assert!(
+        harness.ui.take_messages().is_empty(),
+        "touch scroll drag must not activate child button"
+    );
+    let after_drag = harness.bounds("item-0").y;
+    assert!(
+        after_drag < item0.y - 50.0,
+        "list moved during touch drag: {} -> {}",
+        item0.y,
+        after_drag
+    );
+    // Kinetic coasting continues moving further!
+    let mut t = t1 + Duration::from_millis(65);
+    for _ in 0..20 {
+        t += Duration::from_millis(16);
+        harness.ui.animate_at(t, &mut harness.text);
+    }
+    let after_coast = harness.bounds("item-0").y;
+    assert!(
+        after_coast < after_drag - 20.0,
+        "touch fling coasted further: {after_drag} -> {after_coast}"
+    );
+}
+
+#[test]
+fn scrollbar_thumb_drag_scrolls_and_double_click_selects_word() {
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "views take the state by reference"
+    )]
+    fn view(_: &()) -> Element<()> {
+        let mut lv = list_view([])
+            .height(140.0)
+            .spacing(6.0)
+            .padding(8.0)
+            .scrollbars(ScrollbarVisibility::Always);
+        for i in 0..24 {
+            lv = lv.push(text(format!("Row {i}")).name(format!("row-{i}")));
+        }
+        vstack![
+            text("alpha beta gamma").selectable(true).name("sel"),
+            lv.name("lv")
+        ]
+        .padding(8.0)
+        .spacing(8.0)
+        .into()
+    }
+
+    let mut harness = Harness::new((), view, |(), ()| {});
+    let t0 = Instant::now();
+    let mv = |x, y| Input::PointerMoved { x, y };
+    let btn = |pressed| Input::PointerButton {
+        button: PointerButton::Left,
+        pressed,
+    };
+
+    // Double-click the middle of "alpha beta gamma" to select "beta", then Ctrl+C.
+    let sel = harness.bounds("sel");
+    harness.ui.input_at(
+        mv(sel.x + sel.width * 0.45, sel.y + sel.height * 0.5),
+        t0,
+        &mut harness.text,
+    );
+    for idx in 0_u64..2 {
+        let t = t0 + Duration::from_millis(idx * 80);
+        harness.ui.input_at(btn(true), t, &mut harness.text);
+        harness
+            .ui
+            .input_at(btn(false), t + Duration::from_millis(20), &mut harness.text);
+    }
+    let _ = harness.ui.input(
+        Input::Key(KeyEvent {
+            key: Key::Character("c".into()),
+            modifiers: Modifiers {
+                control: true,
+                ..Modifiers::default()
+            },
+            pressed: true,
+            repeat: false,
+            text: None,
+        }),
+        &mut harness.text,
+    );
+    assert_eq!(harness.ui.local_clipboard(), Some("beta"));
+
+    // Drag the visible overlay scrollbar thumb down on the right edge of the ListView.
+    let lv = harness.bounds("lv");
+    let row0_before = harness.bounds("row-0").y;
+    let bar_x = lv.x + lv.width - 5.0;
+    let thumb_y = lv.y + 12.0;
+    harness.ui.input_at(
+        mv(bar_x, thumb_y),
+        t0 + Duration::from_millis(300),
+        &mut harness.text,
+    );
+    harness.ui.input_at(
+        btn(true),
+        t0 + Duration::from_millis(310),
+        &mut harness.text,
+    );
+    harness.ui.input_at(
+        mv(bar_x, thumb_y + 70.0),
+        t0 + Duration::from_millis(330),
+        &mut harness.text,
+    );
+    harness.ui.input_at(
+        btn(false),
+        t0 + Duration::from_millis(340),
+        &mut harness.text,
+    );
+    assert!(harness.bounds("row-0").y < row0_before - 100.0);
+}
+
+#[test]
+fn text_cursor_blinks_at_configured_rate_and_resets_on_input() {
+    #[expect(clippy::ptr_arg, reason = "views take the state by reference")]
+    fn view(value: &String) -> Element<String> {
+        text_input("Type", value.clone())
+            .on_input(|s| s)
+            .name("input")
+    }
+
+    let mut harness = Harness::new(String::from("abc"), view, |state, next| *state = next);
+    harness.ui.set_cursor_blink(
+        CursorBlink::new(Duration::from_millis(600)).with_timeout(Some(Duration::from_secs(2))),
+    );
+    let t0 = Instant::now();
+    let input = harness.bounds("input");
+    harness.ui.input_at(
+        Input::PointerMoved {
+            x: input.x + 8.0,
+            y: input.y + input.height * 0.5,
+        },
+        t0,
+        &mut harness.text,
+    );
+    harness.ui.input_at(
+        Input::PointerButton {
+            button: PointerButton::Left,
+            pressed: true,
+        },
+        t0,
+        &mut harness.text,
+    );
+    harness.ui.input_at(
+        Input::PointerButton {
+            button: PointerButton::Left,
+            pressed: false,
+        },
+        t0 + Duration::from_millis(10),
+        &mut harness.text,
+    );
+
+    let count_quads = |h: &mut Harness<String, String>| {
+        let mut scene = Scene::new(1.0);
+        h.ui.paint(&mut scene, &mut h.text);
+        scene.len()
+    };
+
+    let quads_on = count_quads(&mut harness);
+    assert_eq!(
+        harness.ui.next_wake_at(t0 + Duration::from_millis(10)),
+        Some(t0 + Duration::from_millis(300))
+    );
+
+    assert!(harness.ui.tick_wake_at(t0 + Duration::from_millis(300)));
+    let quads_off = count_quads(&mut harness);
+    assert_eq!(quads_off + 1, quads_on, "caret quad hides during off half");
+
+    assert!(harness.ui.tick_wake_at(t0 + Duration::from_millis(600)));
+    assert_eq!(count_quads(&mut harness), quads_on);
+
+    assert!(harness.ui.tick_wake_at(t0 + Duration::from_millis(900)));
+    assert_eq!(count_quads(&mut harness), quads_off);
+    harness.ui.input_at(
+        Input::Commit(String::from("!")),
+        t0 + Duration::from_millis(950),
+        &mut harness.text,
+    );
+    assert_eq!(count_quads(&mut harness), quads_on);
+
+    let past_timeout = t0 + Duration::from_millis(3100);
+    assert!(harness.ui.tick_wake_at(past_timeout));
+    assert_eq!(count_quads(&mut harness), quads_on);
+    assert_eq!(harness.ui.next_wake_at(past_timeout), None);
 }

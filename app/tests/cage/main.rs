@@ -30,6 +30,7 @@ mod decorations;
 mod driver;
 mod layers;
 mod session;
+mod text_scroll;
 mod windows;
 
 use session::Session;
@@ -46,7 +47,7 @@ type Scenario = fn(&mut Session) -> Result<(), String>;
 
 /// Each scenario: its name, whether cage decorates windows, whether it needs the patched cage,
 /// and the steps.
-const SCENARIOS: [(&str, bool, bool, Scenario); 4] = [
+const SCENARIOS: [(&str, bool, bool, Scenario); 5] = [
     (
         "server-side decorations",
         true,
@@ -61,6 +62,12 @@ const SCENARIOS: [(&str, bool, bool, Scenario); 4] = [
     ),
     ("several windows and popups", false, false, windows::windows),
     ("layer surfaces and icons", true, true, layers::layers),
+    (
+        "text and physics scrolling",
+        true,
+        true,
+        text_scroll::text_and_scrolling,
+    ),
 ];
 
 fn main() -> ExitCode {

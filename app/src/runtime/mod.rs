@@ -17,19 +17,28 @@ mod wayland;
 use crate::{
     app::{App, AppContext, AppEvent, Command},
     event::{Cursor, Input, Key, KeyEvent, Modifiers, PointerButton},
+    scroll::{ScrollAxes, ScrollPolicy},
     settings::{
         KeyboardInteractivity, Layer, LayerSettings, PopupEdge, PopupPlacement, PopupSettings,
         ToplevelSettings, WindowId, WindowKind, WindowSettings,
     },
-    ui::{Size, Ui, Unhandled},
+    text_edit::CursorBlink,
+    ui::{ClipboardRequest, Size, Ui, Unhandled, WidgetExt, WidgetId},
+    widgets::scroll_view,
     window::{ResizeEdge, WindowAction, WindowState, decorate},
 };
 use gpu::{Gpu, Presented};
 use smithay_client_toolkit::{
     compositor::CompositorState,
+    data_device_manager::{
+        DataDeviceManagerState, data_device::DataDevice, data_source::CopyPasteSource,
+    },
     output::OutputState,
     reexports::{
-        calloop::{EventLoop, LoopHandle},
+        calloop::{
+            EventLoop, LoopHandle,
+            channel::{self, Sender},
+        },
         calloop_wayland_source::WaylandSource,
     },
     registry::RegistryState,
@@ -48,7 +57,8 @@ use smithay_client_toolkit::{
 use std::{
     collections::{BTreeMap, HashMap},
     fmt,
-    time::Duration,
+    io::Read,
+    time::{Duration, Instant},
 };
 use surface::{Applied, Role, Scale, Shape, Window};
 use thornyui::{Bounds, Rgba, Scene, TextSystem, wgpu};
@@ -56,7 +66,7 @@ use wayland_client::{
     ConnectError, Connection, Proxy, QueueHandle,
     backend::ObjectId,
     globals::registry_queue_init,
-    protocol::{wl_keyboard::WlKeyboard, wl_seat::WlSeat},
+    protocol::{wl_keyboard::WlKeyboard, wl_seat::WlSeat, wl_touch::WlTouch},
 };
 use wayland_protocols::{
     wp::{
@@ -140,7 +150,29 @@ pub fn run<A: App>(app: A, settings: impl Into<WindowSettings>) -> Result<(), Er
     let qh = queue.handle();
     let mut event_loop: EventLoop<'static, State<A>> =
         EventLoop::try_new().map_err(|error| Error::EventLoop(error.to_string()))?;
-    let mut state = State::new(app, &connection, &globals, qh, event_loop.handle())?;
+    let (paste_tx, paste_rx) = channel::channel::<(WindowId, WidgetId, String)>();
+    let mut state = State::new(
+        app,
+        &connection,
+        &globals,
+        qh,
+        event_loop.handle(),
+        paste_tx,
+    )?;
+    event_loop
+        .handle()
+        .insert_source(paste_rx, |event, (), state| {
+            if let channel::Event::Msg((window_id, target, text)) = event {
+                state.input(
+                    window_id,
+                    Input::Paste {
+                        target: Some(target),
+                        text,
+                    },
+                );
+            }
+        })
+        .map_err(|error| Error::EventLoop(error.error.to_string()))?;
     // Learn the seats, outputs and icon sizes before the first window opens.
     queue
         .roundtrip(&mut state)
@@ -154,7 +186,7 @@ pub fn run<A: App>(app: A, settings: impl Into<WindowSettings>) -> Result<(), Er
         if state.finished() {
             break;
         }
-        let timeout = state.retry.then_some(Duration::from_millis(8));
+        let timeout = state.next_timeout();
         state.retry = false;
         event_loop
             .dispatch(timeout, &mut state)
@@ -174,6 +206,7 @@ struct Globals {
     layer_shell: Option<LayerShell>,
     shm: Shm,
     seats: SeatState,
+    data_device_manager: Option<DataDeviceManagerState>,
     icons: Option<IconManager>,
     fractional: Option<WpFractionalScaleManagerV1>,
     viewporter: Option<WpViewporter>,
@@ -194,6 +227,7 @@ struct TextInput {
     /// The window the input method is attached to.
     focus: Option<WindowId>,
     enabled: bool,
+    multiline: bool,
     area: Option<Bounds>,
     preedit: Option<String>,
     commit: Option<String>,
@@ -205,11 +239,16 @@ struct Seat {
     handle: Option<WlSeat>,
     keyboard: Option<WlKeyboard>,
     pointer: Option<ThemedPointer>,
+    touch: Option<WlTouch>,
+    data_device: Option<DataDevice>,
+    copy_source: Option<CopyPasteSource>,
+    clipboard_text: Option<String>,
     text_input: Option<TextInput>,
     keyboard_focus: Option<WindowId>,
     pointer_focus: Option<WindowId>,
+    touch_focus: HashMap<i32, WindowId>,
     modifiers: Modifiers,
-    /// The serial of the last button or key press, which grabs and interactive moves need.
+    /// The serial of the last button, touch or key press, which grabs, moves and clipboard need.
     serial: Option<u32>,
     /// The cursor last shown, or `None` after the pointer entered a surface.
     cursor: Option<Cursor>,
@@ -217,6 +256,10 @@ struct Seat {
     swallow_release: bool,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent runtime lifecycle and presentation flags"
+)]
 pub(crate) struct State<A: App> {
     windows: BTreeMap<WindowId, Window<A::Message>>,
     gpu: Gpu,
@@ -228,9 +271,12 @@ pub(crate) struct State<A: App> {
     qh: QueueHandle<Self>,
     connection: Connection,
     loop_handle: LoopHandle<'static, Self>,
+    paste_tx: Sender<(WindowId, WidgetId, String)>,
     next_id: u64,
     started: bool,
     exit: bool,
+    reduce_motion: bool,
+    cursor_blink: CursorBlink,
     /// Whether a frame could not be presented and should be tried again soon.
     retry: bool,
     error: Option<Error>,
@@ -243,6 +289,7 @@ impl<A: App> State<A> {
         globals: &wayland_client::globals::GlobalList,
         qh: QueueHandle<Self>,
         loop_handle: LoopHandle<'static, Self>,
+        paste_tx: Sender<(WindowId, WidgetId, String)>,
     ) -> Result<Self, Error> {
         let missing = |what: &str, error: &dyn fmt::Display| {
             Error::Protocol(format!("{what} is missing: {error}"))
@@ -252,6 +299,7 @@ impl<A: App> State<A> {
         let xdg = XdgShell::bind(globals, &qh).map_err(|error| missing("xdg_wm_base", &error))?;
         let shm = Shm::bind(globals, &qh).map_err(|error| missing("wl_shm", &error))?;
         let layer_shell = LayerShell::bind(globals, &qh).ok();
+        let data_device_manager = DataDeviceManagerState::bind(globals, &qh).ok();
         let icons = globals
             .bind::<XdgToplevelIconManagerV1, _, _>(&qh, 1..=1, ())
             .ok()
@@ -270,11 +318,12 @@ impl<A: App> State<A> {
             .bind::<ZwpTextInputManagerV3, _, _>(&qh, 1..=1, ())
             .ok();
         log::debug!(
-            "protocols: layer shell {}, toplevel icons {}, fractional scale {}, text input {}",
+            "protocols: layer shell {}, toplevel icons {}, fractional scale {}, text input {}, data device {}",
             layer_shell.is_some(),
             icons.is_some(),
             fractional.is_some(),
-            text_input.is_some()
+            text_input.is_some(),
+            data_device_manager.is_some()
         );
         Ok(Self {
             windows: BTreeMap::new(),
@@ -288,6 +337,7 @@ impl<A: App> State<A> {
                 xdg,
                 layer_shell,
                 shm,
+                data_device_manager,
                 icons,
                 fractional,
                 viewporter,
@@ -299,9 +349,12 @@ impl<A: App> State<A> {
             qh,
             connection: connection.clone(),
             loop_handle,
+            paste_tx,
             next_id: WindowId::MAIN.0,
             started: false,
             exit: false,
+            reduce_motion: std::env::var_os("THORNYUI_REDUCE_MOTION").is_some(),
+            cursor_blink: CursorBlink::system(),
             retry: false,
             error: None,
         })
@@ -401,6 +454,9 @@ impl<A: App> State<A> {
             .viewporter
             .as_ref()
             .map(|viewporter| viewporter.get_viewport(&wl_surface, &self.qh, ()));
+        let mut ui = Ui::new(self.app.theme(id));
+        ui.set_reduce_motion(self.reduce_motion);
+        ui.set_cursor_blink(self.cursor_blink);
         let window = Window {
             target: None,
             viewport,
@@ -409,7 +465,7 @@ impl<A: App> State<A> {
             role,
             shape,
             parent,
-            ui: Ui::new(self.app.theme(id)),
+            ui,
             scene: Scene::new(1.0),
             state,
             requested,
@@ -422,9 +478,11 @@ impl<A: App> State<A> {
             compositor_decorated,
             icon: None,
             frame_pending: false,
+            frame_requested_at: None,
             dirty: true,
             cursor: Cursor::Default,
             named: Vec::new(),
+            logged_named: Vec::new(),
             position: None,
         };
         self.surfaces.insert(surface_id, id);
@@ -634,6 +692,8 @@ impl<A: App> State<A> {
                 seat.pointer_focus = None;
                 seat.cursor = None;
             }
+            seat.touch_focus
+                .retain(|_, window_id| *window_id != closing);
             if let Some(text_input) = &mut seat.text_input
                 && text_input.focus == Some(closing)
             {
@@ -723,13 +783,18 @@ impl<A: App> State<A> {
         self.finish_update(&mut cx);
     }
 
-    /// Where every window's named elements sat at the last layout.
-    fn named(&self) -> HashMap<WindowId, Vec<(String, Bounds)>> {
-        self.windows
-            .iter()
-            .filter(|(_, window)| !window.named.is_empty())
-            .map(|(&id, window)| (id, window.named.clone()))
-            .collect()
+    /// Where every window's named elements sit after any pending layout or scroll re-arrange.
+    fn named(&mut self) -> HashMap<WindowId, Vec<(String, Bounds)>> {
+        let mut map = HashMap::new();
+        for (&id, window) in &mut self.windows {
+            window.ui.layout(&mut self.text);
+            let named = window.ui.named();
+            window.named.clone_from(&named);
+            if !named.is_empty() {
+                map.insert(id, named);
+            }
+        }
+        map
     }
 
     fn finish_update(&mut self, cx: &mut AppContext) {
@@ -822,21 +887,26 @@ impl<A: App> State<A> {
         let Some(window) = self.windows.get_mut(&id) else {
             return;
         };
-        let root = if let Role::Toplevel(toplevel) = &window.role {
-            let decorations = self.app.decorations(id, &window.state);
-            let compositor = decorations.is_compositor();
-            if compositor != window.compositor_decorated {
-                window.compositor_decorated = compositor;
-                log::debug!("window {id} asks the compositor to decorate it: {compositor}");
-                toplevel.request_decoration_mode(Some(if compositor {
-                    DecorationMode::Server
-                } else {
-                    DecorationMode::Client
-                }));
+        let root = match &window.role {
+            Role::Toplevel(toplevel) => {
+                let decorations = self.app.decorations(id, &window.state);
+                let compositor = decorations.is_compositor();
+                if compositor != window.compositor_decorated {
+                    window.compositor_decorated = compositor;
+                    log::debug!("window {id} asks the compositor to decorate it: {compositor}");
+                    toplevel.request_decoration_mode(Some(if compositor {
+                        DecorationMode::Server
+                    } else {
+                        DecorationMode::Client
+                    }));
+                }
+                decorate(decorations, self.app.view(id), &window.state)
             }
-            decorate(decorations, self.app.view(id), &window.state)
-        } else {
-            self.app.view(id)
+            Role::Popup(_) => scroll_view(self.app.view(id).key("thornyui.popup.inner"))
+                .axes(ScrollAxes::Vertical)
+                .policy(ScrollPolicy::OverflowOnly)
+                .key("thornyui.popup"),
+            Role::Layer(_) => self.app.view(id),
         };
         window.ui.set_window_state(window.state.clone());
         window.ui.set_root(root);
@@ -951,17 +1021,124 @@ impl<A: App> State<A> {
         self.settle(id);
     }
 
-    /// Applies the messages and window requests the widgets of `id` produced.
+    /// Applies the messages, clipboard operations and window requests the widgets of `id` produced.
     fn settle(&mut self, id: WindowId) {
         let Some(window) = self.windows.get_mut(&id) else {
             return;
         };
         let messages = window.ui.take_messages();
         let actions = window.ui.take_window_actions();
+        let clipboard = window.ui.take_clipboard_requests();
         self.deliver(Some(id), messages);
+        for request in clipboard {
+            match request {
+                ClipboardRequest::Copy(text) => self.copy_clipboard(text),
+                ClipboardRequest::Paste(target) => self.request_paste(id, target),
+            }
+        }
         for action in actions {
             self.perform(id, action);
         }
+    }
+
+    fn copy_clipboard(&mut self, text: String) {
+        self.seat.clipboard_text = Some(text);
+        if let (Some(manager), Some(device), Some(serial)) = (
+            &self.globals.data_device_manager,
+            &self.seat.data_device,
+            self.seat.serial,
+        ) {
+            let source = manager.create_copy_paste_source(
+                &self.qh,
+                ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"],
+            );
+            source.set_selection(device, serial);
+            self.seat.copy_source = Some(source);
+        }
+    }
+
+    fn request_paste(&mut self, window_id: WindowId, target: WidgetId) {
+        // If we currently own the Wayland selection, paste directly from our buffer to avoid
+        // round-tripping through a pipe to ourselves.
+        if self.seat.copy_source.is_some() {
+            if let Some(text) = self.seat.clipboard_text.clone() {
+                self.input(
+                    window_id,
+                    Input::Paste {
+                        target: Some(target),
+                        text,
+                    },
+                );
+            }
+            return;
+        }
+        let offer = self
+            .seat
+            .data_device
+            .as_ref()
+            .and_then(|device| device.data().selection_offer());
+        if let Some(offer) = offer {
+            let mime = offer.with_mime_types(|mimes| {
+                ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"]
+                    .into_iter()
+                    .find(|wanted| mimes.iter().any(|offered| offered == wanted))
+                    .map(str::to_owned)
+            });
+            if let Some(mime) = mime
+                && let Ok(mut pipe) = offer.receive(mime)
+            {
+                let _ = self.connection.flush();
+                let tx = self.paste_tx.clone();
+                std::thread::spawn(move || {
+                    let mut bytes = Vec::new();
+                    if pipe.read_to_end(&mut bytes).is_ok()
+                        && let Ok(text) = String::from_utf8(bytes)
+                    {
+                        let _ = tx.send((window_id, target, text));
+                    }
+                });
+                return;
+            }
+        }
+        // Fallback to local in-memory clipboard if no Wayland offer was present.
+        if let Some(text) = self.seat.clipboard_text.clone() {
+            self.input(
+                window_id,
+                Input::Paste {
+                    target: Some(target),
+                    text,
+                },
+            );
+        }
+    }
+
+    /// Ensures the seat has a `wl_data_device` when both seat and data device manager are bound.
+    fn ensure_data_device(&mut self) {
+        if self.seat.data_device.is_some() {
+            return;
+        }
+        if let (Some(manager), Some(seat)) = (&self.globals.data_device_manager, &self.seat.handle)
+        {
+            self.seat.data_device = Some(manager.get_data_device(&self.qh, seat));
+        }
+    }
+
+    /// Dismisses grabbing popups outside `id`; returns whether any popup was dismissed.
+    fn dismiss_popups_outside(&mut self, id: WindowId) -> bool {
+        let dismissed: Vec<WindowId> = self
+            .windows
+            .iter()
+            .filter(|&(&popup, window)| window.grabs() && !self.descends_from(id, popup))
+            .map(|(&popup, _)| popup)
+            .collect();
+        if dismissed.is_empty() {
+            return false;
+        }
+        for popup in dismissed {
+            log::debug!("window {popup} dismissed by a click outside it");
+            self.close(popup);
+        }
+        true
     }
 
     /// Keyboard focus entered or left `id`.
@@ -982,17 +1159,7 @@ impl<A: App> State<A> {
     /// A pointer button went down over `id`. Grabbing popups that `id` does not belong to close
     /// first, and the press only dismisses them.
     fn press(&mut self, id: WindowId, button: PointerButton) {
-        let dismissed: Vec<WindowId> = self
-            .windows
-            .iter()
-            .filter(|&(&popup, window)| window.grabs() && !self.descends_from(id, popup))
-            .map(|(&popup, _)| popup)
-            .collect();
-        if !dismissed.is_empty() {
-            for popup in dismissed {
-                log::debug!("window {popup} dismissed by a click outside it");
-                self.close(popup);
-            }
+        if self.dismiss_popups_outside(id) {
             self.seat.swallow_release = true;
             return;
         }
@@ -1157,36 +1324,79 @@ impl<A: App> State<A> {
 
     // Frames.
 
-    /// Brings every window's layout, cursor, input method and automation log up to date, then
-    /// draws the windows that may draw.
+    fn next_timeout(&self) -> Option<Duration> {
+        if self.retry {
+            return Some(Duration::from_millis(8));
+        }
+        let now = Instant::now();
+        let mut timeout: Option<Duration> = None;
+        for window in self.windows.values() {
+            if window.ui.is_animating() {
+                let want = if window.frame_pending {
+                    Duration::from_millis(16)
+                } else {
+                    Duration::from_millis(1)
+                };
+                timeout = Some(timeout.map_or(want, |cur| cur.min(want)));
+            }
+            if let Some(wake) = window.ui.next_wake_at(now) {
+                let want = wake
+                    .saturating_duration_since(now)
+                    .max(Duration::from_millis(1));
+                timeout = Some(timeout.map_or(want, |cur| cur.min(want)));
+            }
+        }
+        timeout
+    }
+
+    /// Brings every window's animations, layout, cursor, input method and automation log up to
+    /// date, then draws the windows that may draw.
     fn frame_work(&mut self) {
+        let now = Instant::now();
         let ids: Vec<WindowId> = self.windows.keys().copied().collect();
         for &id in &ids {
             let Some(window) = self.windows.get_mut(&id) else {
                 continue;
             };
+            if window.ui.is_animating() {
+                let stalled = window.frame_requested_at.is_some_and(|at| {
+                    now.saturating_duration_since(at) >= Duration::from_millis(50)
+                });
+                if !window.frame_pending || stalled {
+                    window.ui.animate_at(now, &mut self.text);
+                }
+            }
+            if window.ui.tick_wake_at(now) {
+                window.dirty = true;
+            }
             window.ui.layout(&mut self.text);
             log_named(id, window);
-            if window.ui.needs_paint() {
+            if window.ui.needs_paint() || (window.ui.is_animating() && !window.frame_pending) {
                 window.dirty = true;
             }
         }
         self.sync_cursor();
         self.sync_text_input();
+        let mut presented = false;
         for id in ids {
-            self.draw(id);
+            if self.draw(id) {
+                presented = true;
+            }
+        }
+        if presented {
+            self.text.end_frame();
         }
     }
 
-    fn draw(&mut self, id: WindowId) {
+    fn draw(&mut self, id: WindowId) -> bool {
         let Some(window) = self.windows.get_mut(&id) else {
-            return;
+            return false;
         };
         if !window.dirty || window.frame_pending {
-            return;
+            return false;
         }
         let Some(physical) = window.physical_size() else {
-            return;
+            return false;
         };
         if window.target.is_none() {
             match self
@@ -1201,12 +1411,12 @@ impl<A: App> State<A> {
                     } else {
                         self.close(id);
                     }
-                    return;
+                    return false;
                 }
             }
         }
         let Some(target) = window.target.as_mut() else {
-            return;
+            return false;
         };
         self.gpu.resize(target, physical);
         apply_scale(window);
@@ -1225,17 +1435,25 @@ impl<A: App> State<A> {
         let surface = window.wl_surface().clone();
         surface.frame(&self.qh, surface.clone());
         let Some(target) = window.target.as_mut() else {
-            return;
+            return false;
         };
         match self.gpu.present(target, &window.scene, clear) {
             Presented::Yes => {
                 window.frame_pending = true;
+                window.frame_requested_at = Some(Instant::now());
                 window.dirty = false;
                 let (width, height) = target.size();
                 log::debug!("window {id} presented {width}x{height} at scale {scale}");
+                true
             }
-            Presented::Retry => self.retry = true,
-            Presented::No => window.dirty = false,
+            Presented::Retry => {
+                self.retry = true;
+                false
+            }
+            Presented::No => {
+                window.dirty = false;
+                false
+            }
         }
     }
 
@@ -1264,25 +1482,33 @@ impl<A: App> State<A> {
         let Some(text_input) = &mut self.seat.text_input else {
             return;
         };
-        let area = text_input
-            .focus
-            .and_then(|id| self.windows.get(&id))
-            .and_then(|window| window.ui.ime_area());
-        if area == text_input.area && area.is_some() == text_input.enabled {
+        let window = text_input.focus.and_then(|id| self.windows.get(&id));
+        let area = window.and_then(|w| w.ui.ime_area());
+        let multiline = window.is_some_and(|w| w.ui.ime_multiline());
+        if area == text_input.area
+            && area.is_some() == text_input.enabled
+            && multiline == text_input.multiline
+        {
             return;
         }
         let proxy = &text_input.proxy;
-        if area.is_some() != text_input.enabled {
+        let enabled_changed = area.is_some() != text_input.enabled;
+        if enabled_changed {
             text_input.enabled = area.is_some();
             if text_input.enabled {
                 proxy.enable();
-                proxy.set_content_type(
-                    zwp_text_input_v3::ContentHint::None,
-                    zwp_text_input_v3::ContentPurpose::Normal,
-                );
             } else {
                 proxy.disable();
             }
+        }
+        if text_input.enabled && (enabled_changed || multiline != text_input.multiline) {
+            let hint = if multiline {
+                zwp_text_input_v3::ContentHint::Multiline
+            } else {
+                zwp_text_input_v3::ContentHint::None
+            };
+            proxy.set_content_type(hint, zwp_text_input_v3::ContentPurpose::Normal);
+            text_input.multiline = multiline;
         }
         if let Some(area) = area {
             proxy.set_cursor_rectangle(
@@ -1532,10 +1758,12 @@ fn apply_scale<M>(window: &mut Window<M>) {
     window.applied = wanted;
 }
 
-/// Logs where named elements of `id` sit after a layout, for automation and debugging.
+/// Updates `window.named` immediately for `AppContext::bounds` and writes automation log lines
+/// once scroll/bounce animations have settled.
 fn log_named<M>(id: WindowId, window: &mut Window<M>) {
     let named = window.ui.named();
-    if named == window.named {
+    window.named.clone_from(&named);
+    if window.ui.is_animating() || named == window.logged_named {
         return;
     }
     log::debug!(target: "thornyui_app::automation", "window {id} layout");
@@ -1549,7 +1777,7 @@ fn log_named<M>(id: WindowId, window: &mut Window<M>) {
             bounds.height
         );
     }
-    window.named = named;
+    window.logged_named = named;
 }
 
 const fn layer_kind(layer: Layer) -> wlr_layer::Layer {

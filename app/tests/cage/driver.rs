@@ -4,8 +4,8 @@ use super::TIMEOUT;
 use std::{
     collections::HashMap,
     fs::File,
-    os::fd::AsFd,
-    path::Path,
+    os::{fd::AsFd, unix::net::UnixDatagram},
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 use wayland_client::{
@@ -43,12 +43,15 @@ pub(super) const KEY_TAB: u32 = 15;
 pub(super) const KEY_ENTER: u32 = 28;
 pub(super) const KEY_SPACE: u32 = 57;
 pub(super) const KEY_HOME: u32 = 102;
+pub(super) const KEY_UP: u32 = 103;
 pub(super) const KEY_LEFT: u32 = 105;
 pub(super) const KEY_END: u32 = 107;
+pub(super) const KEY_DOWN: u32 = 108;
 pub(super) const KEY_DELETE: u32 = 111;
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
 const SHIFT_MASK: u32 = 1;
+const CTRL_MASK: u32 = 4;
 const XKB_V1: u32 = 1;
 /// Sub-pixel steps per logical pixel in absolute pointer motion.
 const PRECISION: f64 = 10.0;
@@ -115,7 +118,9 @@ pub(super) struct Driver {
     keyboards: ZwpVirtualKeyboardManagerV1,
     keyboard: Option<ZwpVirtualKeyboardV1>,
     outputs: ZwlrOutputManagerV1,
-    keymap: std::path::PathBuf,
+    keymap: PathBuf,
+    touch_sock: PathBuf,
+    touch_dgram: UnixDatagram,
     time: u32,
     /// The interfaces of the compositor's globals.
     interfaces: Vec<String>,
@@ -144,6 +149,7 @@ impl Driver {
             .contents()
             .with_list(|list| list.iter().map(|global| global.interface.clone()).collect());
         let pointer = pointers.create_virtual_pointer(Some(&seat), &qh, ());
+        let touch_dgram = UnixDatagram::unbound().map_err(|e| e.to_string())?;
         let mut driver = Self {
             queue,
             state: State::default(),
@@ -153,6 +159,8 @@ impl Driver {
             keyboard: None,
             outputs,
             keymap: runtime_dir.join("keymap.xkb"),
+            touch_sock: runtime_dir.join("touch.sock"),
+            touch_dgram,
             time: 1,
             interfaces,
         };
@@ -241,16 +249,34 @@ impl Driver {
 
     /// Presses and releases `code`, holding Shift if asked.
     pub(super) fn tap(&mut self, code: u32, shift: bool) -> Result<(), String> {
+        self.tap_mods(code, shift, false)
+    }
+
+    /// Presses and releases `code`, holding Shift and/or Ctrl.
+    pub(super) fn tap_mods(&mut self, code: u32, shift: bool, ctrl: bool) -> Result<(), String> {
         let keyboard = self.keyboard.as_ref().ok_or("no keyboard attached")?;
-        if shift {
-            keyboard.modifiers(SHIFT_MASK, 0, 0, 0);
+        let mask = if shift { SHIFT_MASK } else { 0 } | if ctrl { CTRL_MASK } else { 0 };
+        if mask != 0 {
+            keyboard.modifiers(mask, 0, 0, 0);
         }
         keyboard.key(self.time, code, 1);
         keyboard.key(self.time + 1, code, 0);
-        if shift {
+        if mask != 0 {
             keyboard.modifiers(0, 0, 0, 0);
         }
         self.sync()
+    }
+
+    /// Presses and releases the key for `character` with Shift and/or Ctrl held.
+    pub(super) fn tap_char_mods(
+        &mut self,
+        character: char,
+        shift: bool,
+        ctrl: bool,
+    ) -> Result<(), String> {
+        let (code, needs_shift) =
+            key_for(character).ok_or_else(|| format!("cannot type {character:?}"))?;
+        self.tap_mods(code, shift || needs_shift, ctrl)
     }
 
     pub(super) fn type_text(&mut self, text: &str) -> Result<(), String> {
@@ -319,6 +345,117 @@ impl Driver {
     pub(super) fn right_click(&mut self) -> Result<(), String> {
         self.button_code(BTN_RIGHT, true)?;
         self.button_code(BTN_RIGHT, false)
+    }
+
+    /// Drags the pointer with the left button held from `from` to `to` in `steps` increments.
+    pub(super) fn drag(
+        &mut self,
+        from: (f64, f64),
+        to: (f64, f64),
+        steps: usize,
+    ) -> Result<(), String> {
+        let steps = steps.max(1);
+        self.move_to(from.0, from.1)?;
+        self.button(true)?;
+        for step in 1..=steps {
+            #[expect(clippy::cast_precision_loss, reason = "small step counts")]
+            let t = step as f64 / steps as f64;
+            self.move_to(from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t)?;
+        }
+        self.button(false)
+    }
+
+    /// Sends a mouse wheel detent (`steps` > 0 scrolls down / right).
+    pub(super) fn wheel(&mut self, axis: wl_pointer::Axis, steps: i32) -> Result<(), String> {
+        self.pointer.axis_source(wl_pointer::AxisSource::Wheel);
+        self.pointer
+            .axis_discrete(self.time, axis, f64::from(steps) * 15.0, steps);
+        self.pointer.frame();
+        self.sync()
+    }
+
+    /// Sends a sequence of smooth finger/trackpad pixel deltas, optionally ending with `axis_stop`.
+    pub(super) fn trackpad_scroll(
+        &mut self,
+        axis: wl_pointer::Axis,
+        deltas: &[f64],
+        stop: bool,
+    ) -> Result<(), String> {
+        for &delta in deltas {
+            self.pointer.axis_source(wl_pointer::AxisSource::Finger);
+            self.pointer.axis(self.time, axis, delta);
+            self.pointer.frame();
+            self.sync()?;
+            std::thread::sleep(Duration::from_millis(12));
+        }
+        if stop {
+            self.pointer.axis_source(wl_pointer::AxisSource::Finger);
+            self.pointer.axis_stop(self.time, axis);
+            self.pointer.frame();
+            self.sync()?;
+        }
+        Ok(())
+    }
+
+    fn send_touch(&self, message: &str) -> Result<(), String> {
+        self.touch_dgram
+            .send_to(message.as_bytes(), &self.touch_sock)
+            .map(drop)
+            .map_err(|e| format!("could not send virtual touch {message:?}: {e}"))
+    }
+
+    pub(super) fn touch_down(&mut self, id: i32, (x, y): (f64, f64)) -> Result<(), String> {
+        let (width, height) = self.layout_size()?;
+        let (nx, ny) = (x / width, y / height);
+        self.send_touch(&format!("D {id} {nx:.6} {ny:.6} {}", self.time))?;
+        self.send_touch("F")?;
+        self.sync()
+    }
+
+    pub(super) fn touch_motion(&mut self, id: i32, (x, y): (f64, f64)) -> Result<(), String> {
+        let (width, height) = self.layout_size()?;
+        let (nx, ny) = (x / width, y / height);
+        self.send_touch(&format!("M {id} {nx:.6} {ny:.6} {}", self.time))?;
+        self.send_touch("F")?;
+        self.sync()
+    }
+
+    pub(super) fn touch_up(&mut self, id: i32) -> Result<(), String> {
+        self.send_touch(&format!("U {id} {}", self.time))?;
+        self.send_touch("F")?;
+        self.sync()
+    }
+
+    pub(super) fn touch_tap(&mut self, pos: (f64, f64)) -> Result<(), String> {
+        self.touch_down(0, pos)?;
+        std::thread::sleep(Duration::from_millis(15));
+        self.touch_up(0)
+    }
+
+    pub(super) fn touch_drag(
+        &mut self,
+        id: i32,
+        from: (f64, f64),
+        to: (f64, f64),
+        steps: usize,
+        release: bool,
+    ) -> Result<(), String> {
+        let steps = steps.max(1);
+        self.touch_down(id, from)?;
+        for step in 1..=steps {
+            std::thread::sleep(Duration::from_millis(12));
+            #[expect(clippy::cast_precision_loss, reason = "small step counts")]
+            let t = step as f64 / steps as f64;
+            self.touch_motion(
+                id,
+                (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t),
+            )?;
+        }
+        if release {
+            std::thread::sleep(Duration::from_millis(8));
+            self.touch_up(id)?;
+        }
+        Ok(())
     }
 
     /// Applies a new scale and/or custom mode to the only output.

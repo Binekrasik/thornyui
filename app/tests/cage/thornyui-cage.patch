@@ -1,5 +1,5 @@
 diff --git a/cage.c b/cage.c
-index f4b661d..0dc1304 100644
+index f4b661d..274082c 100644
 --- a/cage.c
 +++ b/cage.c
 @@ -54,6 +54,7 @@
@@ -23,7 +23,15 @@ index f4b661d..0dc1304 100644
  	struct wlr_xdg_shell *xdg_shell = wlr_xdg_shell_create(server.wl_display, 5);
  	if (!xdg_shell) {
  		wlr_log(WLR_ERROR, "Unable to create the XDG shell interface");
-@@ -649,6 +656,7 @@ main(int argc, char *argv[])
+@@ -607,6 +614,7 @@ main(int argc, char *argv[])
+ 		ret = 1;
+ 		goto end;
+ 	}
++	layer_shell_start(&server);
+ 
+ 	if (setenv("WAYLAND_DISPLAY", socket, true) < 0) {
+ 		wlr_log_errno(WLR_ERROR, "Unable to set WAYLAND_DISPLAY. Clients may not be able to connect");
+@@ -649,6 +657,7 @@ main(int argc, char *argv[])
  	wl_list_remove(&server.xdg_toplevel_decoration.link);
  	wl_list_remove(&server.new_xdg_toplevel.link);
  	wl_list_remove(&server.new_xdg_popup.link);
@@ -31,12 +39,12 @@ index f4b661d..0dc1304 100644
  	wl_list_remove(&server.new_idle_inhibitor_v1.link);
  	wl_list_remove(&server.new_output.link);
  	wl_list_remove(&server.output_layout_change.link);
-diff --git a/layer_shell.c b/layer_shell.c
+diff --git a/patched/layer_shell.c b/layer_shell.c
 new file mode 100644
-index 0000000..55db06a
+index 0000000..ec9236c
 --- /dev/null
 +++ b/layer_shell.c
-@@ -0,0 +1,490 @@
+@@ -0,0 +1,610 @@
 +/*
 + * Cage: A Wayland kiosk.
 + *
@@ -58,8 +66,13 @@ index 0000000..55db06a
 +#include <stdio.h>
 +#include <stdlib.h>
 +#include <string.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++#include <unistd.h>
 +#include <wayland-server-core.h>
++#include <wlr/backend.h>
 +#include <wlr/interfaces/wlr_buffer.h>
++#include <wlr/interfaces/wlr_touch.h>
 +#include <wlr/types/wlr_buffer.h>
 +#include <wlr/types/wlr_layer_shell_v1.h>
 +#include <wlr/types/wlr_output_layout.h>
@@ -486,9 +499,68 @@ index 0000000..55db06a
 +		event->icon->name ? event->icon->name : "-", used ? buffers + 1 : "-");
 +}
 +
++static const struct wlr_touch_impl virtual_touch_impl = {
++	.name = "thornyui-virtual-touch",
++};
++
++static int
++handle_virtual_touch_readable(int fd, uint32_t mask, void *data)
++{
++	(void) mask;
++	struct cg_server *server = data;
++	char buf[256];
++	for (;;) {
++		ssize_t n = recv(fd, buf, sizeof(buf) - 1, MSG_DONTWAIT);
++		if (n <= 0) {
++			break;
++		}
++		buf[n] = '\0';
++		int32_t id = 0;
++		double x = 0.0, y = 0.0;
++		uint32_t time_ms = 0;
++		if (buf[0] == 'D' && sscanf(buf + 1, "%d %lf %lf %u", &id, &x, &y, &time_ms) == 4) {
++			struct wlr_touch_down_event ev = {
++				.touch = &server->virtual_touch,
++				.time_msec = time_ms,
++				.touch_id = id,
++				.x = x,
++				.y = y,
++			};
++			wl_signal_emit_mutable(&server->virtual_touch.events.down, &ev);
++		} else if (buf[0] == 'M' && sscanf(buf + 1, "%d %lf %lf %u", &id, &x, &y, &time_ms) == 4) {
++			struct wlr_touch_motion_event ev = {
++				.touch = &server->virtual_touch,
++				.time_msec = time_ms,
++				.touch_id = id,
++				.x = x,
++				.y = y,
++			};
++			wl_signal_emit_mutable(&server->virtual_touch.events.motion, &ev);
++		} else if (buf[0] == 'U' && sscanf(buf + 1, "%d %u", &id, &time_ms) == 2) {
++			struct wlr_touch_up_event ev = {
++				.touch = &server->virtual_touch,
++				.time_msec = time_ms,
++				.touch_id = id,
++			};
++			wl_signal_emit_mutable(&server->virtual_touch.events.up, &ev);
++		} else if (buf[0] == 'C' && sscanf(buf + 1, "%d %u", &id, &time_ms) == 2) {
++			struct wlr_touch_cancel_event ev = {
++				.touch = &server->virtual_touch,
++				.time_msec = time_ms,
++				.touch_id = id,
++			};
++			wl_signal_emit_mutable(&server->virtual_touch.events.cancel, &ev);
++		} else if (buf[0] == 'F') {
++			wl_signal_emit_mutable(&server->virtual_touch.events.frame, NULL);
++		}
++	}
++	return 0;
++}
++
 +bool
 +layer_shell_init(struct cg_server *server)
 +{
++	server->virtual_touch_fd = -1;
 +	wl_list_init(&server->layer_surfaces);
 +	for (int i = 0; i < 4; i++) {
 +		if (i == 2) {
@@ -522,17 +594,73 @@ index 0000000..55db06a
 +}
 +
 +void
++layer_shell_start(struct cg_server *server)
++{
++	const char *path = getenv("THORNYUI_CAGE_TOUCH_SOCK");
++	if (!path || !*path) {
++		return;
++	}
++	struct sockaddr_un addr = {0};
++	if (strlen(path) >= sizeof(addr.sun_path)) {
++		return;
++	}
++	int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
++	if (fd < 0) {
++		return;
++	}
++	addr.sun_family = AF_UNIX;
++	strcpy(addr.sun_path, path);
++	unlink(path);
++	if (bind(fd, (struct sockaddr *) &addr, sizeof(addr)) < 0) {
++		close(fd);
++		return;
++	}
++	struct wl_event_loop *loop = wl_display_get_event_loop(server->wl_display);
++	struct wl_event_source *source =
++		wl_event_loop_add_fd(loop, fd, WL_EVENT_READABLE, handle_virtual_touch_readable, server);
++	if (!source) {
++		close(fd);
++		unlink(path);
++		return;
++	}
++	wlr_touch_init(&server->virtual_touch, &virtual_touch_impl, "thornyui-virtual-touch");
++	server->virtual_touch_active = true;
++	server->virtual_touch_fd = fd;
++	server->virtual_touch_source = source;
++	server->virtual_touch_path = strdup(path);
++	wl_signal_emit_mutable(&server->backend->events.new_input, &server->virtual_touch.base);
++	fprintf(stderr, "thornyui-cage: virtual-touch ready\n");
++}
++
++void
 +layer_shell_finish(struct cg_server *server)
 +{
++	if (server->virtual_touch_source) {
++		wl_event_source_remove(server->virtual_touch_source);
++		server->virtual_touch_source = NULL;
++	}
++	if (server->virtual_touch_fd >= 0) {
++		close(server->virtual_touch_fd);
++		server->virtual_touch_fd = -1;
++	}
++	if (server->virtual_touch_path) {
++		unlink(server->virtual_touch_path);
++		free(server->virtual_touch_path);
++		server->virtual_touch_path = NULL;
++	}
++	if (server->virtual_touch_active) {
++		wlr_touch_finish(&server->virtual_touch);
++		server->virtual_touch_active = false;
++	}
 +	wl_list_remove(&server->new_layer_surface.link);
 +	wl_list_remove(&server->set_icon.link);
 +}
-diff --git a/layer_shell.h b/layer_shell.h
+diff --git a/patched/layer_shell.h b/layer_shell.h
 new file mode 100644
-index 0000000..e829ff0
+index 0000000..7d25f90
 --- /dev/null
 +++ b/layer_shell.h
-@@ -0,0 +1,20 @@
+@@ -0,0 +1,21 @@
 +#ifndef CG_LAYER_SHELL_H
 +#define CG_LAYER_SHELL_H
 +
@@ -542,6 +670,7 @@ index 0000000..e829ff0
 +#include "server.h"
 +
 +bool layer_shell_init(struct cg_server *server);
++void layer_shell_start(struct cg_server *server);
 +void layer_shell_finish(struct cg_server *server);
 +/* Positions every layer surface and recomputes the area views are maximized to. */
 +void layer_shell_arrange(struct cg_server *server);
@@ -577,7 +706,7 @@ index e2cfba1..aa7dfc2 100644
    'output.c',
    'seat.c',
    'view.c',
-diff --git a/protocol/wlr-layer-shell-unstable-v1.xml b/protocol/wlr-layer-shell-unstable-v1.xml
+diff --git a/patched/protocol/wlr-layer-shell-unstable-v1.xml b/protocol/wlr-layer-shell-unstable-v1.xml
 new file mode 100644
 index 0000000..e9f27e4
 --- /dev/null
@@ -991,7 +1120,7 @@ index 0000000..e9f27e4
 +  </interface>
 +</protocol>
 diff --git a/seat.c b/seat.c
-index 5f659a4..f76c5ce 100644
+index 5f659a4..cb976fe 100644
 --- a/seat.c
 +++ b/seat.c
 @@ -35,6 +35,7 @@
@@ -1038,6 +1167,35 @@ index 5f659a4..f76c5ce 100644
  			seat_set_focus(seat, view);
  		}
  	}
+@@ -507,11 +518,11 @@ handle_touch_down(struct wl_listener *listener, void *data)
+ 	wlr_cursor_absolute_to_layout_coords(seat->cursor, &event->touch->base, event->x, event->y, &lx, &ly);
+ 
+ 	double sx, sy;
+-	struct wlr_surface *surface;
+-	struct cg_view *view = desktop_view_at(seat->server, lx, ly, &surface, &sx, &sy);
++	struct wlr_surface *surface = NULL;
++	desktop_view_at(seat->server, lx, ly, &surface, &sx, &sy);
+ 
+ 	uint32_t serial = 0;
+-	if (view) {
++	if (surface) {
+ 		serial = wlr_seat_touch_notify_down(seat->seat, surface, event->time_msec, event->touch_id, sx, sy);
+ 	}
+ 
+@@ -558,10 +569,10 @@ handle_touch_motion(struct wl_listener *listener, void *data)
+ 	wlr_cursor_absolute_to_layout_coords(seat->cursor, &event->touch->base, event->x, event->y, &lx, &ly);
+ 
+ 	double sx, sy;
+-	struct wlr_surface *surface;
+-	struct cg_view *view = desktop_view_at(seat->server, lx, ly, &surface, &sx, &sy);
++	struct wlr_surface *surface = NULL;
++	desktop_view_at(seat->server, lx, ly, &surface, &sx, &sy);
+ 
+-	if (view) {
++	if (surface) {
+ 		wlr_seat_touch_point_focus(seat->seat, surface, event->time_msec, event->touch_id, sx, sy);
+ 		wlr_seat_touch_notify_motion(seat->seat, event->time_msec, event->touch_id, sx, sy);
+ 	} else {
 @@ -625,8 +636,8 @@ process_cursor_motion(struct cg_seat *seat, uint32_t time_msec, double dx, doubl
  	struct wlr_seat *wlr_seat = seat->seat;
  	struct wlr_surface *surface = NULL;
@@ -1061,19 +1219,20 @@ index 5f659a4..f76c5ce 100644
  #if CAGE_HAS_XWAYLAND
  	if (view->type == CAGE_XWAYLAND_VIEW) {
 diff --git a/server.h b/server.h
-index 27f212a..9fb6990 100644
+index 27f212a..9bd83cc 100644
 --- a/server.h
 +++ b/server.h
-@@ -8,6 +8,8 @@
+@@ -8,6 +8,9 @@
  #include <wlr/types/wlr_drm_lease_v1.h>
  #include <wlr/types/wlr_idle_inhibit_v1.h>
  #include <wlr/types/wlr_idle_notify_v1.h>
 +#include <wlr/types/wlr_layer_shell_v1.h>
++#include <wlr/types/wlr_touch.h>
 +#include <wlr/types/wlr_xdg_toplevel_icon_v1.h>
  #include <wlr/types/wlr_output_layout.h>
  #include <wlr/types/wlr_relative_pointer_v1.h>
  #include <wlr/types/wlr_xdg_decoration_v1.h>
-@@ -42,6 +44,16 @@ struct cg_server {
+@@ -42,6 +45,21 @@ struct cg_server {
  	struct wlr_scene_output_layout *scene_output_layout;
  
  	struct wlr_scene *scene;
@@ -1087,6 +1246,11 @@ index 27f212a..9fb6990 100644
 +	struct wlr_box usable_area;
 +	struct wlr_xdg_toplevel_icon_manager_v1 *icon_manager;
 +	struct wl_listener set_icon;
++	struct wlr_touch virtual_touch;
++	bool virtual_touch_active;
++	int virtual_touch_fd;
++	struct wl_event_source *virtual_touch_source;
++	char *virtual_touch_path;
  	/* Includes disabled outputs; depending on the output_mode
  	 * some outputs may be disabled. */
  	struct wl_list outputs; // cg_output::link

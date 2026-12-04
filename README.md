@@ -44,13 +44,22 @@ to `App::update`, and redraws with `Renderer` when something changes.
 thornyui-app = { path = "../thornyui/app" }
 ```
 
-The widgets are text, buttons, single-line text fields, and horizontal and
-vertical stacks with spacers. Tab and Shift+Tab move keyboard focus, Enter and
-Space press the focused button, and a click only counts when the button is
-released over the button it started on. Text fields edit by grapheme or, with
-Control, by word, and accept input method text.
+The widgets are single- and multi-line text labels (selection off by default,
+opt-in via `.selectable(true)`), buttons, single-line `text_input` and
+multi-line `text_area` boxes, `scroll_view`, `list_view`, `carousel`, and
+horizontal and vertical stacks with spacers. Tab and Shift+Tab move keyboard
+focus, Enter and Space press the focused button, and a click only counts when
+the button is released over the button it started on. Text fields support
+selection, Wayland clipboard copy/cut/paste, undo/redo, editing by grapheme or
+(with Control) by word, and input method text. Surfaces keep scrolling off by
+default and enable physics scrolling automatically only when content overflows,
+while `list_view` and `carousel` enable smooth kinetic scrolling and trackpad /
+touch overscroll bounce by default.
 
-`cargo run -p thornyui-app --example counter` opens a small example window.
+`cargo run -p thornyui-app --example counter` opens a small example window, and
+`cargo run -p thornyui-app --example text_and_scroll` showcases multi-line
+labels, input boxes, physics scrolling, overscroll bounce, scrollbars, and
+surface overflow behavior.
 
 ### Windows
 
@@ -136,7 +145,7 @@ backend and runs an app inside it. A second Wayland client then plays the
 user. It moves and clicks a virtual pointer, types on a virtual keyboard,
 changes the output's scale and mode, and reads and closes windows through the
 foreign toplevel protocol. The test checks the app's reports at each step, and
-checks pixels in screenshots when `grim` is installed. It runs four sessions:
+checks pixels in screenshots when `grim` is installed. It runs five sessions:
 
 - Compositor-drawn decorations: widgets, keyboard focus, text editing, scale 2
   and a new output mode.
@@ -150,9 +159,15 @@ checks pixels in screenshots when `grim` is installed. It runs four sessions:
 - Layer surfaces and icons: a panel that reserves space, moves to the other
   edge and grows, a menu that opens from the panel, a transparent overlay
   that takes the keyboard, and window icons that change.
+- Text and physics scrolling: non-selectable vs selectable multi-line labels,
+  Wayland clipboard copy/paste, `TextInput` and `TextArea` editing and
+  undo/redo, mouse wheel line scrolling, trackpad smooth pixel scrolling,
+  kinetic coasting and overscroll bounce, overlay scrollbar rendering and thumb
+  dragging, virtual `wl_touch` tap/drag/fling/overscroll, `Carousel`, and
+  surface overflow-only scrolling.
 
-Stock cage has no layer shell or window icons, so the last session needs the
-patched cage that `app/tests/cage/build.sh` builds into
+Stock cage has no layer shell, window icons, or virtual touch, so the last two
+sessions need the patched cage that `app/tests/cage/build.sh` builds into
 `target/thornyui-cage/cage`. The script downloads cage 0.3.1 and applies
 [`thornyui-cage.patch`](app/tests/cage/thornyui-cage.patch), which adds both
 protocols, sends title changes to other clients, and reports layer geometry,

@@ -97,6 +97,8 @@ impl Session {
             .env_remove("WAYLAND_SOCKET")
             .env_remove("DISPLAY")
             .env("XDG_RUNTIME_DIR", &runtime_dir)
+            .env("THORNYUI_CAGE_TOUCH_SOCK", runtime_dir.join("touch.sock"))
+            .env("THORNYUI_CURSOR_BLINK_MS", "500")
             .env("WLR_BACKENDS", "headless")
             .env("WLR_HEADLESS_OUTPUTS", "1")
             .env("WLR_RENDERER", &renderer)

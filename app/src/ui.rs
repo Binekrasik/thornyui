@@ -5,7 +5,11 @@
 //! [`Element::key`], so hover, press, focus and per-widget state such as a text caret survive the
 //! rebuild. State whose element disappears is dropped.
 use crate::{
-    event::{Cursor, Event, Input, Key, KeyEvent, Modifiers, PointerButton},
+    event::{
+        Cursor, Event, Input, Key, KeyEvent, Modifiers, PointerButton, PointerKind, ScrollEvent,
+        ScrollSource, ScrollUnit,
+    },
+    text_edit::CursorBlink,
     window::{WindowAction, WindowState},
 };
 use std::{
@@ -21,6 +25,27 @@ pub const MULTI_CLICK_INTERVAL: Duration = Duration::from_millis(500);
 
 /// How far apart, in logical pixels, two presses of a multiple click may be.
 pub const MULTI_CLICK_DISTANCE: f32 = 4.0;
+
+/// How far apart, in logical pixels, two touch taps of a multiple tap may be.
+const MULTI_CLICK_DISTANCE_TOUCH: f32 = 16.0;
+
+/// How far a touch finger must move before a press becomes a touch scroll drag.
+const TOUCH_SLOP: f32 = 8.0;
+
+/// How long a wheel scroll gesture stays latched to one scroller without new ticks.
+const SCROLL_LATCH_TIMEOUT: Duration = Duration::from_millis(300);
+
+/// How far the pointer may move before breaking a scroll latch.
+const SCROLL_LATCH_MOVE_LIMIT: f32 = 8.0;
+
+/// A clipboard operation requested by a widget.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClipboardRequest {
+    /// Place `text` on the system clipboard.
+    Copy(String),
+    /// Read the system clipboard and deliver it as [`Input::Paste`] for this widget.
+    Paste(WidgetId),
+}
 
 /// A width and height in logical pixels. Either may be infinite in a size proposal.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -167,6 +192,12 @@ pub trait Widget<M> {
         false
     }
 
+    /// Whether Tab navigation visits this widget. Defaults to [`Widget::focusable`]; selectable
+    /// static text overrides this to `false` so it takes click focus without becoming a Tab stop.
+    fn tab_stop(&self) -> bool {
+        self.focusable()
+    }
+
     /// Whether pressing this widget, when it is not [focusable](Widget::focusable), leaves
     /// keyboard focus where it is instead of clearing it. Title bars and window buttons do, so
     /// moving the window keeps the caret in the text field.
@@ -178,6 +209,41 @@ pub trait Widget<M> {
     /// focus.
     fn accepts_text(&self) -> bool {
         false
+    }
+
+    /// Whether the widget edits multi-line text, for input method content hints.
+    fn accepts_multiline_text(&self) -> bool {
+        false
+    }
+
+    /// Whether this widget clips its children to its own bounds.
+    fn clips_children(&self) -> bool {
+        false
+    }
+
+    /// Whether this widget is actively coasting a kinetic scroll fling, so a touch down stops
+    /// the fling instead of activating a child.
+    fn is_flinging(&self, state: Option<&dyn Any>) -> bool {
+        let _ = state;
+        false
+    }
+
+    /// Whether an overlay owned by this widget (such as a scrollbar) should intercept pointer
+    /// hit-testing at `(x, y)` before its children.
+    fn captures_pointer_at(&self, bounds: Bounds, x: f32, y: f32, state: Option<&dyn Any>) -> bool {
+        let _ = (bounds, x, y, state);
+        false
+    }
+
+    /// Next scheduled repaint instant for low-frequency timers such as text cursor blinking.
+    fn next_wake(
+        &self,
+        state: Option<&dyn Any>,
+        now: Instant,
+        blink: CursorBlink,
+    ) -> Option<Instant> {
+        let _ = (state, now, blink);
+        None
     }
 
     /// The pointer image over the widget.
@@ -198,7 +264,7 @@ pub struct Element<M> {
     key: Option<u64>,
     id: WidgetId,
     bounds: Bounds,
-    measured: Option<(Size, Size)>,
+    measured: [Option<(Size, Size)>; 2],
 }
 
 impl<M> Element<M> {
@@ -210,7 +276,7 @@ impl<M> Element<M> {
             key: None,
             id: WidgetId::default(),
             bounds: Bounds::default(),
-            measured: None,
+            measured: [None, None],
         }
     }
 
@@ -253,20 +319,27 @@ impl<M> Element<M> {
 
     /// The widget's size within `available`, cached until the next layout.
     pub fn measure(&mut self, cx: &mut LayoutCx<'_>, available: Size) -> Size {
-        if let Some((proposal, size)) = self.measured
-            && proposal == available
-        {
-            return size;
+        for (proposal, size) in self.measured.iter().flatten() {
+            if *proposal == available {
+                return *size;
+            }
         }
+        let saved = cx.id;
+        cx.id = self.id;
         let size = self.widget.measure(cx, available);
-        self.measured = Some((available, size));
+        cx.id = saved;
+        self.measured[1] = self.measured[0];
+        self.measured[0] = Some((available, size));
         size
     }
 
     /// Places the element at `bounds`.
     pub fn arrange(&mut self, cx: &mut LayoutCx<'_>, bounds: Bounds) {
         self.bounds = bounds;
+        let saved = cx.id;
+        cx.id = self.id;
         self.widget.arrange(cx, bounds);
+        cx.id = saved;
     }
 
     /// Paints the element and its children.
@@ -305,6 +378,8 @@ pub struct LayoutCx<'a> {
     text: &'a mut TextSystem,
     theme: &'a Theme,
     window: &'a WindowState,
+    states: &'a States,
+    id: WidgetId,
     scale: f32,
 }
 
@@ -328,12 +403,25 @@ impl<'a> LayoutCx<'a> {
     pub const fn window(&self) -> &'a WindowState {
         self.window
     }
+
+    /// The element's identity.
+    pub const fn id(&self) -> WidgetId {
+        self.id
+    }
+
+    /// The element's retained state, if it has stored any.
+    pub fn state<T: 'static>(&self) -> Option<&'a T> {
+        self.states
+            .get(&self.id)
+            .and_then(|state| state.as_ref().downcast_ref())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Interaction {
     hover: Option<WidgetId>,
     pressed: Option<WidgetId>,
+    press_inside: bool,
     focus: Option<WidgetId>,
     focus_visible: bool,
     window_focused: bool,
@@ -350,6 +438,8 @@ pub struct PaintCx<'a> {
     states: &'a States,
     id: WidgetId,
     bounds: Bounds,
+    now: Instant,
+    cursor_blink: CursorBlink,
 }
 
 impl<'a> PaintCx<'a> {
@@ -400,9 +490,9 @@ impl<'a> PaintCx<'a> {
         hover == Some(self.id) && pressed.is_none_or(|pressed| pressed == self.id)
     }
 
-    /// Whether the element holds a press and the pointer is still over it.
+    /// Whether the element holds a press and the pointer or finger is still over it.
     pub fn is_pressed(&self) -> bool {
-        self.interaction.pressed == Some(self.id) && self.interaction.hover == Some(self.id)
+        self.interaction.pressed == Some(self.id) && self.interaction.press_inside
     }
 
     /// Whether the element has keyboard focus in a focused window.
@@ -430,12 +520,27 @@ impl<'a> PaintCx<'a> {
             .get(&self.id)
             .and_then(|state| state.as_ref().downcast_ref())
     }
+
+    /// The frame timestamp used for timed paint state such as cursor blinking.
+    pub const fn now(&self) -> Instant {
+        self.now
+    }
+
+    /// The active text cursor blink cadence.
+    pub const fn cursor_blink(&self) -> CursorBlink {
+        self.cursor_blink
+    }
 }
 
 /// What event handling code may use, for the element receiving the event.
 pub struct EventCx<'a, M> {
     messages: &'a mut Vec<M>,
     actions: &'a mut Vec<WindowAction>,
+    clipboard: &'a mut Vec<ClipboardRequest>,
+    local_clipboard: &'a mut Option<String>,
+    ime_cursors: &'a mut HashMap<WidgetId, Bounds>,
+    arrange: &'a mut HashSet<WidgetId>,
+    animating: &'a mut HashSet<WidgetId>,
     text: &'a mut TextSystem,
     theme: &'a Theme,
     window: &'a WindowState,
@@ -445,6 +550,10 @@ pub struct EventCx<'a, M> {
     bounds: Bounds,
     modifiers: Modifiers,
     has_focus: bool,
+    pointer_kind: PointerKind,
+    now: Instant,
+    scale: f32,
+    reduce_motion: bool,
 }
 
 impl<'a, M> EventCx<'a, M> {
@@ -459,10 +568,44 @@ impl<'a, M> EventCx<'a, M> {
         *self.repaint = true;
     }
 
+    /// Asks for this widget to be arranged again at its existing bounds without re-measuring
+    /// cached descendants, and repainted.
+    pub fn request_arrange(&mut self) {
+        self.arrange.insert(self.id);
+        *self.repaint = true;
+    }
+
+    /// Asks to receive an [`Event::AnimationFrame`] on the next display frame.
+    pub fn request_animation_frame(&mut self) {
+        self.animating.insert(self.id);
+    }
+
     /// Asks the window system to act on the window, for example to start moving it while the
     /// pointer button that pressed this widget is held.
     pub fn window_action(&mut self, action: WindowAction) {
         self.actions.push(action);
+    }
+
+    /// Places `text` on the clipboard.
+    pub fn copy(&mut self, text: String) {
+        *self.local_clipboard = Some(text.clone());
+        self.clipboard.push(ClipboardRequest::Copy(text));
+    }
+
+    /// Asks the runtime to read clipboard text and deliver it via [`Event::Paste`].
+    pub fn request_paste(&mut self) {
+        self.clipboard.push(ClipboardRequest::Paste(self.id));
+    }
+
+    /// Sets the caret rectangle relative to this widget's top-left corner, for input method
+    /// candidate window placement.
+    pub fn set_ime_cursor(&mut self, local_bounds: Bounds) {
+        self.ime_cursors.insert(self.id, local_bounds);
+    }
+
+    /// Clears any custom input method caret rectangle for this widget.
+    pub fn clear_ime_cursor(&mut self) {
+        self.ime_cursors.remove(&self.id);
     }
 
     /// The window's state.
@@ -488,6 +631,26 @@ impl<'a, M> EventCx<'a, M> {
     /// Whether the element has keyboard focus.
     pub const fn has_focus(&self) -> bool {
         self.has_focus
+    }
+
+    /// Whether the current pointer event came from a mouse or a touchscreen.
+    pub const fn pointer_kind(&self) -> PointerKind {
+        self.pointer_kind
+    }
+
+    /// The timestamp of this event.
+    pub const fn now(&self) -> Instant {
+        self.now
+    }
+
+    /// Physical pixels per logical pixel.
+    pub const fn scale(&self) -> f32 {
+        self.scale
+    }
+
+    /// Whether animations should settle immediately.
+    pub const fn reduce_motion(&self) -> bool {
+        self.reduce_motion
     }
 
     /// Fonts, for measuring text.
@@ -542,6 +705,25 @@ struct Click {
     count: u32,
 }
 
+/// A latched scroll target that keeps owning a gesture until it ends or times out.
+#[derive(Clone, Copy, Debug)]
+struct ScrollLatch {
+    target: WidgetId,
+    source: ScrollSource,
+    last_at: Instant,
+    pointer: (f32, f32),
+}
+
+/// Active primary touch gesture state.
+#[derive(Clone, Debug)]
+struct TouchGesture {
+    id: i32,
+    start: (f32, f32),
+    last: (f32, f32),
+    path: Vec<WidgetId>,
+    scroller: Option<WidgetId>,
+}
+
 /// One window's retained widget tree, interaction state and pending messages.
 pub struct Ui<M> {
     root: Option<Element<M>>,
@@ -554,12 +736,23 @@ pub struct Ui<M> {
     pointer: Option<(f32, f32)>,
     press_button: Option<PointerButton>,
     last_click: Option<Click>,
+    scroll_latch: Option<ScrollLatch>,
+    touch: Option<TouchGesture>,
     modifiers: Modifiers,
     states: States,
+    ime_cursors: HashMap<WidgetId, Bounds>,
     messages: Vec<M>,
     actions: Vec<WindowAction>,
+    clipboard_requests: Vec<ClipboardRequest>,
+    local_clipboard: Option<String>,
+    needs_arrange: HashSet<WidgetId>,
+    animating: HashSet<WidgetId>,
     needs_layout: bool,
     needs_paint: bool,
+    reduce_motion: bool,
+    cursor_blink: CursorBlink,
+    last_now: Instant,
+    scheduled_wake: Option<Instant>,
 }
 
 impl<M> Ui<M> {
@@ -576,12 +769,78 @@ impl<M> Ui<M> {
             pointer: None,
             press_button: None,
             last_click: None,
+            scroll_latch: None,
+            touch: None,
             modifiers: Modifiers::default(),
             states: States::new(),
+            ime_cursors: HashMap::new(),
             messages: Vec::new(),
             actions: Vec::new(),
+            clipboard_requests: Vec::new(),
+            local_clipboard: None,
+            needs_arrange: HashSet::new(),
+            animating: HashSet::new(),
             needs_layout: true,
             needs_paint: true,
+            reduce_motion: false,
+            cursor_blink: CursorBlink::default(),
+            last_now: Instant::now(),
+            scheduled_wake: None,
+        }
+    }
+
+    /// Configures whether scroll and bounce animations settle immediately.
+    pub const fn set_reduce_motion(&mut self, reduce: bool) {
+        self.reduce_motion = reduce;
+    }
+
+    /// Configures the text cursor blink cadence and idle timeout.
+    pub fn set_cursor_blink(&mut self, blink: CursorBlink) {
+        if self.cursor_blink != blink {
+            self.cursor_blink = blink;
+            self.scheduled_wake = self.next_wake_at(self.last_now);
+            self.needs_paint = true;
+        }
+    }
+
+    /// The configured text cursor blink cadence.
+    pub const fn cursor_blink(&self) -> CursorBlink {
+        self.cursor_blink
+    }
+
+    /// Whether any widget has requested an animation frame.
+    pub fn is_animating(&self) -> bool {
+        !self.animating.is_empty()
+    }
+
+    /// Next low-frequency repaint deadline (such as the next text cursor blink flip).
+    pub fn next_wake_at(&self, now: Instant) -> Option<Instant> {
+        if !self.interaction.window_focused {
+            return None;
+        }
+        let id = self.interaction.focus?;
+        let element = self.find(id)?;
+        element.widget.next_wake(
+            self.states.get(&id).map(Box::as_ref),
+            now,
+            self.cursor_blink,
+        )
+    }
+
+    /// Advances scheduled low-frequency timers (such as cursor blinking) to `now`.
+    ///
+    /// Returns `true` when a repaint is needed.
+    pub fn tick_wake_at(&mut self, now: Instant) -> bool {
+        self.last_now = now;
+        if self.scheduled_wake.is_some_and(|at| now >= at) {
+            self.needs_paint = true;
+            self.scheduled_wake = self.next_wake_at(now);
+            true
+        } else {
+            if self.scheduled_wake.is_none() {
+                self.scheduled_wake = self.next_wake_at(now);
+            }
+            false
         }
     }
 
@@ -645,11 +904,21 @@ impl<M> Ui<M> {
         let mut focusable = HashSet::new();
         mount(&mut root, 0, 0, &mut seen, &mut focusable);
         self.states.retain(|id, _| seen.contains(id));
+        self.ime_cursors.retain(|id, _| seen.contains(id));
+        self.needs_arrange.retain(|id| seen.contains(id));
+        self.animating.retain(|id| seen.contains(id));
+        if self
+            .scroll_latch
+            .is_some_and(|latch| !seen.contains(&latch.target))
+        {
+            self.scroll_latch = None;
+        }
         let interaction = &mut self.interaction;
         interaction.hover = interaction.hover.filter(|id| seen.contains(id));
         interaction.pressed = interaction.pressed.filter(|id| seen.contains(id));
         interaction.focus = interaction.focus.filter(|id| focusable.contains(id));
         if interaction.pressed.is_none() {
+            interaction.press_inside = false;
             self.press_button = None;
         }
         self.root = Some(root);
@@ -657,41 +926,103 @@ impl<M> Ui<M> {
     }
 
     /// Whether the window should be painted again.
-    pub const fn needs_paint(&self) -> bool {
-        self.needs_paint || self.needs_layout
+    pub fn needs_paint(&self) -> bool {
+        self.needs_paint || self.needs_layout || !self.needs_arrange.is_empty()
     }
 
     /// Lays the tree out to the window's size if anything changed since the last layout.
     pub fn layout(&mut self, text: &mut TextSystem) {
-        if !self.needs_layout {
+        if self.needs_layout {
+            self.needs_layout = false;
+            self.needs_arrange.clear();
+            self.needs_paint = true;
+            let Some(root) = self.root.as_mut() else {
+                return;
+            };
+            forget_measurements(root);
+            let mut cx = LayoutCx {
+                text,
+                theme: &self.theme,
+                window: &self.window,
+                states: &self.states,
+                id: root.id,
+                scale: self.scale,
+            };
+            root.measure(&mut cx, self.size);
+            root.arrange(
+                &mut cx,
+                Bounds::new(0.0, 0.0, self.size.width, self.size.height),
+            );
+            self.refresh_hover();
             return;
         }
-        self.needs_layout = false;
-        self.needs_paint = true;
-        let Some(root) = self.root.as_mut() else {
-            return;
-        };
-        forget_measurements(root);
-        let mut cx = LayoutCx {
-            text,
-            theme: &self.theme,
-            window: &self.window,
-            scale: self.scale,
-        };
-        root.measure(&mut cx, self.size);
-        root.arrange(
-            &mut cx,
-            Bounds::new(0.0, 0.0, self.size.width, self.size.height),
-        );
-        if let Some((x, y)) = self.pointer {
-            self.interaction.hover = hit(root, x, y);
+        if !self.needs_arrange.is_empty() {
+            let ids: Vec<WidgetId> = self.needs_arrange.drain().collect();
+            self.needs_paint = true;
+            if let Some(root) = self.root.as_mut() {
+                let mut cx = LayoutCx {
+                    text,
+                    theme: &self.theme,
+                    window: &self.window,
+                    states: &self.states,
+                    id: root.id,
+                    scale: self.scale,
+                };
+                for id in ids {
+                    if let Some(element) = find_mut(root, id) {
+                        let bounds = element.bounds;
+                        element.arrange(&mut cx, bounds);
+                    }
+                }
+            }
+            self.refresh_hover();
         }
+    }
+
+    fn refresh_hover(&mut self) {
+        if self.touch.is_some() {
+            return;
+        }
+        if let (Some(root), Some((x, y))) = (&self.root, self.pointer) {
+            let target = hit(root, x, y, &self.states);
+            if target != self.interaction.hover {
+                self.interaction.hover = target;
+                self.needs_paint = true;
+            }
+            if let Some(pressed) = self.interaction.pressed {
+                self.interaction.press_inside = self.interaction.hover == Some(pressed);
+            }
+        }
+    }
+
+    /// Advances active widget animations to `now` and runs any resulting re-arrangement.
+    ///
+    /// Returns whether any widget requested a paint or arrangement.
+    pub fn animate_at(&mut self, now: Instant, text: &mut TextSystem) -> bool {
+        self.last_now = now;
+        if self.animating.is_empty() {
+            return false;
+        }
+        self.layout(text);
+        let ids: Vec<WidgetId> = self.animating.drain().collect();
+        for id in ids {
+            self.dispatch_at(
+                id,
+                &Event::AnimationFrame { now },
+                now,
+                PointerKind::Mouse,
+                text,
+            );
+        }
+        self.layout(text);
+        self.needs_paint
     }
 
     /// Paints the tree into `scene`, laying it out first if needed.
     pub fn paint(&mut self, scene: &mut Scene, text: &mut TextSystem) {
         self.layout(text);
         self.needs_paint = false;
+        self.scheduled_wake = self.next_wake_at(self.last_now);
         let Some(root) = self.root.as_ref() else {
             return;
         };
@@ -705,6 +1036,8 @@ impl<M> Ui<M> {
             states: &self.states,
             id: root.id,
             bounds: root.bounds,
+            now: self.last_now,
+            cursor_blink: self.cursor_blink,
         };
         root.paint(&mut cx);
     }
@@ -718,32 +1051,35 @@ impl<M> Ui<M> {
     }
 
     /// [`Ui::input`] for input that happened at `now`, which decides whether presses count as
-    /// double clicks.
+    /// double clicks and drives scroll physics timestamps.
     pub fn input_at(
         &mut self,
         input: Input,
         now: Instant,
         text: &mut TextSystem,
     ) -> Option<Unhandled> {
+        self.last_now = now;
         self.layout(text);
+        let unhandled = self.route_input(input, now, text);
+        self.scheduled_wake = self.next_wake_at(now);
+        unhandled
+    }
+
+    fn route_input(
+        &mut self,
+        input: Input,
+        now: Instant,
+        text: &mut TextSystem,
+    ) -> Option<Unhandled> {
         match input {
-            Input::PointerMoved { x, y } => {
-                self.pointer = Some((x, y));
-                let target = self.hit(x, y);
-                if target != self.interaction.hover {
-                    self.interaction.hover = target;
-                    self.needs_paint = true;
-                }
-                if let Some(target) = self.interaction.pressed.or(target) {
-                    self.dispatch(target, &Event::PointerMoved { x, y }, text);
-                }
-            }
+            Input::PointerMoved { x, y } => self.pointer_moved(x, y, now, text),
             Input::PointerLeft => {
                 self.pointer = None;
+                self.scroll_latch = None;
                 if self.interaction.hover.take().is_some() {
                     self.needs_paint = true;
                 }
-                self.cancel_press(text);
+                self.cancel_press(now, text);
             }
             Input::PointerButton {
                 button,
@@ -752,11 +1088,36 @@ impl<M> Ui<M> {
             Input::PointerButton {
                 button,
                 pressed: false,
-            } => self.release(button, text),
-            Input::Key(event) => return self.key(event, text),
+            } => self.release(button, now, text),
+            Input::Scroll {
+                delta_x,
+                delta_y,
+                unit,
+                source,
+                stop_x,
+                stop_y,
+                time_ms,
+            } => self.scroll(
+                delta_x, delta_y, unit, source, stop_x, stop_y, time_ms, now, text,
+            ),
+            Input::TouchDown { id, x, y, time_ms } => {
+                self.touch_down(id, x, y, time_ms, now, text);
+            }
+            Input::TouchMotion { id, x, y, time_ms } => {
+                self.touch_motion(id, x, y, time_ms, now, text);
+            }
+            Input::TouchUp { id, time_ms } => self.touch_up(id, time_ms, now, text),
+            Input::TouchCancel => self.touch_cancel(now, text),
+            Input::Key(event) => return self.key(event, now, text),
             Input::Commit(committed) => {
                 let handled = self.interaction.focus.is_some_and(|focus| {
-                    self.dispatch(focus, &Event::Text(committed.clone()), text) == Status::Handled
+                    self.dispatch_at(
+                        focus,
+                        &Event::Text(committed.clone()),
+                        now,
+                        PointerKind::Mouse,
+                        text,
+                    ) == Status::Handled
                 });
                 if !handled {
                     return Some(Unhandled::Text(committed));
@@ -764,16 +1125,39 @@ impl<M> Ui<M> {
             }
             Input::Preedit(preedit) => {
                 if let Some(focus) = self.interaction.focus {
-                    self.dispatch(focus, &Event::Preedit(preedit), text);
+                    self.dispatch_at(
+                        focus,
+                        &Event::Preedit(preedit),
+                        now,
+                        PointerKind::Mouse,
+                        text,
+                    );
+                }
+            }
+            Input::Paste {
+                target,
+                text: pasted,
+            } => {
+                let focus = self.interaction.focus;
+                if let Some(id) = focus
+                    && target.is_none_or(|wanted| wanted == id)
+                {
+                    self.dispatch_at(id, &Event::Paste(pasted), now, PointerKind::Mouse, text);
                 }
             }
             Input::WindowFocused(focused) => {
                 self.interaction.window_focused = focused;
                 self.window.focused = focused;
                 self.needs_paint = true;
-                if !focused {
+                if focused {
+                    if let Some(focus) = self.interaction.focus {
+                        self.dispatch_at(focus, &Event::FocusGained, now, PointerKind::Mouse, text);
+                    }
+                } else {
                     self.modifiers = Modifiers::default();
-                    self.cancel_press(text);
+                    self.scroll_latch = None;
+                    self.touch_cancel(now, text);
+                    self.cancel_press(now, text);
                 }
             }
             Input::Modifiers(modifiers) => self.modifiers = modifiers,
@@ -781,10 +1165,270 @@ impl<M> Ui<M> {
         None
     }
 
+    fn pointer_moved(&mut self, x: f32, y: f32, now: Instant, text: &mut TextSystem) {
+        self.pointer = Some((x, y));
+        if let Some(latch) = self.scroll_latch
+            && (x - latch.pointer.0).hypot(y - latch.pointer.1) > SCROLL_LATCH_MOVE_LIMIT
+        {
+            self.scroll_latch = None;
+        }
+        let target = self.hit(x, y);
+        if target != self.interaction.hover {
+            self.interaction.hover = target;
+            self.needs_paint = true;
+        }
+        if let Some(pressed) = self.interaction.pressed {
+            self.interaction.press_inside = target == Some(pressed);
+        }
+        if let Some(target) = self.interaction.pressed.or(target) {
+            self.dispatch_at(
+                target,
+                &Event::PointerMoved { x, y },
+                now,
+                PointerKind::Mouse,
+                text,
+            );
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "scroll event parameters from Input::Scroll"
+    )]
+    fn scroll(
+        &mut self,
+        delta_x: f32,
+        delta_y: f32,
+        unit: ScrollUnit,
+        source: ScrollSource,
+        stop_x: bool,
+        stop_y: bool,
+        time_ms: u32,
+        now: Instant,
+        text: &mut TextSystem,
+    ) {
+        let (x, y) = self.pointer.unwrap_or((0.0, 0.0));
+        let event = ScrollEvent {
+            x,
+            y,
+            delta_x,
+            delta_y,
+            unit,
+            source,
+            stop_x,
+            stop_y,
+            time_ms,
+        };
+        let latched = self.scroll_latch.filter(|latch| {
+            let valid_time = latch.source == ScrollSource::Finger
+                || now.saturating_duration_since(latch.last_at) <= SCROLL_LATCH_TIMEOUT;
+            let same_source = latch.source == source;
+            let valid_pos =
+                (x - latch.pointer.0).hypot(y - latch.pointer.1) <= SCROLL_LATCH_MOVE_LIMIT;
+            valid_time && same_source && valid_pos && self.find(latch.target).is_some()
+        });
+        if let Some(mut latch) = latched {
+            self.dispatch_at(
+                latch.target,
+                &Event::Scroll(event),
+                now,
+                PointerKind::Mouse,
+                text,
+            );
+            let ended = source == ScrollSource::Finger && (stop_x || stop_y);
+            if ended {
+                self.scroll_latch = None;
+            } else {
+                latch.last_at = now;
+                self.scroll_latch = Some(latch);
+            }
+            return;
+        }
+        self.scroll_latch = None;
+        let path = self.hit_path(x, y);
+        for id in path.into_iter().rev() {
+            if self.dispatch_at(id, &Event::Scroll(event), now, PointerKind::Mouse, text)
+                == Status::Handled
+            {
+                let ended = source == ScrollSource::Finger && (stop_x || stop_y);
+                if !ended {
+                    self.scroll_latch = Some(ScrollLatch {
+                        target: id,
+                        source,
+                        last_at: now,
+                        pointer: (x, y),
+                    });
+                }
+                break;
+            }
+        }
+    }
+
+    fn touch_down(
+        &mut self,
+        id: i32,
+        x: f32,
+        y: f32,
+        time_ms: u32,
+        now: Instant,
+        text: &mut TextSystem,
+    ) {
+        if self.touch.is_some() {
+            return;
+        }
+        let path = self.hit_path(x, y);
+        // If a scrollable ancestor on the path is actively flinging, catch the fling and swallow
+        // the tap so it never accidentally activates a button.
+        for &widget_id in path.iter().rev() {
+            let flinging = self.find(widget_id).is_some_and(|el| {
+                el.widget
+                    .is_flinging(self.states.get(&widget_id).map(Box::as_ref))
+            });
+            if flinging {
+                let start = Event::TouchScrollStart {
+                    x,
+                    y,
+                    dx: 0.0,
+                    dy: 0.0,
+                    time_ms,
+                };
+                self.dispatch_at(widget_id, &start, now, PointerKind::Touch, text);
+                self.touch = Some(TouchGesture {
+                    id,
+                    start: (x, y),
+                    last: (x, y),
+                    path,
+                    scroller: Some(widget_id),
+                });
+                return;
+            }
+        }
+        self.touch = Some(TouchGesture {
+            id,
+            start: (x, y),
+            last: (x, y),
+            path,
+            scroller: None,
+        });
+        self.press_at(x, y, PointerButton::Left, PointerKind::Touch, now, text);
+    }
+
+    fn touch_motion(
+        &mut self,
+        id: i32,
+        x: f32,
+        y: f32,
+        time_ms: u32,
+        now: Instant,
+        text: &mut TextSystem,
+    ) {
+        let Some(gesture) = self.touch.as_mut().filter(|g| g.id == id) else {
+            return;
+        };
+        let (prev_x, prev_y) = gesture.last;
+        let (start_x, start_y) = gesture.start;
+        gesture.last = (x, y);
+        if let Some(scroller) = gesture.scroller {
+            let event = Event::TouchScrollMove {
+                x,
+                y,
+                dx: x - prev_x,
+                dy: y - prev_y,
+                time_ms,
+            };
+            self.dispatch_at(scroller, &event, now, PointerKind::Touch, text);
+            return;
+        }
+        if (x - start_x).hypot(y - start_y) >= TOUCH_SLOP {
+            let path = gesture.path.clone();
+            let start_event = Event::TouchScrollStart {
+                x,
+                y,
+                dx: x - start_x,
+                dy: y - start_y,
+                time_ms,
+            };
+            for widget_id in path.into_iter().rev() {
+                if self.dispatch_at(widget_id, &start_event, now, PointerKind::Touch, text)
+                    == Status::Handled
+                {
+                    if let Some(gesture) = self.touch.as_mut() {
+                        gesture.scroller = Some(widget_id);
+                    }
+                    self.cancel_press(now, text);
+                    return;
+                }
+            }
+        }
+        if let Some(pressed) = self.interaction.pressed {
+            let inside = self
+                .find(pressed)
+                .is_some_and(|el| el.bounds.contains(x, y));
+            if inside != self.interaction.press_inside {
+                self.interaction.press_inside = inside;
+                self.needs_paint = true;
+            }
+            self.dispatch_at(
+                pressed,
+                &Event::PointerMoved { x, y },
+                now,
+                PointerKind::Touch,
+                text,
+            );
+        }
+    }
+
+    fn touch_up(&mut self, id: i32, time_ms: u32, now: Instant, text: &mut TextSystem) {
+        let Some(gesture) = self.touch.take_if(|g| g.id == id) else {
+            return;
+        };
+        if let Some(scroller) = gesture.scroller {
+            self.dispatch_at(
+                scroller,
+                &Event::TouchScrollEnd { time_ms },
+                now,
+                PointerKind::Touch,
+                text,
+            );
+            return;
+        }
+        let (x, y) = gesture.last;
+        self.release_at(x, y, PointerButton::Left, PointerKind::Touch, now, text);
+    }
+
+    fn touch_cancel(&mut self, now: Instant, text: &mut TextSystem) {
+        let Some(gesture) = self.touch.take() else {
+            return;
+        };
+        if let Some(scroller) = gesture.scroller {
+            self.dispatch_at(
+                scroller,
+                &Event::TouchScrollCancel,
+                now,
+                PointerKind::Touch,
+                text,
+            );
+        } else {
+            self.cancel_press(now, text);
+        }
+    }
+
     fn press(&mut self, button: PointerButton, now: Instant, text: &mut TextSystem) {
         let Some((x, y)) = self.pointer else {
             return;
         };
+        self.press_at(x, y, button, PointerKind::Mouse, now, text);
+    }
+
+    fn press_at(
+        &mut self,
+        x: f32,
+        y: f32,
+        button: PointerButton,
+        kind: PointerKind,
+        now: Instant,
+        text: &mut TextSystem,
+    ) {
         if self.interaction.pressed.is_some() {
             return;
         }
@@ -797,18 +1441,22 @@ impl<M> Ui<M> {
         if !retains {
             let focus = target.filter(|id| self.is_focusable(*id));
             self.interaction.focus_visible = false;
-            self.set_focus(focus, text);
+            self.set_focus(focus, now, text);
         }
         let Some(target) = target else {
             self.last_click = None;
             return;
+        };
+        let max_dist = match kind {
+            PointerKind::Mouse => MULTI_CLICK_DISTANCE,
+            PointerKind::Touch => MULTI_CLICK_DISTANCE_TOUCH,
         };
         let clicks = match self.last_click {
             Some(last)
                 if last.target == target
                     && last.button == button
                     && now.saturating_duration_since(last.at) <= MULTI_CLICK_INTERVAL
-                    && (x - last.x).hypot(y - last.y) <= MULTI_CLICK_DISTANCE =>
+                    && (x - last.x).hypot(y - last.y) <= max_dist =>
             {
                 last.count.saturating_add(1)
             }
@@ -823,6 +1471,7 @@ impl<M> Ui<M> {
             count: clicks,
         });
         self.interaction.pressed = Some(target);
+        self.interaction.press_inside = true;
         self.press_button = Some(button);
         self.needs_paint = true;
         let event = Event::PointerPressed {
@@ -831,58 +1480,101 @@ impl<M> Ui<M> {
             button,
             clicks,
         };
-        self.dispatch(target, &event, text);
+        self.dispatch_at(target, &event, now, kind, text);
     }
 
-    fn release(&mut self, button: PointerButton, text: &mut TextSystem) {
+    fn release(&mut self, button: PointerButton, now: Instant, text: &mut TextSystem) {
+        let (x, y) = self.pointer.unwrap_or((f32::NAN, f32::NAN));
+        self.release_at(x, y, button, PointerKind::Mouse, now, text);
+    }
+
+    fn release_at(
+        &mut self,
+        x: f32,
+        y: f32,
+        button: PointerButton,
+        kind: PointerKind,
+        now: Instant,
+        text: &mut TextSystem,
+    ) {
         if self.press_button != Some(button) {
             return;
         }
         self.press_button = None;
+        self.interaction.press_inside = false;
         if let Some(pressed) = self.interaction.pressed.take() {
             self.needs_paint = true;
-            let (x, y) = self.pointer.unwrap_or((f32::NAN, f32::NAN));
-            self.dispatch(pressed, &Event::PointerReleased { x, y, button }, text);
+            self.dispatch_at(
+                pressed,
+                &Event::PointerReleased { x, y, button },
+                now,
+                kind,
+                text,
+            );
         }
     }
 
-    fn cancel_press(&mut self, text: &mut TextSystem) {
+    fn cancel_press(&mut self, now: Instant, text: &mut TextSystem) {
         self.press_button = None;
+        self.interaction.press_inside = false;
         if let Some(pressed) = self.interaction.pressed.take() {
             self.needs_paint = true;
-            self.dispatch(pressed, &Event::PointerCancelled, text);
+            self.dispatch_at(
+                pressed,
+                &Event::PointerCancelled,
+                now,
+                PointerKind::Mouse,
+                text,
+            );
         }
     }
 
-    fn key(&mut self, event: KeyEvent, text: &mut TextSystem) -> Option<Unhandled> {
+    fn key(&mut self, event: KeyEvent, now: Instant, text: &mut TextSystem) -> Option<Unhandled> {
         self.modifiers = event.modifiers;
         let focus = self.interaction.focus;
         if !event.pressed {
             if let Some(focus) = focus {
-                self.dispatch(focus, &Event::Key(event), text);
+                self.dispatch_at(focus, &Event::Key(event), now, PointerKind::Mouse, text);
             }
             return None;
         }
         if let Some(focus) = focus {
-            if self.dispatch(focus, &Event::Key(event.clone()), text) == Status::Handled {
+            if self.dispatch_at(
+                focus,
+                &Event::Key(event.clone()),
+                now,
+                PointerKind::Mouse,
+                text,
+            ) == Status::Handled
+            {
                 return None;
             }
             if let Some(typed) = event.typed_text()
-                && self.dispatch(focus, &Event::Text(typed.to_owned()), text) == Status::Handled
+                && self.dispatch_at(
+                    focus,
+                    &Event::Text(typed.to_owned()),
+                    now,
+                    PointerKind::Mouse,
+                    text,
+                ) == Status::Handled
             {
                 return None;
             }
         }
         if event.key == Key::Tab && !event.modifiers.command() {
-            self.move_focus(!event.modifiers.shift, text);
+            self.move_focus_at(!event.modifiers.shift, now, text);
             return None;
         }
         Some(Unhandled::Key(event))
     }
 
-    /// Moves keyboard focus to the next focusable element in tree order, or the previous one
+    /// Moves keyboard focus to the next tab-stop element in tree order, or the previous one
     /// when `forward` is false, wrapping around.
     pub fn move_focus(&mut self, forward: bool, text: &mut TextSystem) {
+        self.move_focus_at(forward, Instant::now(), text);
+    }
+
+    fn move_focus_at(&mut self, forward: bool, now: Instant, text: &mut TextSystem) {
         let mut order = Vec::new();
         if let Some(root) = &self.root {
             focus_order(root, &mut order);
@@ -903,10 +1595,10 @@ impl<M> Ui<M> {
         };
         self.interaction.focus_visible = true;
         self.needs_paint = true;
-        self.set_focus(Some(order[next]), text);
+        self.set_focus(Some(order[next]), now, text);
     }
 
-    fn set_focus(&mut self, focus: Option<WidgetId>, text: &mut TextSystem) {
+    fn set_focus(&mut self, focus: Option<WidgetId>, now: Instant, text: &mut TextSystem) {
         let previous = self.interaction.focus;
         if previous == focus {
             return;
@@ -914,14 +1606,21 @@ impl<M> Ui<M> {
         self.interaction.focus = focus;
         self.needs_paint = true;
         if let Some(previous) = previous {
-            self.dispatch(previous, &Event::FocusLost, text);
+            self.dispatch_at(previous, &Event::FocusLost, now, PointerKind::Mouse, text);
         }
         if let Some(focus) = focus {
-            self.dispatch(focus, &Event::FocusGained, text);
+            self.dispatch_at(focus, &Event::FocusGained, now, PointerKind::Mouse, text);
         }
     }
 
-    fn dispatch(&mut self, id: WidgetId, event: &Event, text: &mut TextSystem) -> Status {
+    fn dispatch_at(
+        &mut self,
+        id: WidgetId,
+        event: &Event,
+        now: Instant,
+        pointer_kind: PointerKind,
+        text: &mut TextSystem,
+    ) -> Status {
         let Some(element) = self.root.as_mut().and_then(|root| find_mut(root, id)) else {
             return Status::Ignored;
         };
@@ -929,6 +1628,11 @@ impl<M> Ui<M> {
         let mut cx = EventCx {
             messages: &mut self.messages,
             actions: &mut self.actions,
+            clipboard: &mut self.clipboard_requests,
+            local_clipboard: &mut self.local_clipboard,
+            ime_cursors: &mut self.ime_cursors,
+            arrange: &mut self.needs_arrange,
+            animating: &mut self.animating,
             text,
             theme: &self.theme,
             window: &self.window,
@@ -938,6 +1642,10 @@ impl<M> Ui<M> {
             bounds: element.bounds,
             modifiers: self.modifiers,
             has_focus: self.interaction.focus == Some(id),
+            pointer_kind,
+            now,
+            scale: self.scale,
+            reduce_motion: self.reduce_motion,
         };
         let status = element.widget.event(&mut cx, event);
         // A move or resize carries the window along with the pointer, so the next press lands
@@ -952,7 +1660,17 @@ impl<M> Ui<M> {
     }
 
     fn hit(&self, x: f32, y: f32) -> Option<WidgetId> {
-        self.root.as_ref().and_then(|root| hit(root, x, y))
+        self.root
+            .as_ref()
+            .and_then(|root| hit(root, x, y, &self.states))
+    }
+
+    fn hit_path(&self, x: f32, y: f32) -> Vec<WidgetId> {
+        let mut path = Vec::new();
+        if let Some(root) = &self.root {
+            collect_hit_path(root, x, y, &mut path);
+        }
+        path
     }
 
     fn is_focusable(&self, id: WidgetId) -> bool {
@@ -974,6 +1692,16 @@ impl<M> Ui<M> {
         std::mem::take(&mut self.actions)
     }
 
+    /// The clipboard requests widgets emitted since the last call, oldest first.
+    pub fn take_clipboard_requests(&mut self) -> Vec<ClipboardRequest> {
+        std::mem::take(&mut self.clipboard_requests)
+    }
+
+    /// The most recently copied text recorded locally in this [`Ui`].
+    pub fn local_clipboard(&self) -> Option<&str> {
+        self.local_clipboard.as_deref()
+    }
+
     /// The pointer image for the element under or holding the pointer.
     pub fn cursor(&self) -> Cursor {
         self.interaction
@@ -983,17 +1711,39 @@ impl<M> Ui<M> {
             .map_or(Cursor::Default, |element| element.widget.cursor())
     }
 
-    /// The focused element's bounds when it edits text in a focused window, where an input
-    /// method should place its candidate window.
+    /// The focused element's bounds (or its reported caret rectangle) when it edits text in a
+    /// focused window, clipped by ancestor scroll viewports, where an input method should place
+    /// its candidate window.
     pub fn ime_area(&self) -> Option<Bounds> {
         if !self.interaction.window_focused {
             return None;
         }
+        let id = self.interaction.focus?;
+        let root = self.root.as_ref()?;
+        let (element, clip) = find_with_clip(root, id, Bounds::EVERYTHING)?;
+        if !element.widget.accepts_text() {
+            return None;
+        }
+        let rect = if let Some(&local) = self.ime_cursors.get(&id) {
+            Bounds::new(
+                element.bounds.x + local.x,
+                element.bounds.y + local.y,
+                local.width,
+                local.height,
+            )
+        } else {
+            element.bounds
+        };
+        let visible = rect.intersect(clip);
+        (!visible.is_empty()).then_some(visible)
+    }
+
+    /// Whether the currently focused widget edits multi-line text.
+    pub fn ime_multiline(&self) -> bool {
         self.interaction
             .focus
             .and_then(|id| self.find(id))
-            .filter(|element| element.widget.accepts_text())
-            .map(|element| element.bounds)
+            .is_some_and(|element| element.widget.accepts_multiline_text())
     }
 
     /// The focused element.
@@ -1017,6 +1767,15 @@ impl<M> Ui<M> {
             });
         }
         found
+    }
+
+    /// The visible bounds of the element with automation name `name`, intersected with ancestor
+    /// clipping viewports.
+    pub fn visible_bounds(&self, name: &str) -> Option<Bounds> {
+        let root = self.root.as_ref()?;
+        let (id, _) = self.find_named(name)?;
+        let (element, clip) = find_with_clip(root, id, Bounds::EVERYTHING)?;
+        Some(element.bounds.intersect(clip))
     }
 
     /// Every named element and its bounds, in tree order.
@@ -1059,23 +1818,44 @@ fn mount<M>(
 }
 
 fn forget_measurements<M>(element: &mut Element<M>) {
-    element.measured = None;
+    element.measured = [None, None];
     for child in element.widget.children_mut() {
         forget_measurements(child);
     }
 }
 
-fn hit<M>(element: &Element<M>, x: f32, y: f32) -> Option<WidgetId> {
+fn hit<M>(element: &Element<M>, x: f32, y: f32, states: &States) -> Option<WidgetId> {
     if !element.bounds.contains(x, y) {
         return None;
+    }
+    if element.widget.captures_pointer_at(
+        element.bounds,
+        x,
+        y,
+        states.get(&element.id).map(Box::as_ref),
+    ) {
+        return Some(element.id);
     }
     element
         .widget
         .children()
         .iter()
         .rev()
-        .find_map(|child| hit(child, x, y))
+        .find_map(|child| hit(child, x, y, states))
         .or_else(|| element.widget.interactive().then_some(element.id))
+}
+
+fn collect_hit_path<M>(element: &Element<M>, x: f32, y: f32, path: &mut Vec<WidgetId>) -> bool {
+    if !element.bounds.contains(x, y) {
+        return false;
+    }
+    path.push(element.id);
+    for child in element.widget.children().iter().rev() {
+        if collect_hit_path(child, x, y, path) {
+            break;
+        }
+    }
+    true
 }
 
 fn find<M>(element: &Element<M>, id: WidgetId) -> Option<&Element<M>> {
@@ -1087,6 +1867,26 @@ fn find<M>(element: &Element<M>, id: WidgetId) -> Option<&Element<M>> {
         .children()
         .iter()
         .find_map(|child| find(child, id))
+}
+
+fn find_with_clip<M>(
+    element: &Element<M>,
+    id: WidgetId,
+    clip: Bounds,
+) -> Option<(&Element<M>, Bounds)> {
+    if element.id == id {
+        return Some((element, clip));
+    }
+    let child_clip = if element.widget.clips_children() {
+        clip.intersect(element.bounds)
+    } else {
+        clip
+    };
+    element
+        .widget
+        .children()
+        .iter()
+        .find_map(|child| find_with_clip(child, id, child_clip))
 }
 
 fn find_mut<M>(element: &mut Element<M>, id: WidgetId) -> Option<&mut Element<M>> {
@@ -1102,7 +1902,7 @@ fn find_mut<M>(element: &mut Element<M>, id: WidgetId) -> Option<&mut Element<M>
 
 fn focus_order<M>(element: &Element<M>, order: &mut Vec<WidgetId>) {
     visit(element, &mut |element| {
-        if element.widget.focusable() {
+        if element.widget.tab_stop() {
             order.push(element.id);
         }
     });

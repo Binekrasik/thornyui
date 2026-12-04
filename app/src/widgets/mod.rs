@@ -1,25 +1,31 @@
 //! The built-in widgets and the functions that make them.
 mod button;
+mod carousel;
 mod drag_area;
+mod list_view;
+mod scroll_view;
 mod stack;
 mod text;
+mod text_area;
 mod text_input;
 mod title_bar;
 mod window_button;
 
 pub use button::{Button, button};
+pub use carousel::{Carousel, carousel};
 pub use drag_area::{DragArea, drag_area};
+pub use list_view::{ListView, list_view};
+pub use scroll_view::{ScrollView, scroll_view};
 pub use stack::{Align, Spacer, Stack, hstack, spacer, vstack};
-pub use text::{Text, text};
+pub use text::{Text, multiline_text, text};
+pub use text_area::{TextArea, text_area};
 pub use text_input::{TextInput, text_input};
 pub use title_bar::{TitleAlign, TitleBar, WindowControls, title_bar};
 pub use window_button::{WindowButton, WindowControl, window_button};
 
 use crate::ui::{Element, PaintCx};
 use thornyui::{
-    Bounds, Rgba,
-    text::{FontWeight, fit_text},
-    theme::LINE_HEIGHT,
+    Bounds, FontWeight, Rgba, TextAlign as LayoutAlign, TextStyle, TextWrap, theme::LINE_HEIGHT,
 };
 
 macro_rules! into_element {
@@ -39,8 +45,12 @@ into_element!(
     Text,
     Spacer,
     Stack<M>,
+    ScrollView<M>,
+    ListView<M>,
+    Carousel<M>,
     Button<M> where Clone,
     TextInput<M> where Clone,
+    TextArea<M> where Clone,
     DragArea<M>,
     WindowButton,
 );
@@ -65,24 +75,27 @@ pub(crate) fn draw_line(
     color: Rgba,
     align: TextAlign,
 ) {
-    let theme = cx.theme();
-    let size = theme.text(size);
-    let (scene, text) = cx.scene_and_text();
-    let fitted = fit_text(content, bounds.width, |candidate| {
-        text.measure(candidate, size, weight)
-    });
-    if fitted.is_empty() {
+    if content.is_empty() {
         return;
     }
-    let shaped = text.shape(&fitted, size, weight, scene.scale());
-    let x = match align {
-        TextAlign::Center => bounds.x + (bounds.width - shaped.width()) / 2.0,
-        TextAlign::Start if theme.is_rtl() => bounds.right() - shaped.width(),
-        TextAlign::Start => bounds.x,
+    let theme = cx.theme();
+    let style = TextStyle {
+        size: theme.text(size),
+        weight,
+        wrap: TextWrap::None,
+        align: match align {
+            TextAlign::Start => LayoutAlign::Start,
+            TextAlign::Center => LayoutAlign::Center,
+        },
+        direction: theme.direction,
+        max_lines: Some(1),
+        line_height: LINE_HEIGHT,
     };
-    let y = bounds.y + (bounds.height - size * LINE_HEIGHT) / 2.0;
+    let (scene, text) = cx.scene_and_text();
+    let layout = text.layout_text(content, &style, Some(bounds.width), scene.scale());
+    let y = bounds.y + (bounds.height - layout.line_height()) / 2.0;
     scene.push_clip(bounds);
-    scene.text(&shaped, x, y, color);
+    scene.text_layout(&layout, bounds.x, y, color);
     scene.pop_clip();
 }
 

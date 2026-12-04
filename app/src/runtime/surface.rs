@@ -11,7 +11,7 @@ use smithay_client_toolkit::shell::{
     wlr_layer::LayerSurface,
     xdg::{popup::Popup, window::Window as XdgWindow},
 };
-use std::num::NonZeroU32;
+use std::{num::NonZeroU32, time::Instant};
 use thornyui::{Bounds, Scene};
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_protocols::wp::{
@@ -125,10 +125,14 @@ pub(super) struct Window<M> {
     pub(super) icon: Option<Icon>,
     /// Whether a frame callback is outstanding; the next frame waits for it.
     pub(super) frame_pending: bool,
+    /// When the current frame callback was requested, for stalled-callback animation fallback.
+    pub(super) frame_requested_at: Option<Instant>,
     /// Whether the window should draw a frame as soon as it may.
     pub(super) dirty: bool,
     pub(super) cursor: Cursor,
     pub(super) named: Vec<(String, Bounds)>,
+    /// The last named bounds written to the automation log (emitted once animations settle).
+    pub(super) logged_named: Vec<(String, Bounds)>,
     /// A popup's position relative to its parent, as last configured.
     pub(super) position: Option<(i32, i32)>,
 }
