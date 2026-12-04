@@ -30,10 +30,80 @@ events with `Rect::contains`.
 `cargo run --example headless -- out.png` renders a sample Start panel
 offscreen and writes the result to `out.png`.
 
-Run `cargo test --locked` to test the library, and
+## Applications
+
+The `thornyui-app` crate in [`app/`](app) builds windowed Wayland applications
+on top of this library. An application implements `App`: its state, the
+messages that change it, and a `view` that builds widgets from the state.
+`thornyui_app::run` opens the window with winit, routes pointer and keyboard
+input to the widgets, passes their messages to `App::update`, and redraws with
+`Renderer` when something changes.
+
+```toml
+[dependencies]
+thornyui-app = { path = "../thornyui/app" }
+```
+
+The widgets are text, buttons, single-line text fields, and horizontal and
+vertical stacks with spacers. Tab and Shift+Tab move keyboard focus, Enter and
+Space press the focused button, and a click only counts when the button is
+released over the button it started on. Text fields edit by grapheme or, with
+Control, by word, and accept input method text.
+
+`cargo run -p thornyui-app --example counter` opens a small example window.
+
+### Title bars
+
+Each window draws its own title bar unless the application says otherwise.
+`App::decorations` receives the window's state (title, focus, maximized,
+fullscreen) and returns one of:
+
+- `Decorations::client(bar)`: the application draws `bar` above the view and
+  keeps a thin resize border inside the window's edges.
+- `Decorations::frameless()`: no title bar; the view fills the window.
+- `Decorations::compositor()`: the compositor draws the decorations.
+
+The default, `Decorations::adaptive(window, title_bar())`, draws the built-in
+title bar, hides it in fullscreen, and gives way to the compositor's decorations
+on compositors that insist on drawing them.
+
+The built-in `title_bar()` shows the window title with minimize, maximize and
+close buttons. Its builder sets the height, the title text and alignment, items
+before and after the title, a widget in place of the title (such as a search
+field), which window buttons appear and on which side, and the background.
+Dragging the bar moves the window, a double click maximizes or restores it, and
+a right click opens the compositor's window menu. Pressing the bar keeps
+keyboard focus where it was.
+
+A title bar can also be any element. Build one from `drag_area` (moves the
+window), `window_button` (minimize, maximize or close) and any other widget.
+Widgets send window requests with `EventCx::window_action`, and `App::update`
+sends them with `AppContext::window_action`.
+
+`cargo run -p thornyui-app --example title_bar` switches between title bar
+styles.
+
+## Testing
+
+Run `cargo test --workspace --locked` to test both crates, and
 `cargo doc --locked --no-deps --open` to browse the API. The rendering tests
 need a graphics adapter. Mesa's lavapipe is enough on machines without a GPU:
 run the tests with `WGPU_ADAPTER_NAME=llvmpipe` to select it.
+
+When `cage` is installed, `thornyui-app`'s `cage` test starts it on wlroots'
+headless backend and runs a window inside it. A second Wayland client then
+plays the user. It moves and clicks a virtual pointer, types on a virtual
+keyboard, changes the output's scale and mode, and closes the window through
+the foreign toplevel protocol. The test checks the app's reports at each step,
+and checks pixels in screenshots when `grim` is installed. It runs once with
+compositor-drawn decorations and once with client-drawn ones. The second run
+exercises the title bar: hovering and pressing its buttons, dragging, double
+and right clicks, a custom bar with its own button, frameless and fullscreen
+windows, title changes, and scale 2.
+
+- `THORNYUI_CAGE_RENDERER=gles2` runs cage on the GPU instead of `pixman`.
+- `THORNYUI_CAGE_SHOTS=<dir>` keeps the screenshots.
+- `THORNYUI_SKIP_CAGE=1` skips the test.
 
 The library is MIT-licensed. Instrument Sans is distributed under the
 [SIL Open Font License](assets/fonts/OFL.txt).
