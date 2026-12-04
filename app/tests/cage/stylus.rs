@@ -125,7 +125,9 @@ fn drag_scrolling(session: &mut Session, driver: &mut Driver, main: u64) -> Resu
     })?;
 
     step("dragging the mouse over the same list does not scroll it");
-    thread::sleep(Duration::from_millis(900));
+    // A fling at the maximum velocity coasts for about 1.85 s before it drops below the stop
+    // velocity, so wait out the rest of it.
+    thread::sleep(Duration::from_millis(1600));
     let row0_rest = probe(session, driver, "row-0")?;
     driver.drag((cx, list.y + 185.0), (cx, list.y + 35.0), 8)?;
     thread::sleep(Duration::from_millis(300));
