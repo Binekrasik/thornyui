@@ -287,6 +287,34 @@ impl Session {
         .map(drop)
     }
 
+    /// Waits `settle` for animations to end, then checks that `window` presents no frame for
+    /// the next `quiet`: a window with nothing new to show draws nothing.
+    pub(super) fn expect_quiet(
+        &mut self,
+        window: u64,
+        settle: Duration,
+        quiet: Duration,
+    ) -> Result<(), String> {
+        let prefix = format!("log thornyui_app::runtime window {window} presented ");
+        let frames = |session: &mut Self| {
+            session.drain();
+            session
+                .history
+                .iter()
+                .filter(|line| line.starts_with(&prefix))
+                .count()
+        };
+        std::thread::sleep(settle);
+        let before = frames(self);
+        std::thread::sleep(quiet);
+        let presented = frames(self) - before;
+        check(presented == 0, || {
+            format!(
+                "window {window} presented {presented} frames in {quiet:?} with nothing new to show"
+            )
+        })
+    }
+
     /// Waits for a layout of `window` that places `name`, and returns where.
     pub(super) fn expect_named(&mut self, window: u64, name: &str) -> Result<Rect, String> {
         let prefix = format!("log thornyui_app::automation window {window} {name} ");

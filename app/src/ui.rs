@@ -548,6 +548,7 @@ pub struct EventCx<'a, M> {
     ime_cursors: &'a mut HashMap<WidgetId, Bounds>,
     arrange: &'a mut HashSet<WidgetId>,
     animating: &'a mut HashSet<WidgetId>,
+    wakes: &'a mut HashMap<WidgetId, Instant>,
     text: &'a mut TextSystem,
     theme: &'a Theme,
     window: &'a WindowState,
@@ -587,6 +588,17 @@ impl<'a, M> EventCx<'a, M> {
     /// Asks to receive an [`Event::AnimationFrame`] on the next display frame.
     pub fn request_animation_frame(&mut self) {
         self.animating.insert(self.id);
+    }
+
+    /// Asks to receive an [`Event::AnimationFrame`] on the first display frame at or after
+    /// `at`, for an animation that shows nothing new until then, such as a pause before a fade.
+    /// The window draws nothing and sleeps until then. Any animation frame the widget receives
+    /// earlier cancels the request, so the widget asks again for what it still needs.
+    pub fn request_animation_frame_at(&mut self, at: Instant) {
+        self.wakes
+            .entry(self.id)
+            .and_modify(|wake| *wake = (*wake).min(at))
+            .or_insert(at);
     }
 
     /// Asks the window system to act on the window, for example to start moving it while the
@@ -800,6 +812,9 @@ pub struct Ui<M> {
     local_clipboard: Option<String>,
     needs_arrange: HashSet<WidgetId>,
     animating: HashSet<WidgetId>,
+    /// When widgets asked for their next animation frame with
+    /// [`EventCx::request_animation_frame_at`].
+    wakes: HashMap<WidgetId, Instant>,
     needs_layout: bool,
     needs_paint: bool,
     reduce_motion: bool,
@@ -835,6 +850,7 @@ impl<M> Ui<M> {
             local_clipboard: None,
             needs_arrange: HashSet::new(),
             animating: HashSet::new(),
+            wakes: HashMap::new(),
             needs_layout: true,
             needs_paint: true,
             reduce_motion: false,
@@ -853,7 +869,7 @@ impl<M> Ui<M> {
     pub fn set_cursor_blink(&mut self, blink: CursorBlink) {
         if self.cursor_blink != blink {
             self.cursor_blink = blink;
-            self.scheduled_wake = self.next_wake_at(self.last_now);
+            self.scheduled_wake = self.next_blink_at(self.last_now);
             self.needs_paint = true;
         }
     }
@@ -868,8 +884,18 @@ impl<M> Ui<M> {
         !self.animating.is_empty()
     }
 
-    /// Next low-frequency repaint deadline (such as the next text cursor blink flip).
+    /// The next low-frequency deadline: the next text cursor blink flip, or the earliest
+    /// animation frame a widget asked for with [`EventCx::request_animation_frame_at`].
     pub fn next_wake_at(&self, now: Instant) -> Option<Instant> {
+        let widgets = self.wakes.values().copied().min();
+        match (self.next_blink_at(now), widgets) {
+            (Some(blink), Some(widgets)) => Some(blink.min(widgets)),
+            (blink, widgets) => blink.or(widgets),
+        }
+    }
+
+    /// When the focused widget's text cursor next blinks.
+    fn next_blink_at(&self, now: Instant) -> Option<Instant> {
         if !self.interaction.window_focused {
             return None;
         }
@@ -882,20 +908,31 @@ impl<M> Ui<M> {
         )
     }
 
-    /// Advances scheduled low-frequency timers (such as cursor blinking) to `now`.
+    /// Advances low-frequency timers to `now`: a due cursor blink asks for a repaint, and
+    /// widgets whose timed animation frame is due join the animating ones.
     ///
     /// Returns `true` when a repaint is needed.
     pub fn tick_wake_at(&mut self, now: Instant) -> bool {
         self.last_now = now;
+        let animating = &mut self.animating;
+        let before = animating.len();
+        self.wakes.retain(|&id, &mut at| {
+            let due = at <= now;
+            if due {
+                animating.insert(id);
+            }
+            !due
+        });
+        let woke = animating.len() != before;
         if self.scheduled_wake.is_some_and(|at| now >= at) {
             self.needs_paint = true;
-            self.scheduled_wake = self.next_wake_at(now);
+            self.scheduled_wake = self.next_blink_at(now);
             true
         } else {
             if self.scheduled_wake.is_none() {
-                self.scheduled_wake = self.next_wake_at(now);
+                self.scheduled_wake = self.next_blink_at(now);
             }
-            false
+            woke
         }
     }
 
@@ -962,6 +999,7 @@ impl<M> Ui<M> {
         self.ime_cursors.retain(|id, _| seen.contains(id));
         self.needs_arrange.retain(|id| seen.contains(id));
         self.animating.retain(|id| seen.contains(id));
+        self.wakes.retain(|id, _| seen.contains(id));
         if self
             .scroll_latch
             .is_some_and(|latch| !seen.contains(&latch.target))
@@ -1008,7 +1046,7 @@ impl<M> Ui<M> {
                 &mut cx,
                 Bounds::new(0.0, 0.0, self.size.width, self.size.height),
             );
-            self.refresh_hover();
+            self.refresh_hover(text);
             return;
         }
         if !self.needs_arrange.is_empty() {
@@ -1030,11 +1068,11 @@ impl<M> Ui<M> {
                     }
                 }
             }
-            self.refresh_hover();
+            self.refresh_hover(text);
         }
     }
 
-    fn refresh_hover(&mut self) {
+    fn refresh_hover(&mut self, text: &mut TextSystem) {
         if self
             .gesture
             .as_ref()
@@ -1042,16 +1080,36 @@ impl<M> Ui<M> {
         {
             return;
         }
-        let point = self.stylus.map(|stylus| stylus.position).or(self.pointer);
+        let (point, kind) = match self.stylus {
+            Some(stylus) => (Some(stylus.position), PointerKind::Stylus),
+            None => (self.pointer, PointerKind::Mouse),
+        };
         if let (Some(root), Some((x, y))) = (&self.root, point) {
             let target = hit(root, x, y, &self.states);
-            if target != self.interaction.hover {
-                self.interaction.hover = target;
-                self.needs_paint = true;
-            }
+            self.set_hover(target, kind, self.last_now, text);
             if let Some(pressed) = self.interaction.pressed {
                 self.interaction.press_inside = self.interaction.hover == Some(pressed);
             }
+        }
+    }
+
+    /// Makes `target` the hovered widget. The widget that stops being hovered receives
+    /// [`Event::PointerLeft`] from the `kind` of device that hovered it.
+    fn set_hover(
+        &mut self,
+        target: Option<WidgetId>,
+        kind: PointerKind,
+        now: Instant,
+        text: &mut TextSystem,
+    ) {
+        let previous = self.interaction.hover;
+        if target == previous {
+            return;
+        }
+        self.interaction.hover = target;
+        self.needs_paint = true;
+        if let Some(previous) = previous {
+            self.dispatch_at(previous, &Event::PointerLeft, now, kind, text);
         }
     }
 
@@ -1066,6 +1124,7 @@ impl<M> Ui<M> {
         self.layout(text);
         let ids: Vec<WidgetId> = self.animating.drain().collect();
         for id in ids {
+            self.wakes.remove(&id);
             self.dispatch_at(
                 id,
                 &Event::AnimationFrame { now },
@@ -1082,7 +1141,7 @@ impl<M> Ui<M> {
     pub fn paint(&mut self, scene: &mut Scene, text: &mut TextSystem) {
         self.layout(text);
         self.needs_paint = false;
-        self.scheduled_wake = self.next_wake_at(self.last_now);
+        self.scheduled_wake = self.next_blink_at(self.last_now);
         let Some(root) = self.root.as_ref() else {
             return;
         };
@@ -1121,7 +1180,7 @@ impl<M> Ui<M> {
         self.last_now = now;
         self.layout(text);
         let unhandled = self.route_input(input, now, text);
-        self.scheduled_wake = self.next_wake_at(now);
+        self.scheduled_wake = self.next_blink_at(now);
         unhandled
     }
 
@@ -1137,10 +1196,7 @@ impl<M> Ui<M> {
                 self.pointer = None;
                 self.scroll_latch = None;
                 let target = self.stylus.and_then(|stylus| self.hit_at(stylus.position));
-                if target != self.interaction.hover {
-                    self.interaction.hover = target;
-                    self.needs_paint = true;
-                }
+                self.set_hover(target, PointerKind::Mouse, now, text);
                 if self.press_kind == PointerKind::Mouse {
                     self.cancel_press(now, text);
                 }
@@ -1312,10 +1368,7 @@ impl<M> Ui<M> {
         text: &mut TextSystem,
     ) {
         let target = self.hit(x, y);
-        if target != self.interaction.hover {
-            self.interaction.hover = target;
-            self.needs_paint = true;
-        }
+        self.set_hover(target, kind, now, text);
         let pressed = self.interaction.pressed.filter(|_| self.press_kind == kind);
         if let Some(pressed) = pressed {
             self.interaction.press_inside = target == Some(pressed);
@@ -1448,10 +1501,7 @@ impl<M> Ui<M> {
         }
         self.stylus = None;
         let target = self.pointer.and_then(|pointer| self.hit_at(pointer));
-        if target != self.interaction.hover {
-            self.interaction.hover = target;
-            self.needs_paint = true;
-        }
+        self.set_hover(target, PointerKind::Stylus, now, text);
     }
 
     /// Whether the drag gesture in progress comes from `source`.
@@ -1565,10 +1615,7 @@ impl<M> Ui<M> {
         }
         if kind == PointerKind::Stylus {
             let target = self.hit(x, y);
-            if target != self.interaction.hover {
-                self.interaction.hover = target;
-                self.needs_paint = true;
-            }
+            self.set_hover(target, kind, now, text);
         }
         if let Some(pressed) = self.interaction.pressed.filter(|_| self.press_kind == kind) {
             let inside = self
@@ -1855,6 +1902,7 @@ impl<M> Ui<M> {
             ime_cursors: &mut self.ime_cursors,
             arrange: &mut self.needs_arrange,
             animating: &mut self.animating,
+            wakes: &mut self.wakes,
             text,
             theme: &self.theme,
             window: &self.window,
@@ -1993,6 +2041,12 @@ impl<M> Ui<M> {
     /// The element a mouse button, finger or stylus is pressing.
     pub const fn pressed(&self) -> Option<WidgetId> {
         self.interaction.pressed
+    }
+
+    /// The retained state of the widget `id`, if it stored any of type `T`.
+    #[cfg(test)]
+    pub(crate) fn widget_state<T: 'static>(&self, id: WidgetId) -> Option<&T> {
+        self.states.get(&id).and_then(|state| state.downcast_ref())
     }
 
     /// The identity and bounds of the element with automation name `name`.

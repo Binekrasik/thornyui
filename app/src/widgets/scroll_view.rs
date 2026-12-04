@@ -1,6 +1,8 @@
 use crate::{
     event::{Event, PointerButton, PointerKind},
-    scroll::{ScrollAxes, ScrollPolicy, ScrollState, ScrollbarVisibility, wheel_line_height},
+    scroll::{
+        ScrollAxes, ScrollPolicy, ScrollState, ScrollTick, ScrollbarVisibility, wheel_line_height,
+    },
     ui::{Axis, Element, EventCx, LayoutCx, PaintCx, Size, Status, Widget},
 };
 use std::any::Any;
@@ -401,15 +403,13 @@ pub(crate) fn handle_scroll_widget_event<M>(
         Event::AnimationFrame { now: frame_now } => {
             let state = cx.state_mut::<ScrollState>();
             sync(state);
-            let (moved, anim) = state.tick(frame_now, scale, scrollbars);
-            if moved {
+            let tick = state.tick(frame_now, scale, scrollbars);
+            if tick.moved {
                 cx.request_arrange();
             } else {
                 cx.request_paint();
             }
-            if anim {
-                cx.request_animation_frame();
-            }
+            request_frames(cx, tick);
             Status::Handled
         }
         Event::Reveal(target) => {
@@ -426,7 +426,8 @@ pub(crate) fn handle_scroll_widget_event<M>(
         Event::PointerPressed { .. }
         | Event::PointerMoved { .. }
         | Event::PointerReleased { .. }
-        | Event::PointerCancelled => {
+        | Event::PointerCancelled
+        | Event::PointerLeft => {
             handle_scrollbar_pointer_event(cx, event, axes, scrollbars, content_size, viewport_size)
         }
         _ => Status::Ignored,
@@ -490,18 +491,22 @@ fn handle_scrollbar_pointer_event<M>(
             button: PointerButton::Left,
             ..
         }
-        | Event::PointerCancelled => {
+        | Event::PointerCancelled
+        | Event::PointerLeft => {
             let state = cx.state_mut::<ScrollState>();
-            let released = state.scrollbar_release();
-            if matches!(event, Event::PointerCancelled) {
-                state.clear_scrollbar_hover();
+            let released = !matches!(event, Event::PointerLeft) && state.scrollbar_release();
+            let unhovered =
+                !matches!(event, Event::PointerReleased { .. }) && state.clear_scrollbar_hover();
+            if !released && !unhovered {
+                return Status::Ignored;
             }
+            // The scrollbar is let go of, so it pauses and fades.
             let anim = state.is_animating(scrollbars);
+            cx.request_paint();
+            if anim {
+                cx.request_animation_frame();
+            }
             if released {
-                cx.request_paint();
-                if anim {
-                    cx.request_animation_frame();
-                }
                 Status::Handled
             } else {
                 Status::Ignored
@@ -517,6 +522,16 @@ fn handle_scrollbar_pointer_event<M>(
 pub(crate) fn capture_scrollbar_drag<M>(cx: &mut EventCx<'_, M>, on_scrollbar: bool) {
     if on_scrollbar && cx.pointer_kind() == PointerKind::Stylus {
         cx.capture_drag();
+    }
+}
+
+/// Asks for the animation frames a scroll container's `tick` needs: the next one while its
+/// content moves or its scrollbar fades, else one when its scrollbar starts to fade.
+pub(crate) fn request_frames<M>(cx: &mut EventCx<'_, M>, tick: ScrollTick) {
+    if tick.animating {
+        cx.request_animation_frame();
+    } else if let Some(at) = tick.wake_at {
+        cx.request_animation_frame_at(at);
     }
 }
 

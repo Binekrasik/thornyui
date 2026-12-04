@@ -4,7 +4,9 @@ use crate::{
     PointerButton, ScrollAxes, ScrollSource, ScrollUnit, ScrollbarVisibility, Size, Stylus,
     StylusTool, Ui, Unhandled, WidgetExt, WindowState, decorate,
     event::Cursor,
-    hstack, vstack,
+    hstack,
+    scroll::ScrollState,
+    vstack,
     widgets::{
         button, carousel, list_view, multiline_text, scroll_view, spacer, text, text_area,
         text_input,
@@ -1480,4 +1482,95 @@ fn tab_jumps_scroll_containers_to_the_focused_widget() {
         }
     }
     assert!(seen.contains(&"11:9".to_owned()) && seen.contains(&"0:0".to_owned()));
+}
+
+#[test]
+fn scrollbars_stop_animating_once_scrolling_settles() {
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "views take the state by reference"
+    )]
+    fn view(_: &()) -> Element<()> {
+        let mut list = list_view([]).height(200.0).padding(8.0).spacing(4.0);
+        for i in 0..30 {
+            list = list.push(
+                button(format!("Row {i}"))
+                    .on_press(())
+                    .name(format!("row-{i}")),
+            );
+        }
+        vstack![list.name("list")].padding(8.0).into()
+    }
+    let wheel = Input::Scroll {
+        delta_x: 0.0,
+        delta_y: 1.0,
+        unit: ScrollUnit::Lines,
+        source: ScrollSource::Wheel,
+        stop_x: false,
+        stop_y: false,
+        time_ms: 0,
+    };
+    // Runs 16 ms frames and timed wakes the way the runtime does, and returns how many it ran
+    // before the window stopped asking for both, or `None` if it still asks after five seconds.
+    let settles = |harness: &mut Harness<(), ()>, t: &mut Instant| {
+        for frames in 0..300 {
+            if harness.ui.is_animating() {
+                *t += Duration::from_millis(16);
+            } else if let Some(wake) = harness.ui.next_wake_at(*t) {
+                *t = wake.max(*t);
+            } else {
+                return Some(frames);
+            }
+            harness.ui.tick_wake_at(*t);
+            harness.ui.animate_at(*t, &mut harness.text);
+        }
+        None
+    };
+    let mut harness = Harness::new((), view, |(), ()| {});
+    let (list_id, list) = harness.ui.find_named("list").expect("list");
+    let opacity = |harness: &Harness<(), ()>| {
+        harness
+            .ui
+            .widget_state::<ScrollState>(list_id)
+            .map_or(0.0, |state| state.bar_opacity)
+    };
+    let row = harness.bounds("row-2");
+    let on_bar = Input::PointerMoved {
+        x: list.x + list.width - 3.0,
+        y: list.y + list.height / 2.0,
+    };
+    let on_row = Input::PointerMoved {
+        x: row.x + row.width / 2.0,
+        y: row.y + row.height / 2.0,
+    };
+    let mut t = Instant::now();
+
+    // The pointer rests on the scrollbar while the wheel scrolls: the scrollbar keeps showing
+    // without frames.
+    harness.ui.input_at(on_bar, t, &mut harness.text);
+    harness.ui.input_at(wheel.clone(), t, &mut harness.text);
+    assert!(
+        settles(&mut harness, &mut t).is_some(),
+        "a hovered scrollbar keeps asking for frames"
+    );
+    assert!(
+        (opacity(&harness) - 1.0).abs() < f32::EPSILON,
+        "a hovered scrollbar shows"
+    );
+
+    // The pointer moves off the scrollbar onto a row in the list, so the list is no longer the
+    // widget under it, and the wheel scrolls again: the scrollbar fades.
+    // The 180 ms wheel step and the 300 ms fade take about 30 frames; the 800 ms pause between
+    // them draws none.
+    harness.ui.input_at(on_row, t, &mut harness.text);
+    harness.ui.input_at(wheel, t, &mut harness.text);
+    let frames = settles(&mut harness, &mut t);
+    assert!(
+        frames.is_some_and(|frames| frames < 40),
+        "a scrollbar the pointer left asks for {frames:?} frames"
+    );
+    assert!(
+        opacity(&harness) == 0.0,
+        "a scrollbar the pointer left fades"
+    );
 }

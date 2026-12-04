@@ -6,7 +6,7 @@ use crate::{
     },
     text_edit::{EditAction, EditState, Selection, handle_key, splice_preedit},
     ui::{Axis, EventCx, LayoutCx, PaintCx, Size, Status, Widget},
-    widgets::scroll_view::capture_scrollbar_drag,
+    widgets::scroll_view::{capture_scrollbar_drag, request_frames},
 };
 use std::any::Any;
 use thornyui::{
@@ -543,11 +543,9 @@ impl<M: Clone> TextArea<M> {
             Event::AnimationFrame { now: frame_now } => {
                 self.sync_scroll_bounds(cx);
                 let state = cx.state_mut::<TextAreaState>();
-                let (_, anim) = state.scroll.tick(frame_now, scale, self.scrollbars);
+                let tick = state.scroll.tick(frame_now, scale, self.scrollbars);
                 cx.request_paint();
-                if anim {
-                    cx.request_animation_frame();
-                }
+                request_frames(cx, tick);
                 Some(Status::Handled)
             }
             _ => None,
@@ -586,11 +584,23 @@ impl<M: Clone> TextArea<M> {
             | Event::PointerCancelled => {
                 let state = cx.state_mut::<TextAreaState>();
                 state.edit.pointer_release();
-                state.scroll.scrollbar_release();
-                if matches!(event, Event::PointerCancelled) {
-                    state.scroll.clear_scrollbar_hover();
+                let released = state.scroll.scrollbar_release();
+                let unhovered = matches!(event, Event::PointerCancelled)
+                    && state.scroll.clear_scrollbar_hover();
+                if released || unhovered {
+                    self.let_go_of_scrollbar(cx);
                 }
                 Status::Handled
+            }
+            Event::PointerLeft => {
+                if cx
+                    .state_mut::<TextAreaState>()
+                    .scroll
+                    .clear_scrollbar_hover()
+                {
+                    self.let_go_of_scrollbar(cx);
+                }
+                Status::Ignored
             }
             Event::Key(key) if key.pressed => self.handle_key_event(cx, key),
             Event::Text(typed) => {
@@ -674,6 +684,19 @@ impl<M: Clone> TextArea<M> {
         self.sync_scroll_and_caret(cx, &self.value, true);
         cx.request_paint();
         Status::Handled
+    }
+
+    /// Repaints the scrollbar after hover or a thumb drag let go of it, and lets it pause and
+    /// fade.
+    fn let_go_of_scrollbar(&self, cx: &mut EventCx<'_, M>) {
+        let anim = cx
+            .state_mut::<TextAreaState>()
+            .scroll
+            .is_animating(self.scrollbars);
+        cx.request_paint();
+        if anim {
+            cx.request_animation_frame();
+        }
     }
 
     fn handle_pointer_move(&self, cx: &mut EventCx<'_, M>, x: f32, y: f32) -> Status {

@@ -374,6 +374,10 @@ pub enum Event {
     /// The press ended without a release, for example because the pointer left the window or
     /// the window lost focus. The widget should forget the press.
     PointerCancelled,
+    /// The widget stopped being the one under the pointer or the hovering stylus: it moved onto
+    /// another widget, which may be one of this widget's descendants, or left the window. A
+    /// widget that tracks hover in its own state, such as a scrollbar, should forget it.
+    PointerLeft,
     /// A scroll gesture or mouse wheel tick over the widget or its descendants.
     Scroll(ScrollEvent),
     /// A touch or stylus drag began over the widget or its descendants. A scroll container that

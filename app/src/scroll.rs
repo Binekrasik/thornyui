@@ -751,8 +751,13 @@ pub struct ScrollState {
     pub y: AxisPhysics,
     /// Current overlay scrollbar opacity from 0 to 1.
     pub bar_opacity: f32,
-    /// Last instant scrolling or scrollbar hover activity occurred.
+    /// When the scrollbar last showed motion or was held, which the pause before it fades
+    /// counts from.
     bar_active_at: Option<Instant>,
+    /// Whether the last [`ScrollState::tick`] found the scrollbar held showing by hover, a thumb
+    /// drag or a finger on the content. The pause before fading starts at the first tick after
+    /// it is let go.
+    bar_held: bool,
     /// Which scrollbar is hovered.
     pub bar_hovered: Option<Axis>,
     /// Active scrollbar thumb drag: `(axis, grab_offset_in_thumb)`.
@@ -837,7 +842,8 @@ impl ScrollState {
         self.bar_active_at = Some(now);
     }
 
-    /// Whether any scroll physics or scrollbar fade animation is currently running.
+    /// Whether the container needs an animation frame: scroll physics are running, or the
+    /// scrollbar shows without anything holding it and has yet to pause and fade.
     pub fn is_animating(&self, visibility: ScrollbarVisibility) -> bool {
         let bar_fading = visibility == ScrollbarVisibility::Auto
             && self.bar_opacity > 0.0
@@ -1220,56 +1226,63 @@ impl ScrollState {
         self.poke_scrollbar(now);
     }
 
-    /// Advances scroll physics and overlay scrollbar fade to `now`.
-    /// Returns `(moved, still_animating)`.
+    /// Advances scroll physics and the overlay scrollbar's fade to `now`.
+    ///
+    /// Moving content shows the scrollbar. Hover, a thumb drag or a finger holding the content
+    /// keeps it showing without asking for frames; the event that lets go of it asks for the
+    /// next frame. From then, or from when the content stops, the scrollbar holds still for a
+    /// moment, which [`ScrollTick::wake_at`] waits out, and then fades.
     pub fn tick(
         &mut self,
         now: Instant,
         scale: f32,
         visibility: ScrollbarVisibility,
-    ) -> (bool, bool) {
+    ) -> ScrollTick {
         let prev_x = self.x.offset;
         let prev_y = self.y.offset;
         let anim_x = self.x.tick(now, scale, true);
         let anim_y = self.y.tick(now, scale, true);
         let moved = (self.x.offset - prev_x).abs() > 1e-4 || (self.y.offset - prev_y).abs() > 1e-4;
-
-        let mut bar_anim = false;
-        if visibility == ScrollbarVisibility::Auto {
-            let active = anim_x
-                || anim_y
-                || matches!(self.x.mode, AxisMode::Dragging { .. })
-                || matches!(self.y.mode, AxisMode::Dragging { .. })
-                || self.bar_hovered.is_some()
-                || self.bar_drag.is_some();
-            if active {
-                self.bar_opacity = 1.0;
-                self.bar_active_at = Some(now);
-                bar_anim = true;
-            } else if let Some(active_at) = self.bar_active_at {
-                let elapsed = now.saturating_duration_since(active_at);
-                if elapsed < SCROLLBAR_HOLD {
-                    self.bar_opacity = 1.0;
-                    bar_anim = true;
-                } else {
-                    let fade_elapsed = elapsed.saturating_sub(SCROLLBAR_HOLD);
-                    if fade_elapsed < SCROLLBAR_FADE {
-                        #[expect(
-                            clippy::cast_possible_truncation,
-                            reason = "fade ratio is in [0, 1]"
-                        )]
-                        let ratio =
-                            (fade_elapsed.as_secs_f64() / SCROLLBAR_FADE.as_secs_f64()) as f32;
-                        self.bar_opacity = (1.0 - ratio).clamp(0.0, 1.0);
-                        bar_anim = true;
-                    } else {
-                        self.bar_opacity = 0.0;
-                        self.bar_active_at = None;
-                    }
-                }
-            }
+        let mut tick = ScrollTick {
+            moved,
+            animating: anim_x || anim_y,
+            wake_at: None,
+        };
+        if visibility != ScrollbarVisibility::Auto {
+            return tick;
         }
-        (moved, anim_x || anim_y || bar_anim)
+        let held = matches!(self.x.mode, AxisMode::Dragging { .. })
+            || matches!(self.y.mode, AxisMode::Dragging { .. })
+            || self.bar_hovered.is_some()
+            || self.bar_drag.is_some();
+        let released = std::mem::replace(&mut self.bar_held, held) && !held;
+        if tick.animating || held || released {
+            self.bar_opacity = 1.0;
+            self.bar_active_at = Some(now);
+        }
+        if tick.animating || held {
+            return tick;
+        }
+        let Some(active_at) = self.bar_active_at else {
+            return tick;
+        };
+        let elapsed = now.saturating_duration_since(active_at);
+        if elapsed < SCROLLBAR_HOLD {
+            self.bar_opacity = 1.0;
+            tick.wake_at = Some(active_at + SCROLLBAR_HOLD);
+        } else if let Some(fade_elapsed) = elapsed
+            .checked_sub(SCROLLBAR_HOLD)
+            .filter(|fade| *fade < SCROLLBAR_FADE)
+        {
+            #[expect(clippy::cast_possible_truncation, reason = "fade ratio is in [0, 1]")]
+            let ratio = (fade_elapsed.as_secs_f64() / SCROLLBAR_FADE.as_secs_f64()) as f32;
+            self.bar_opacity = (1.0 - ratio).clamp(0.0, 1.0);
+            tick.animating = true;
+        } else {
+            self.bar_opacity = 0.0;
+            self.bar_active_at = None;
+        }
+        tick
     }
 
     /// Places the scrollbar for `axis` within `viewport`, or returns `None` if that axis does not
@@ -1525,6 +1538,19 @@ impl ScrollState {
     pub fn clear_scrollbar_hover(&mut self) -> bool {
         self.bar_hovered.take().is_some()
     }
+}
+
+/// What one [`ScrollState::tick`] found.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScrollTick {
+    /// Whether the content moved.
+    pub moved: bool,
+    /// Whether the content is still moving or the scrollbar is fading, so the next display frame
+    /// shows more.
+    pub animating: bool,
+    /// When the scrollbar, holding still and fully shown, starts to fade. The container asks
+    /// for a frame then instead of drawing the same frame until then.
+    pub wake_at: Option<Instant>,
 }
 
 /// Where one overlay scrollbar sits, in window coordinates.

@@ -9,7 +9,9 @@
 //! once its previous frame callback has fired, so a hidden window draws nothing. A configure or a
 //! new scale is answered at once instead, because a compositor resizing a window waits for that
 //! frame before it sends the next size. A frame that would show what the window already shows is
-//! not presented.
+//! not presented. Animations draw once per frame callback while something on screen moves. A
+//! widget that shows nothing new for a while, such as a scrollbar holding still before it fades,
+//! asks for a frame at a later time, and the event loop sleeps until then.
 //!
 //! While the compositor resizes a toplevel interactively, the window's swapchain keeps room to
 //! grow and its viewport crops the images to the window, so most sizes skip reconfiguring the
@@ -1394,6 +1396,10 @@ impl<A: App> State<A> {
             let Some(window) = self.windows.get_mut(&id) else {
                 continue;
             };
+            // Widgets whose timed animation frame is due animate in this pass.
+            if window.ui.tick_wake_at(now) {
+                window.dirty = true;
+            }
             if window.ui.is_animating() {
                 let stalled = window.frame_requested_at.is_some_and(|at| {
                     now.saturating_duration_since(at) >= Duration::from_millis(50)
@@ -1401,9 +1407,6 @@ impl<A: App> State<A> {
                 if !window.frame_pending || stalled {
                     window.ui.animate_at(now, &mut self.text);
                 }
-            }
-            if window.ui.tick_wake_at(now) {
-                window.dirty = true;
             }
             window.ui.layout(&mut self.text);
             log_named(id, window);

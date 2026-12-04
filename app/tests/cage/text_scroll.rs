@@ -457,5 +457,16 @@ fn test_surface_overflow_policy(
             "overflowing surface should spring back to top: {} vs {}",
             ov_rest.y, ov0.y
         )
-    })
+    })?;
+
+    // Once scrolling settles the window draws nothing while the pointer rests on the surface's
+    // scrollbar, at the right edge of the 1024 pixel wide window. When the pointer moves off,
+    // the scrollbar holds still for 800 ms, drawing nothing, then fades, and then the window
+    // draws nothing again.
+    driver.move_to(1019.0, 400.0)?;
+    driver.wheel(Axis::VerticalScroll, 2)?;
+    session.expect_quiet(main, Duration::from_millis(600), Duration::from_secs(1))?;
+    driver.move_to(300.0, 300.0)?;
+    session.expect_quiet(main, Duration::from_millis(200), Duration::from_millis(400))?;
+    session.expect_quiet(main, Duration::from_millis(1000), Duration::from_secs(1))
 }
