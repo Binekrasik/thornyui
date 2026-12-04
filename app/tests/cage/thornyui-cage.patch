@@ -39,7 +39,7 @@ index f4b661d..274082c 100644
  	wl_list_remove(&server.new_idle_inhibitor_v1.link);
  	wl_list_remove(&server.new_output.link);
  	wl_list_remove(&server.output_layout_change.link);
-diff --git a/patched/layer_shell.c b/layer_shell.c
+diff --git a/layer_shell.c b/layer_shell.c
 new file mode 100644
 index 0000000..ec9236c
 --- /dev/null
@@ -655,7 +655,7 @@ index 0000000..ec9236c
 +	wl_list_remove(&server->new_layer_surface.link);
 +	wl_list_remove(&server->set_icon.link);
 +}
-diff --git a/patched/layer_shell.h b/layer_shell.h
+diff --git a/layer_shell.h b/layer_shell.h
 new file mode 100644
 index 0000000..7d25f90
 --- /dev/null
@@ -706,7 +706,7 @@ index e2cfba1..aa7dfc2 100644
    'output.c',
    'seat.c',
    'view.c',
-diff --git a/patched/protocol/wlr-layer-shell-unstable-v1.xml b/protocol/wlr-layer-shell-unstable-v1.xml
+diff --git a/protocol/wlr-layer-shell-unstable-v1.xml b/protocol/wlr-layer-shell-unstable-v1.xml
 new file mode 100644
 index 0000000..e9f27e4
 --- /dev/null
@@ -1120,18 +1120,21 @@ index 0000000..e9f27e4
 +  </interface>
 +</protocol>
 diff --git a/seat.c b/seat.c
-index 5f659a4..cb976fe 100644
+index 5f659a4..4cfc931 100644
 --- a/seat.c
 +++ b/seat.c
-@@ -35,6 +35,7 @@
+@@ -35,8 +35,10 @@
  #include <wlr/xwayland.h>
  #endif
  
 +#include "layer_shell.h"
  #include "output.h"
  #include "seat.h"
++#include "xdg_shell.h"
  #include "server.h"
-@@ -84,6 +85,10 @@ desktop_view_at(struct cg_server *server, double lx, double ly, struct wlr_surfa
+ #include "view.h"
+ #if CAGE_HAS_XWAYLAND
+@@ -84,6 +86,10 @@ desktop_view_at(struct cg_server *server, double lx, double ly, struct wlr_surfa
  	}
  
  	assert(node != NULL);
@@ -1142,7 +1145,7 @@ index 5f659a4..cb976fe 100644
  	return node->data;
  }
  
-@@ -95,8 +100,14 @@ press_cursor_button(struct cg_seat *seat, struct wlr_input_device *device, uint3
+@@ -95,8 +101,14 @@ press_cursor_button(struct cg_seat *seat, struct wlr_input_device *device, uint3
  
  	if (state == WLR_BUTTON_PRESSED) {
  		double sx, sy;
@@ -1158,7 +1161,7 @@ index 5f659a4..cb976fe 100644
  		struct cg_view *current = seat_get_focus(seat);
  		if (view == current) {
  			return;
-@@ -104,7 +115,7 @@ press_cursor_button(struct cg_seat *seat, struct wlr_input_device *device, uint3
+@@ -104,7 +116,7 @@ press_cursor_button(struct cg_seat *seat, struct wlr_input_device *device, uint3
  
  		/* Focus that client if the button was pressed and
  		   it has no open dialogs. */
@@ -1167,7 +1170,7 @@ index 5f659a4..cb976fe 100644
  			seat_set_focus(seat, view);
  		}
  	}
-@@ -507,11 +518,11 @@ handle_touch_down(struct wl_listener *listener, void *data)
+@@ -507,11 +519,11 @@ handle_touch_down(struct wl_listener *listener, void *data)
  	wlr_cursor_absolute_to_layout_coords(seat->cursor, &event->touch->base, event->x, event->y, &lx, &ly);
  
  	double sx, sy;
@@ -1182,7 +1185,7 @@ index 5f659a4..cb976fe 100644
  		serial = wlr_seat_touch_notify_down(seat->seat, surface, event->time_msec, event->touch_id, sx, sy);
  	}
  
-@@ -558,10 +569,10 @@ handle_touch_motion(struct wl_listener *listener, void *data)
+@@ -558,10 +570,10 @@ handle_touch_motion(struct wl_listener *listener, void *data)
  	wlr_cursor_absolute_to_layout_coords(seat->cursor, &event->touch->base, event->x, event->y, &lx, &ly);
  
  	double sx, sy;
@@ -1196,18 +1199,33 @@ index 5f659a4..cb976fe 100644
  		wlr_seat_touch_point_focus(seat->seat, surface, event->time_msec, event->touch_id, sx, sy);
  		wlr_seat_touch_notify_motion(seat->seat, event->time_msec, event->touch_id, sx, sy);
  	} else {
-@@ -625,8 +636,8 @@ process_cursor_motion(struct cg_seat *seat, uint32_t time_msec, double dx, doubl
+@@ -611,6 +623,9 @@ handle_cursor_button(struct wl_listener *listener, void *data)
+ 	struct cg_seat *seat = wl_container_of(listener, seat, cursor_button);
+ 	struct wlr_pointer_button_event *event = data;
+ 
++	if (seat->server->resizing && event->state == WL_POINTER_BUTTON_STATE_RELEASED) {
++		xdg_shell_resize_end(seat->server->resizing);
++	}
+ 	wlr_seat_pointer_notify_button(seat->seat, event->time_msec, event->button, event->state);
+ 	press_cursor_button(seat, &event->pointer->base, event->time_msec, event->button, event->state, seat->cursor->x,
+ 			    seat->cursor->y);
+@@ -625,8 +640,13 @@ process_cursor_motion(struct cg_seat *seat, uint32_t time_msec, double dx, doubl
  	struct wlr_seat *wlr_seat = seat->seat;
  	struct wlr_surface *surface = NULL;
  
 -	struct cg_view *view = desktop_view_at(seat->server, seat->cursor->x, seat->cursor->y, &surface, &sx, &sy);
 -	if (!view) {
++	if (seat->server->resizing) {
++		xdg_shell_resize_motion(seat->server->resizing, seat->cursor->x, seat->cursor->y);
++		return;
++	}
++
 +	desktop_view_at(seat->server, seat->cursor->x, seat->cursor->y, &surface, &sx, &sy);
 +	if (!surface) {
  		wlr_seat_pointer_clear_focus(wlr_seat);
  	} else {
  		wlr_seat_pointer_notify_enter(wlr_seat, surface, sx, sy);
-@@ -933,6 +944,10 @@ seat_set_focus(struct cg_seat *seat, struct cg_view *view)
+@@ -933,6 +953,10 @@ seat_set_focus(struct cg_seat *seat, struct cg_view *view)
  	if (!view || prev_view == view) {
  		return;
  	}
@@ -1219,7 +1237,7 @@ index 5f659a4..cb976fe 100644
  #if CAGE_HAS_XWAYLAND
  	if (view->type == CAGE_XWAYLAND_VIEW) {
 diff --git a/server.h b/server.h
-index 27f212a..9bd83cc 100644
+index 27f212a..9af2d58 100644
 --- a/server.h
 +++ b/server.h
 @@ -8,6 +8,9 @@
@@ -1254,6 +1272,16 @@ index 27f212a..9bd83cc 100644
  	/* Includes disabled outputs; depending on the output_mode
  	 * some outputs may be disabled. */
  	struct wl_list outputs; // cg_output::link
+@@ -70,6 +88,9 @@ struct cg_server {
+ 
+ 	struct wlr_foreign_toplevel_manager_v1 *foreign_toplevel_manager;
+ 
++	/* The view an interactive resize is changing, or NULL. */
++	struct cg_xdg_shell_view *resizing;
++
+ 	bool xdg_decoration;
+ 	bool allow_vt_switch;
+ 	bool return_app_code;
 diff --git a/view.c b/view.c
 index 94fd75e..ef122c1 100644
 --- a/view.c
@@ -1308,12 +1336,15 @@ index 94fd75e..ef122c1 100644
  		goto fail;
  	view->scene_tree->node.data = view;
 diff --git a/xdg_shell.c b/xdg_shell.c
-index c7d94f8..3ca9571 100644
+index c7d94f8..01df638 100644
 --- a/xdg_shell.c
 +++ b/xdg_shell.c
-@@ -7,8 +7,10 @@
+@@ -6,15 +6,21 @@
+  * See the LICENSE file accompanying this file.
   */
  
++#define _POSIX_C_SOURCE 200809L
++
  #include <assert.h>
 +#include <stdio.h>
  #include <stdbool.h>
@@ -1322,7 +1353,117 @@ index c7d94f8..3ca9571 100644
  #include <wayland-server-core.h>
  #include <wlr/types/wlr_foreign_toplevel_management_v1.h>
  #include <wlr/types/wlr_scene.h>
-@@ -253,6 +255,15 @@ handle_xdg_toplevel_commit(struct wl_listener *listener, void *data)
+ #include <wlr/types/wlr_xdg_shell.h>
++#include <wlr/util/edges.h>
+ #include <wlr/util/log.h>
+ 
++#include "seat.h"
+ #include "server.h"
+ #include "view.h"
+ #include "xdg_shell.h"
+@@ -243,16 +249,117 @@ handle_xdg_toplevel_map(struct wl_listener *listener, void *data)
+ 	/* Activation state will be set by seat_set_focus */
+ }
+ 
++static void
++resize_send(struct cg_xdg_shell_view *view)
++{
++	view->resize_serial = wlr_xdg_toplevel_set_size(view->xdg_toplevel, view->resize_want_width,
++							view->resize_want_height);
++	view->resize_sent_width = view->resize_want_width;
++	view->resize_sent_height = view->resize_want_height;
++	clock_gettime(CLOCK_MONOTONIC, &view->resize_sent);
++}
++
++void
++xdg_shell_resize_motion(struct cg_xdg_shell_view *view, double x, double y)
++{
++	int width = view->resize_width, height = view->resize_height;
++	if (view->resize_edges & WLR_EDGE_RIGHT) {
++		width += (int) (x - view->resize_x);
++	}
++	if (view->resize_edges & WLR_EDGE_BOTTOM) {
++		height += (int) (y - view->resize_y);
++	}
++	struct wlr_xdg_toplevel_state *current = &view->xdg_toplevel->current;
++	width = width < current->min_width ? current->min_width : width;
++	height = height < current->min_height ? current->min_height : height;
++	width = current->max_width > 0 && width > current->max_width ? current->max_width : width;
++	height = current->max_height > 0 && height > current->max_height ? current->max_height : height;
++	view->resize_want_width = width < 1 ? 1 : width;
++	view->resize_want_height = height < 1 ? 1 : height;
++	if (view->resize_serial == 0) {
++		resize_send(view);
++	}
++}
++
++void
++xdg_shell_resize_end(struct cg_xdg_shell_view *view)
++{
++	view->view.server->resizing = NULL;
++	view->resize_serial = 0;
++	wlr_xdg_toplevel_set_size(view->xdg_toplevel, view->resize_want_width, view->resize_want_height);
++	wlr_xdg_toplevel_set_resizing(view->xdg_toplevel, false);
++	fprintf(stderr, "thornyui-cage: resize %s ended at %dx%d\n",
++		view->xdg_toplevel->app_id ? view->xdg_toplevel->app_id : "-", view->resize_want_width,
++		view->resize_want_height);
++}
++
++static void
++handle_xdg_toplevel_request_resize(struct wl_listener *listener, void *data)
++{
++	struct cg_xdg_shell_view *xdg_shell_view = wl_container_of(listener, xdg_shell_view, request_resize);
++	struct wlr_xdg_toplevel_resize_event *event = data;
++	struct cg_server *server = xdg_shell_view->view.server;
++	if (view_is_primary(&xdg_shell_view->view) || server->resizing ||
++	    !(event->edges & (WLR_EDGE_RIGHT | WLR_EDGE_BOTTOM))) {
++		return;
++	}
++	server->resizing = xdg_shell_view;
++	xdg_shell_view->resize_edges = event->edges;
++	xdg_shell_view->resize_x = server->seat->cursor->x;
++	xdg_shell_view->resize_y = server->seat->cursor->y;
++	get_geometry(&xdg_shell_view->view, &xdg_shell_view->resize_width, &xdg_shell_view->resize_height);
++	xdg_shell_view->resize_want_width = xdg_shell_view->resize_width;
++	xdg_shell_view->resize_want_height = xdg_shell_view->resize_height;
++	wlr_xdg_toplevel_set_resizing(xdg_shell_view->xdg_toplevel, true);
++	resize_send(xdg_shell_view);
++	fprintf(stderr, "thornyui-cage: resize %s started at %dx%d\n",
++		xdg_shell_view->xdg_toplevel->app_id ? xdg_shell_view->xdg_toplevel->app_id : "-",
++		xdg_shell_view->resize_width, xdg_shell_view->resize_height);
++}
++
++/* Reports a commit that answers the outstanding resize configure and sends the next size. */
++static void
++resize_commit(struct cg_xdg_shell_view *view)
++{
++	struct wlr_xdg_surface *base = view->xdg_toplevel->base;
++	if (view->resize_serial == 0 || (int32_t) (base->current.configure_serial - view->resize_serial) < 0) {
++		return;
++	}
++	struct timespec now;
++	clock_gettime(CLOCK_MONOTONIC, &now);
++	long micros = (now.tv_sec - view->resize_sent.tv_sec) * 1000000 + (now.tv_nsec - view->resize_sent.tv_nsec) / 1000;
++	int width = base->geometry.width, height = base->geometry.height;
++	fprintf(stderr, "thornyui-cage: resized %s %dx%d for %dx%d in %ld us\n",
++		view->xdg_toplevel->app_id ? view->xdg_toplevel->app_id : "-", width, height, view->resize_sent_width,
++		view->resize_sent_height, micros);
++	view->resize_serial = 0;
++	if (view->view.server->resizing == view &&
++	    (view->resize_want_width != width || view->resize_want_height != height)) {
++		resize_send(view);
++	}
++}
++
+ static void
+ handle_xdg_toplevel_commit(struct wl_listener *listener, void *data)
+ {
+ 	struct cg_xdg_shell_view *xdg_shell_view = wl_container_of(listener, xdg_shell_view, commit);
+ 
++	resize_commit(xdg_shell_view);
++
+ 	if (xdg_shell_view->xdg_toplevel->base->surface->mapped) {
+ 		wlr_foreign_toplevel_handle_v1_set_fullscreen(xdg_shell_view->view.foreign_toplevel_handle,
  							      xdg_shell_view->xdg_toplevel->current.fullscreen);
  	}
  
@@ -1338,7 +1479,7 @@ index c7d94f8..3ca9571 100644
  	if (!xdg_shell_view->xdg_toplevel->base->initial_commit) {
  		return;
  	}
-@@ -263,8 +274,32 @@ handle_xdg_toplevel_commit(struct wl_listener *listener, void *data)
+@@ -263,8 +370,32 @@ handle_xdg_toplevel_commit(struct wl_listener *listener, void *data)
  		set_fullscreen(xdg_shell_view, true);
  	} else {
  		/* When an xdg_surface performs an initial commit, the compositor must
@@ -1372,16 +1513,20 @@ index c7d94f8..3ca9571 100644
  	}
  }
  
-@@ -279,6 +314,8 @@ handle_xdg_toplevel_destroy(struct wl_listener *listener, void *data)
+@@ -279,6 +410,12 @@ handle_xdg_toplevel_destroy(struct wl_listener *listener, void *data)
  	wl_list_remove(&xdg_shell_view->unmap.link);
  	wl_list_remove(&xdg_shell_view->destroy.link);
  	wl_list_remove(&xdg_shell_view->request_fullscreen.link);
 +	wl_list_remove(&xdg_shell_view->set_title.link);
 +	wl_list_remove(&xdg_shell_view->set_app_id.link);
++	wl_list_remove(&xdg_shell_view->request_resize.link);
++	if (view->server->resizing == xdg_shell_view) {
++		view->server->resizing = NULL;
++	}
  	xdg_shell_view->xdg_toplevel = NULL;
  
  	view_destroy(view);
-@@ -320,6 +357,10 @@ handle_new_xdg_toplevel(struct wl_listener *listener, void *data)
+@@ -320,6 +457,12 @@ handle_new_xdg_toplevel(struct wl_listener *listener, void *data)
  	wl_signal_add(&toplevel->events.destroy, &xdg_shell_view->destroy);
  	xdg_shell_view->request_fullscreen.notify = handle_xdg_toplevel_request_fullscreen;
  	wl_signal_add(&toplevel->events.request_fullscreen, &xdg_shell_view->request_fullscreen);
@@ -1389,10 +1534,12 @@ index c7d94f8..3ca9571 100644
 +	wl_signal_add(&toplevel->events.set_title, &xdg_shell_view->set_title);
 +	xdg_shell_view->set_app_id.notify = handle_xdg_toplevel_set_app_id;
 +	wl_signal_add(&toplevel->events.set_app_id, &xdg_shell_view->set_app_id);
++	xdg_shell_view->request_resize.notify = handle_xdg_toplevel_request_resize;
++	wl_signal_add(&toplevel->events.request_resize, &xdg_shell_view->request_resize);
  
  	toplevel->base->data = xdg_shell_view;
  }
-@@ -358,11 +399,13 @@ handle_new_xdg_popup(struct wl_listener *listener, void *data)
+@@ -358,11 +501,13 @@ handle_new_xdg_popup(struct wl_listener *listener, void *data)
  	struct cg_server *server = wl_container_of(listener, server, new_xdg_popup);
  	struct wlr_xdg_popup *wlr_popup = data;
  
@@ -1408,7 +1555,7 @@ index c7d94f8..3ca9571 100644
  	struct wlr_scene_tree *parent_scene_tree = NULL;
  	struct wlr_xdg_surface *parent = wlr_xdg_surface_try_from_wlr_surface(wlr_popup->parent);
  	if (parent == NULL) {
-@@ -370,7 +413,7 @@ handle_new_xdg_popup(struct wl_listener *listener, void *data)
+@@ -370,7 +515,7 @@ handle_new_xdg_popup(struct wl_listener *listener, void *data)
  	}
  	switch (parent->role) {
  	case WLR_XDG_SURFACE_ROLE_TOPLEVEL:;
@@ -1418,10 +1565,18 @@ index c7d94f8..3ca9571 100644
  	case WLR_XDG_SURFACE_ROLE_POPUP:
  		parent_scene_tree = parent->data;
 diff --git a/xdg_shell.h b/xdg_shell.h
-index f819549..e25e6e1 100644
+index f819549..bf96d9b 100644
 --- a/xdg_shell.h
 +++ b/xdg_shell.h
-@@ -16,6 +16,11 @@ struct cg_xdg_shell_view {
+@@ -1,6 +1,7 @@
+ #ifndef CG_XDG_SHELL_H
+ #define CG_XDG_SHELL_H
+ 
++#include <time.h>
+ #include <wayland-server-core.h>
+ #include <wlr/types/wlr_xdg_decoration_v1.h>
+ #include <wlr/types/wlr_xdg_shell.h>
+@@ -16,8 +17,30 @@ struct cg_xdg_shell_view {
  	struct wl_listener unmap;
  	struct wl_listener map;
  	struct wl_listener request_fullscreen;
@@ -1430,6 +1585,25 @@ index f819549..e25e6e1 100644
 +
 +	/* The size limits last reported on stderr, as min width, min height, max width, max height. */
 +	int32_t reported_limits[4];
++
++	/* An interactive resize from the right and bottom edges. Like desktop compositors, cage
++	 * sends the next size only once the client has committed the last one, and reports how long
++	 * each took on stderr. */
++	struct wl_listener request_resize;
++	uint32_t resize_edges;
++	double resize_x, resize_y;
++	int resize_width, resize_height;
++	/* The configure the client has yet to commit, or 0, when and with which size it was sent,
++	 * and the size the pointer asks for next. */
++	uint32_t resize_serial;
++	struct timespec resize_sent;
++	int resize_sent_width, resize_sent_height;
++	int resize_want_width, resize_want_height;
  };
  
++void xdg_shell_resize_motion(struct cg_xdg_shell_view *view, double x, double y);
++void xdg_shell_resize_end(struct cg_xdg_shell_view *view);
++
  struct cg_xdg_decoration {
+ 	struct wlr_xdg_toplevel_decoration_v1 *wlr_decoration;
+ 	struct cg_server *server;

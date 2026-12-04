@@ -10,12 +10,13 @@
 //! - `p` opens a panel on the layer shell, `m` moves it between the top and bottom edges, `h`
 //!   makes it taller and `k` closes it.
 //! - `o` opens a transparent overlay that takes the keyboard.
+//! - `g` opens a resizable window over the main one that shows the text and scrolling lab.
 //! - `i` switches the main window's icon.
 //! - `c`, `f` and `s` switch the title bar style, `t` renames the window and `u` toggles
 //!   fullscreen.
 //!
 //! In the menu, `r` moves the menu 100 pixels to the right.
-use super::{APP_ID, DIALOG_APP_ID, RENAMED, SECOND_APP_ID, TITLE};
+use super::{APP_ID, DIALOG_APP_ID, RENAMED, RESIZE_APP_ID, SECOND_APP_ID, TITLE};
 use std::{process::ExitCode, sync::Arc};
 use thornyui_app::{
     Anchor, App, AppContext, AppEvent, Decorations, Element, Icon, Key, KeyboardInteractivity,
@@ -85,6 +86,7 @@ struct Demo {
     second_renamed: bool,
     dialog: Option<WindowId>,
     dialog_resizable: bool,
+    resizable: Option<WindowId>,
     menu: Option<WindowId>,
     submenu: Option<WindowId>,
     panel: Option<WindowId>,
@@ -171,6 +173,14 @@ impl Demo {
                     app_id: Some(DIALOG_APP_ID.to_owned()),
                     parent: Some(WindowId::MAIN),
                     resizable: false,
+                    ..ToplevelSettings::default()
+                }));
+            }
+            "g" if self.resizable.is_none() => {
+                self.resizable = Some(cx.open(ToplevelSettings {
+                    size: Size::new(480.0, 320.0),
+                    app_id: Some(RESIZE_APP_ID.to_owned()),
+                    parent: Some(WindowId::MAIN),
                     ..ToplevelSettings::default()
                 }));
             }
@@ -542,6 +552,8 @@ impl App for Demo {
             ]
             .padding(16.0)
             .into()
+        } else if Some(window) == self.resizable {
+            self.lab_view()
         } else if Some(window) == self.menu {
             vstack![
                 button("Copy")

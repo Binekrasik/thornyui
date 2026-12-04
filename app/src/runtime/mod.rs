@@ -5,9 +5,15 @@
 //! toplevel, a popup or a layer surface with its own widget tree, theme, scale and wgpu
 //! surface; all windows share one graphics device and text system.
 //!
-//! Frames are drawn on demand. Input, a configure from the compositor or a state change marks a
-//! window dirty, and the window draws once its previous frame callback has fired, so a hidden
-//! window draws nothing.
+//! Frames are drawn on demand. Input or a state change marks a window dirty, and the window draws
+//! once its previous frame callback has fired, so a hidden window draws nothing. A configure or a
+//! new scale is answered at once instead, because a compositor resizing a window waits for that
+//! frame before it sends the next size. A frame that would show what the window already shows is
+//! not presented.
+//!
+//! While the compositor resizes a toplevel interactively, the window's swapchain keeps room to
+//! grow and its viewport crops the images to the window, so most sizes skip reconfiguring the
+//! swapchain, which waits for the GPU to go idle.
 mod gpu;
 mod icon;
 mod keyboard;
@@ -60,7 +66,7 @@ use std::{
     io::Read,
     time::{Duration, Instant},
 };
-use surface::{Applied, Role, Scale, Shape, Window};
+use surface::{Applied, Frames, Role, Scale, Shape, Window};
 use thornyui::{Bounds, Rgba, Scene, TextSystem, wgpu};
 use wayland_client::{
     ConnectError, Connection, Proxy, QueueHandle,
@@ -466,11 +472,12 @@ impl<A: App> State<A> {
             shape,
             parent,
             ui,
-            scene: Scene::new(1.0),
+            frames: Frames::default(),
             state,
             requested,
             suggested: (None, None),
             tiled: false,
+            resizing: false,
             size: None,
             scale: Scale::Integer(1),
             applied: Applied::default(),
@@ -478,6 +485,7 @@ impl<A: App> State<A> {
             compositor_decorated,
             icon: None,
             frame_pending: false,
+            respond: false,
             frame_requested_at: None,
             dirty: true,
             cursor: Cursor::Default,
@@ -1191,6 +1199,7 @@ impl<A: App> State<A> {
         let Some(window) = self.windows.get_mut(&id) else {
             return;
         };
+        window.resizing = configure.is_resizing();
         window.tiled = configure.is_tiled_left()
             || configure.is_tiled_right()
             || configure.is_tiled_top()
@@ -1288,6 +1297,7 @@ impl<A: App> State<A> {
         };
         let size = (size.0.max(1), size.1.max(1));
         window.dirty = true;
+        window.respond = true;
         if window.size == Some(size) {
             return;
         }
@@ -1312,6 +1322,7 @@ impl<A: App> State<A> {
         }
         window.scale = scale;
         window.dirty = true;
+        window.respond = true;
         let factor = scale.factor();
         log::debug!("window {id} scale {factor}");
         let size = window.ui.size();
@@ -1392,7 +1403,7 @@ impl<A: App> State<A> {
         let Some(window) = self.windows.get_mut(&id) else {
             return false;
         };
-        if !window.dirty || window.frame_pending {
+        if !window.dirty || (window.frame_pending && !window.respond) {
             return false;
         }
         let Some(physical) = window.physical_size() else {
@@ -1418,39 +1429,65 @@ impl<A: App> State<A> {
         let Some(target) = window.target.as_mut() else {
             return false;
         };
-        self.gpu.resize(target, physical);
-        apply_scale(window);
+        let resized = target.size() != physical;
+        // While the compositor resizes the window, the swapchain keeps room to grow, and the
+        // viewport crops its images to the window.
+        let slack = (window.resizing && window.viewport.is_some()).then(|| match window.scale {
+            Scale::Integer(scale) => u32::try_from(scale.max(1)).unwrap_or(1),
+            Scale::Fractional(_) => 1,
+        });
+        self.gpu.resize(target, physical, slack);
+        let source = target.cropped().then_some(physical);
+        let rescaled = apply_scale(window, source);
         let scale = window.scale.factor();
-        if (window.scene.scale() - scale).abs() > f32::EPSILON {
-            window.scene = Scene::new(scale);
+        if (window.frames.spare.scale() - scale).abs() > f32::EPSILON {
+            window.frames.spare = Scene::new(scale);
         } else {
-            window.scene.clear();
+            window.frames.spare.clear();
         }
-        window.ui.paint(&mut window.scene, &mut self.text);
+        window.ui.paint(&mut window.frames.spare, &mut self.text);
         let clear = if window.transparent {
             Rgba::TRANSPARENT
         } else {
             window.ui.theme().panel_fill
         };
+        // A frame that shows what the window already shows is not drawn, unless it answers a
+        // configure or keeps an animation's frame callbacks coming.
+        if !window.respond
+            && !resized
+            && !rescaled
+            && !window.ui.is_animating()
+            && window.frames.presented == Some(clear)
+            && window.frames.spare == window.frames.scene
+        {
+            window.dirty = false;
+            log::trace!("window {id} is unchanged");
+            return false;
+        }
+        std::mem::swap(&mut window.frames.scene, &mut window.frames.spare);
         let surface = window.wl_surface().clone();
         surface.frame(&self.qh, surface.clone());
         let Some(target) = window.target.as_mut() else {
             return false;
         };
-        match self.gpu.present(target, &window.scene, clear) {
+        match self.gpu.present(target, &window.frames.scene, clear) {
             Presented::Yes => {
                 window.frame_pending = true;
                 window.frame_requested_at = Some(Instant::now());
                 window.dirty = false;
+                window.respond = false;
+                window.frames.presented = Some(clear);
                 let (width, height) = target.size();
                 log::debug!("window {id} presented {width}x{height} at scale {scale}");
                 true
             }
             Presented::Retry => {
+                window.frames.presented = None;
                 self.retry = true;
                 false
             }
             Presented::No => {
+                window.frames.presented = None;
                 window.dirty = false;
                 false
             }
@@ -1730,17 +1767,20 @@ fn reposition(popup: &Popup, xdg: &XdgShell, placement: &PopupPlacement, token: 
     );
 }
 
-/// Sends the window's scale to the compositor before the frame that uses it.
-fn apply_scale<M>(window: &mut Window<M>) {
+/// Sends the window's scale, and `source`, the physical size of the part of a larger buffer to
+/// show, to the compositor before the frame that uses them, and returns whether they changed.
+fn apply_scale<M>(window: &mut Window<M>, source: Option<(u32, u32)>) -> bool {
     let surface = window.role.wl_surface();
     let wanted = match window.scale {
         Scale::Integer(scale) => Applied {
             buffer_scale: scale.max(1),
             destination: None,
+            source,
         },
         Scale::Fractional(_) => Applied {
             buffer_scale: 1,
             destination: window.size,
+            source,
         },
     };
     let current = window.applied;
@@ -1755,7 +1795,24 @@ fn apply_scale<M>(window: &mut Window<M>) {
             None => viewport.set_destination(-1, -1),
         }
     }
+    if wanted.source != current.source
+        && let Some(viewport) = &window.viewport
+    {
+        match wanted.source {
+            Some((width, height)) => {
+                let scale = f64::from(wanted.buffer_scale);
+                viewport.set_source(
+                    0.0,
+                    0.0,
+                    f64::from(width) / scale,
+                    f64::from(height) / scale,
+                );
+            }
+            None => viewport.set_source(-1.0, -1.0, -1.0, -1.0),
+        }
+    }
     window.applied = wanted;
+    wanted != current
 }
 
 /// Updates `window.named` immediately for `AppContext::bounds` and writes automation log lines

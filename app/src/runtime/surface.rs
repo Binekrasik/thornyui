@@ -12,7 +12,7 @@ use smithay_client_toolkit::shell::{
     xdg::{popup::Popup, window::Window as XdgWindow},
 };
 use std::{num::NonZeroU32, time::Instant};
-use thornyui::{Bounds, Scene};
+use thornyui::{Bounds, Rgba, Scene};
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_protocols::wp::{
     fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1,
@@ -89,6 +89,29 @@ impl Scale {
 pub(super) struct Applied {
     pub(super) buffer_scale: i32,
     pub(super) destination: Option<(u32, u32)>,
+    /// The physical size of the part of the buffer to show, when the buffer is larger.
+    pub(super) source: Option<(u32, u32)>,
+}
+
+/// The scenes a window paints, kept so that a frame that changes nothing is not drawn.
+pub(super) struct Frames {
+    /// The scene of the last frame drawn.
+    pub(super) scene: Scene,
+    /// The scene the next frame paints into, swapped with `scene` when it is presented.
+    pub(super) spare: Scene,
+    /// The color the last presented frame was cleared to, or `None` when `scene` is not what
+    /// the window shows.
+    pub(super) presented: Option<Rgba>,
+}
+
+impl Default for Frames {
+    fn default() -> Self {
+        Self {
+            scene: Scene::new(1.0),
+            spare: Scene::new(1.0),
+            presented: None,
+        }
+    }
 }
 
 #[expect(
@@ -105,7 +128,7 @@ pub(super) struct Window<M> {
     pub(super) shape: Shape,
     pub(super) parent: Option<WindowId>,
     pub(super) ui: Ui<M>,
-    pub(super) scene: Scene,
+    pub(super) frames: Frames,
     pub(super) state: WindowState,
     /// The logical size the window asks for where the compositor lets it choose.
     pub(super) requested: Size,
@@ -114,6 +137,9 @@ pub(super) struct Window<M> {
     pub(super) suggested: (Option<NonZeroU32>, Option<NonZeroU32>),
     /// Whether the last toplevel configure tiled the window against any edge.
     pub(super) tiled: bool,
+    /// Whether the compositor is resizing the toplevel interactively, as its last configure
+    /// said.
+    pub(super) resizing: bool,
     /// The logical size of the last configure, once the first one arrived.
     pub(super) size: Option<(u32, u32)>,
     pub(super) scale: Scale,
@@ -129,6 +155,10 @@ pub(super) struct Window<M> {
     pub(super) frame_requested_at: Option<Instant>,
     /// Whether the window should draw a frame as soon as it may.
     pub(super) dirty: bool,
+    /// Whether the next frame answers a configure or a new scale. It draws without waiting for
+    /// the frame callback, because compositors resizing a window wait for that frame before they
+    /// send the next size.
+    pub(super) respond: bool,
     pub(super) cursor: Cursor,
     pub(super) named: Vec<(String, Bounds)>,
     /// The last named bounds written to the automation log (emitted once animations settle).

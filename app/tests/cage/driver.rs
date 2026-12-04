@@ -458,11 +458,22 @@ impl Driver {
         Ok(())
     }
 
-    /// Applies a new scale and/or custom mode to the only output.
+    /// Applies a new scale and/or custom mode to the only output, refreshing at the backend's
+    /// default rate.
     pub(super) fn configure_output(
         &mut self,
         scale: Option<f64>,
         mode: Option<(i32, i32)>,
+    ) -> Result<(), String> {
+        self.configure_output_at(scale, mode.map(|(width, height)| (width, height, 0)))
+    }
+
+    /// Applies a new scale and/or custom mode, as width, height and refresh rate in mHz, to the
+    /// only output.
+    pub(super) fn configure_output_at(
+        &mut self,
+        scale: Option<f64>,
+        mode: Option<(i32, i32, i32)>,
     ) -> Result<(), String> {
         self.sync()?;
         let serial = self
@@ -481,8 +492,8 @@ impl Driver {
         if let Some(scale) = scale {
             head.set_scale(scale);
         }
-        if let Some((width, height)) = mode {
-            head.set_custom_mode(width, height, 0);
+        if let Some((width, height, refresh)) = mode {
+            head.set_custom_mode(width, height, refresh);
         }
         self.state.configured = None;
         configuration.apply();

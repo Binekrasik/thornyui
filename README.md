@@ -145,7 +145,7 @@ backend and runs an app inside it. A second Wayland client then plays the
 user. It moves and clicks a virtual pointer, types on a virtual keyboard,
 changes the output's scale and mode, and reads and closes windows through the
 foreign toplevel protocol. The test checks the app's reports at each step, and
-checks pixels in screenshots when `grim` is installed. It runs five sessions:
+checks pixels in screenshots when `grim` is installed. It runs six sessions:
 
 - Compositor-drawn decorations: widgets, keyboard focus, text editing, scale 2
   and a new output mode.
@@ -165,16 +165,20 @@ checks pixels in screenshots when `grim` is installed. It runs five sessions:
   kinetic coasting and overscroll bounce, overlay scrollbar rendering and thumb
   dragging, virtual `wl_touch` tap/drag/fling/overscroll, `Carousel`, and
   surface overflow-only scrolling.
+- Interactive resizing: dragging a window's corner on a 144 Hz output. The test
+  prints how many sizes the window committed per second and how long each took,
+  and fails when the window falls behind the refresh rate.
 
-Stock cage has no layer shell, window icons, or virtual touch, so the last two
-sessions need the patched cage that `app/tests/cage/build.sh` builds into
+Stock cage has no layer shell, window icons, virtual touch, or interactive
+resizing, so the last three sessions need the patched cage that `app/tests/cage/build.sh` builds into
 `target/thornyui-cage/cage`. The script downloads cage 0.3.1 and applies
 [`thornyui-cage.patch`](app/tests/cage/thornyui-cage.patch), which adds both
-protocols, sends title changes to other clients, and reports layer geometry,
-focus, icons and toplevel size limits on stderr for the test. It needs meson, ninja, a C compiler
+protocols, sends title changes to other clients, resizes windows that have a
+parent from their right and bottom edges, and reports layer geometry, focus,
+icons, toplevel size limits and each resize commit on stderr for the test. It needs meson, ninja, a C compiler
 and the wlroots 0.20 development files, which it downloads on Fedora if they
 are missing. The test uses that cage when it exists, then `cage` on `PATH`,
-and skips the last session on a cage without the layer shell.
+and skips the last three sessions on a cage without the layer shell.
 
 - `THORNYUI_CAGE=<path>` picks the cage binary.
 - `THORNYUI_CAGE_RENDERER=gles2` runs cage on the GPU instead of `pixman`.

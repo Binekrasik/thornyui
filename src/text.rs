@@ -18,6 +18,12 @@ pub const MAX_LABEL_CHARS: usize = 1024;
 const MAX_LAYOUTS: usize = 512;
 /// How many frames an unused cached layout stays before [`TextSystem::end_frame`] evicts it.
 const LAYOUT_TTL_FRAMES: u64 = 4;
+/// Most cached single lines kept in [`TextSystem`].
+const MAX_LINES: usize = 4096;
+/// How many frames an unused cached single line stays before [`TextSystem::end_frame`] evicts
+/// it. Lines are small, and windows that keep their content between frames reuse them while other
+/// windows draw.
+const LINE_TTL_FRAMES: u64 = 240;
 /// Width of the highlight drawn for a selected line break, in logical pixels.
 const NEWLINE_HIGHLIGHT_WIDTH: f32 = 4.0;
 
@@ -224,6 +230,23 @@ struct LayoutKey {
     scale_bits: u32,
 }
 
+/// A single line of text at one physical font size and weight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct LineKey {
+    text_hash: u64,
+    text_len: usize,
+    size_bits: u32,
+    weight: FontWeight,
+}
+
+/// A shaped single line: its width at the key's size and, once a frame drew it, its glyphs.
+struct CachedLine {
+    text: String,
+    width: f32,
+    glyphs: Option<Arc<[ShapedGlyph]>>,
+    last_used: u64,
+}
+
 struct CachedLayout {
     text: String,
     layout: Arc<TextLayout>,
@@ -238,6 +261,7 @@ pub struct TextSystem {
     rasterizer: SwashCache,
     glyphs: HashMap<CacheKey, Option<Raster>>,
     layouts: HashMap<LayoutKey, CachedLayout>,
+    lines: HashMap<LineKey, CachedLine>,
     frame: u64,
 }
 
@@ -268,6 +292,7 @@ impl TextSystem {
             rasterizer: SwashCache::new(),
             glyphs: HashMap::new(),
             layouts: HashMap::new(),
+            lines: HashMap::new(),
             frame: 0,
         }
     }
@@ -283,26 +308,61 @@ impl TextSystem {
         self.frame = self.frame.wrapping_add(1);
         let cutoff = self.frame.saturating_sub(LAYOUT_TTL_FRAMES);
         self.layouts.retain(|_, entry| entry.last_used >= cutoff);
+        let cutoff = self.frame.saturating_sub(LINE_TTL_FRAMES);
+        self.lines.retain(|_, entry| entry.last_used >= cutoff);
     }
 
     /// The width of `text` at `size` logical pixels in the shell font and weight.
     pub fn measure(&mut self, text: &str, size: f32, weight: FontWeight) -> f32 {
-        let buffer = self.layout(text, size, weight);
-        buffer
-            .layout_runs()
-            .map(|run| run.line_w)
-            .fold(0.0, f32::max)
+        self.line(text, size, weight, false).0
     }
 
     /// Shapes `text` as one line at `size` logical pixels and rasterizes it at `scale` physical
     /// pixels per logical pixel.
     pub fn shape(&mut self, text: &str, size: f32, weight: FontWeight, scale: f32) -> ShapedLine {
         let scale = valid_scale(scale);
-        let buffer = self.layout(text, size * scale, weight);
+        let (width, glyphs) = self.line(text, size * scale, weight, true);
+        ShapedLine {
+            width: width / scale,
+            height: size * LINE_HEIGHT,
+            scale,
+            glyphs: glyphs.unwrap_or_else(|| Arc::new([])),
+        }
+    }
+
+    /// The width of `text` as one line at `size` pixels and, when `glyphs` is set, its glyphs
+    /// rasterized at that size. Both come from the line cache when it has them.
+    fn line(
+        &mut self,
+        text: &str,
+        size: f32,
+        weight: FontWeight,
+        glyphs: bool,
+    ) -> (f32, Option<Arc<[ShapedGlyph]>>) {
+        let size = if size.is_finite() { size.max(1.0) } else { 1.0 };
+        let mut hasher = DefaultHasher::new();
+        text.hash(&mut hasher);
+        let key = LineKey {
+            text_hash: hasher.finish(),
+            text_len: text.len(),
+            size_bits: size.to_bits(),
+            weight,
+        };
+        if let Some(entry) = self.lines.get_mut(&key)
+            && entry.text == text
+            && (!glyphs || entry.glyphs.is_some())
+        {
+            entry.last_used = self.frame;
+            return (entry.width, entry.glyphs.clone());
+        }
+        let buffer = self.layout(text, size, weight);
         let mut placed = Vec::new();
         let mut width = 0.0_f32;
         for run in buffer.layout_runs() {
             width = width.max(run.line_w);
+            if !glyphs {
+                continue;
+            }
             for glyph in run.glyphs {
                 let physical = glyph.physical((0.0, run.line_y), 1.0);
                 if let Some(raster) = self.raster(physical.cache_key) {
@@ -318,12 +378,24 @@ impl TextSystem {
         if self.glyphs.len() > MAX_GLYPHS {
             self.glyphs.clear();
         }
-        ShapedLine {
-            width: width / scale,
-            height: size * LINE_HEIGHT,
-            scale,
-            glyphs: placed,
+        let placed: Option<Arc<[ShapedGlyph]>> = glyphs.then(|| placed.into());
+        if self.lines.len() >= MAX_LINES {
+            let cutoff = self.frame.saturating_sub(1);
+            self.lines.retain(|_, entry| entry.last_used >= cutoff);
+            if self.lines.len() >= MAX_LINES {
+                self.lines.clear();
+            }
         }
+        self.lines.insert(
+            key,
+            CachedLine {
+                text: text.to_owned(),
+                width,
+                glyphs: placed.clone(),
+                last_used: self.frame,
+            },
+        );
+        (width, placed)
     }
 
     /// Shapes, wraps and caches `text` according to `style`, constrained to `max_width` logical
@@ -683,7 +755,7 @@ pub struct ShapedLine {
     width: f32,
     height: f32,
     scale: f32,
-    glyphs: Vec<ShapedGlyph>,
+    glyphs: Arc<[ShapedGlyph]>,
 }
 
 impl ShapedLine {
@@ -1079,6 +1151,35 @@ mod tests {
     fn a_label_with_no_room_for_a_character_keeps_at_most_the_ellipsis() {
         assert_eq!(fit_text("wide", 1.0, char_width), ELLIPSIS);
         assert_eq!(fit_text("wide", 0.5, char_width), "");
+    }
+
+    #[test]
+    fn single_lines_are_shaped_once_per_size() {
+        let mut text = TextSystem::bundled_only();
+        let width = text.measure("Cached", 14.0, FontWeight::NORMAL);
+        assert!(width > 0.0);
+        assert!((text.measure("Cached", 14.0, FontWeight::NORMAL) - width).abs() < f32::EPSILON);
+        let a = text.shape("Cached", 14.0, FontWeight::NORMAL, 1.0);
+        let b = text.shape("Cached", 14.0, FontWeight::NORMAL, 1.0);
+        assert!((a.width() - width).abs() < f32::EPSILON);
+        assert!(
+            std::ptr::eq(a.glyphs(), b.glyphs()),
+            "the second shape hits the cache"
+        );
+        let bold = text.shape("Cached", 14.0, FontWeight::BOLD, 1.0);
+        assert!(
+            !std::ptr::eq(a.glyphs(), bold.glyphs()),
+            "weights are cached apart"
+        );
+        for _ in 0..=LINE_TTL_FRAMES + 1 {
+            text.end_frame();
+        }
+        let c = text.shape("Cached", 14.0, FontWeight::NORMAL, 1.0);
+        assert!(
+            !std::ptr::eq(a.glyphs(), c.glyphs()),
+            "unused lines are evicted"
+        );
+        assert_eq!(a.glyphs().len(), c.glyphs().len());
     }
 
     #[test]

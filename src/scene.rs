@@ -72,12 +72,61 @@ pub(crate) enum Primitive {
     },
 }
 
+impl PartialEq for Primitive {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Quad { quad: a, clip: ca }, Self::Quad { quad: b, clip: cb }) => {
+                a == b && ca == cb
+            }
+            (
+                Self::Image {
+                    bounds: a,
+                    clip: ca,
+                    image: ia,
+                    opacity: oa,
+                },
+                Self::Image {
+                    bounds: b,
+                    clip: cb,
+                    image: ib,
+                    opacity: ob,
+                },
+            ) => a == b && ca == cb && Arc::ptr_eq(ia, ib) && oa == ob,
+            (
+                Self::Mask {
+                    bounds: a,
+                    clip: ca,
+                    image: ia,
+                    color: ka,
+                },
+                Self::Mask {
+                    bounds: b,
+                    clip: cb,
+                    image: ib,
+                    color: kb,
+                },
+            ) => a == b && ca == cb && Arc::ptr_eq(ia, ib) && ka == kb,
+            _ => false,
+        }
+    }
+}
+
 /// An ordered list of drawing commands for one frame.
+///
+/// Two scenes are equal when they draw the same primitives, in the same order and clips, at the
+/// same scale. Images compare by identity, so scenes that draw equal pixels from separately
+/// decoded images differ.
 #[derive(Clone, Debug)]
 pub struct Scene {
     scale: f32,
     primitives: Vec<Primitive>,
     clips: Vec<Bounds>,
+}
+
+impl PartialEq for Scene {
+    fn eq(&self, other: &Self) -> bool {
+        self.scale.to_bits() == other.scale.to_bits() && self.primitives == other.primitives
+    }
 }
 
 impl Scene {
@@ -252,5 +301,30 @@ mod tests {
         assert!((Scene::new(f32::NAN).scale() - 1.0).abs() < f32::EPSILON);
         assert!((Scene::new(-2.0).scale() - 1.0).abs() < f32::EPSILON);
         assert!((Scene::new(1.5).scale() - 1.5).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn scenes_with_the_same_primitives_are_equal() {
+        let image = Arc::new(Image::from_rgba(1, 1, vec![255; 4]).expect("a valid image"));
+        let paint = |scene: &mut Scene, image: &Arc<Image>| {
+            scene.clear();
+            scene.fill(Bounds::new(0.0, 0.0, 4.0, 4.0), rgba(0xff00_00ff));
+            scene.image(Bounds::new(4.0, 0.0, 4.0, 4.0), image, 1.0);
+        };
+        let (mut a, mut b) = (Scene::new(2.0), Scene::new(2.0));
+        paint(&mut a, &image);
+        paint(&mut b, &image);
+        assert_eq!(a, b);
+        assert_ne!(a, Scene::new(2.0));
+        let mut scaled = Scene::new(1.0);
+        paint(&mut scaled, &image);
+        assert_ne!(a, scaled, "another scale");
+        let copy = Arc::new(Image::from_rgba(1, 1, vec![255; 4]).expect("a valid image"));
+        paint(&mut b, &copy);
+        assert_ne!(a, b, "images compare by identity");
+        b.clear();
+        b.fill(Bounds::new(0.0, 0.0, 4.0, 4.0), rgba(0x00ff_00ff));
+        b.image(Bounds::new(4.0, 0.0, 4.0, 4.0), &image, 1.0);
+        assert_ne!(a, b, "another color");
     }
 }

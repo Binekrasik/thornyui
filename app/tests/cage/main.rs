@@ -13,13 +13,13 @@
 //! - `grim`, when installed, to capture the output and check pixels.
 //!
 //! The scenarios cover compositor and client decorations, several toplevels, popup menus and
-//! dialogs, and, with the patched cage `build.sh` next to this file builds, layer surfaces and window
-//! icons. The patched cage reports what other clients cannot see on stderr, which the test
-//! reads from its log.
+//! dialogs, and, with the patched cage `build.sh` next to this file builds, layer surfaces, window
+//! icons, text and scrolling, and interactive resizing. The patched cage reports what other
+//! clients cannot see on stderr, which the test reads from its log.
 //!
 //! The cage is `THORNYUI_CAGE`, else `target/thornyui-cage/cage` when `build.sh` built it, else
 //! `cage` on `PATH`. Without any, or with `THORNYUI_SKIP_CAGE` set, the test is skipped; with a
-//! cage that lacks the layer shell, only the layer scenario is. `THORNYUI_CAGE_RENDERER` picks
+//! cage that lacks the layer shell, only the scenarios that need the patched cage are. `THORNYUI_CAGE_RENDERER` picks
 //! the compositor's renderer (default `pixman`, which only takes shared-memory buffers, so the
 //! client is pointed at lavapipe unless `WGPU_ADAPTER_NAME` says otherwise), and
 //! `THORNYUI_CAGE_SHOTS` names a directory to keep the screenshots in.
@@ -29,6 +29,7 @@ mod child;
 mod decorations;
 mod driver;
 mod layers;
+mod resizing;
 mod session;
 mod text_scroll;
 mod windows;
@@ -39,6 +40,7 @@ const CHILD_ARG: &str = "--thornyui-cage-child";
 const APP_ID: &str = "dev.thornyos.ThornyUITest";
 const SECOND_APP_ID: &str = "dev.thornyos.ThornyUISecond";
 const DIALOG_APP_ID: &str = "dev.thornyos.ThornyUIDialog";
+const RESIZE_APP_ID: &str = "dev.thornyos.ThornyUIResize";
 const TITLE: &str = "ThornyUI cage test";
 const RENAMED: &str = "Renamed";
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -47,7 +49,7 @@ type Scenario = fn(&mut Session) -> Result<(), String>;
 
 /// Each scenario: its name, whether cage decorates windows, whether it needs the patched cage,
 /// and the steps.
-const SCENARIOS: [(&str, bool, bool, Scenario); 5] = [
+const SCENARIOS: [(&str, bool, bool, Scenario); 6] = [
     (
         "server-side decorations",
         true,
@@ -68,6 +70,7 @@ const SCENARIOS: [(&str, bool, bool, Scenario); 5] = [
         true,
         text_scroll::text_and_scrolling,
     ),
+    ("interactive resizing", false, true, resizing::resizing),
 ];
 
 fn main() -> ExitCode {

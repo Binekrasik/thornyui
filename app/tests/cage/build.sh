@@ -1,9 +1,11 @@
 #!/bin/sh
-# Builds the cage that thornyui-app's cage test uses for layer surfaces and window icons.
+# Builds the cage that thornyui-app's cage test uses for layer surfaces, window icons, virtual
+# touch and interactive resizing.
 #
 # Stock cage 0.3.1 has no wlr-layer-shell and no xdg-toplevel-icon. thornyui-cage.patch adds
-# both, forwards title changes to the foreign toplevel protocol and reports layer geometry,
-# icons and titles on stderr for the test. The result lands in target/thornyui-cage/cage, where
+# both, forwards title changes to the foreign toplevel protocol, resizes windows that have a
+# parent from their right and bottom edges, and reports layer geometry, icons, titles and resize
+# commits on stderr for the test. The result lands in target/thornyui-cage/cage, where
 # the test finds it.
 #
 # Needs meson, ninja, a C compiler, wayland-scanner and the development files of wlroots 0.20,

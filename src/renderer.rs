@@ -122,8 +122,9 @@ impl Renderer {
         self.format
     }
 
-    /// Draws `scene` into `target`, a view of a `width` × `height` texture in this renderer's
-    /// format, and submits the work to `queue`.
+    /// Draws `scene` into the `width` × `height` pixels at the top-left corner of `target`, a view
+    /// of a texture in this renderer's format at least that large, and submits the work to
+    /// `queue`.
     ///
     /// `clear` replaces the target's contents first; `None` draws over them. Images too large for
     /// the device's textures are skipped.
@@ -201,6 +202,18 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "texture sizes are far below 2^24"
+            )]
+            pass.set_viewport(
+                0.0,
+                0.0,
+                width.max(1) as f32,
+                height.max(1) as f32,
+                0.0,
+                1.0,
+            );
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.globals_group, &[]);
             pass.set_vertex_buffer(0, self.instances.slice(..));
