@@ -8,9 +8,17 @@ text. `Renderer` draws a scene into any wgpu texture, such as a window
 surface's current frame. `Headless` owns its own device and returns frames as
 images, so it works with no window or display.
 
+The workspace holds two crates and the examples:
+
+- [`crates/thornyui`](crates/thornyui): the renderer, controls and styling.
+- [`crates/thornyui-app`](crates/thornyui-app): windowed Wayland applications
+  built on `thornyui`.
+- [`examples`](examples): example programs for both crates. Run one from the
+  workspace root with `cargo run --example <name>`.
+
 ```toml
 [dependencies]
-thornyui = { path = "../thornyui" }
+thornyui = { path = "../thornyui/crates/thornyui" }
 ```
 
 ThornyUI re-exports `wgpu` and `cosmic_text`. Use these re-exports so that the
@@ -32,7 +40,7 @@ offscreen and writes the result to `out.png`.
 
 ## Applications
 
-The `thornyui-app` crate in [`app/`](app) builds windowed Wayland applications
+The `thornyui-app` crate builds windowed Wayland applications
 on top of this library. An application implements `App`: its state, the
 messages that change it, and a `view` that builds each window's widgets from
 the state. `thornyui_app::run` connects to the compositor, opens the first
@@ -41,7 +49,7 @@ to `App::update`, and redraws with `Renderer` when something changes.
 
 ```toml
 [dependencies]
-thornyui-app = { path = "../thornyui/app" }
+thornyui-app = { path = "../thornyui/crates/thornyui-app" }
 ```
 
 The widgets are single- and multi-line text labels (selection off by default,
@@ -80,10 +88,10 @@ ends it. A widget that wants a finger or stylus drag for itself, such as a
 slider, calls `EventCx::capture_drag` when pressed and then receives the drag
 as pointer movement.
 
-`cargo run -p thornyui-app --example counter` opens a small example window, and
-`cargo run -p thornyui-app --example text_and_scroll` showcases multi-line
-labels, input boxes, physics scrolling, overscroll bounce, scrollbars, and
-surface overflow behavior.
+`cargo run --example counter` opens a small example window, and
+`cargo run --example text_and_scroll` showcases multi-line labels, input
+boxes, physics scrolling, overscroll bounce, scrollbars, and surface overflow
+behavior.
 
 ### Windows
 
@@ -123,7 +131,7 @@ exclusive zone, margins or keyboard interactivity. `AppContext::close` closes
 a window and its popups, and `run` returns when the last window closes or the
 application calls `AppContext::exit`.
 
-`cargo run -p thornyui-app --example windows` opens documents with their own
+`cargo run --example windows` opens documents with their own
 titles, icons and accents, a popup menu, an about dialog and a panel.
 
 ### Title bars
@@ -154,7 +162,7 @@ window), `window_button` (minimize, maximize or close) and any other widget.
 Widgets send window requests with `EventCx::window_action`, and `App::update`
 sends them with `AppContext::window_action`.
 
-`cargo run -p thornyui-app --example title_bar` switches between title bar
+`cargo run --example title_bar` switches between title bar
 styles.
 
 ## Testing
@@ -200,14 +208,14 @@ checks pixels in screenshots when `grim` is installed. It runs seven sessions:
 
 Stock cage has no layer shell, window icons, tablets, cursor shapes, virtual
 touch or pen, or interactive resizing, so the last four sessions need the
-patched cage that `app/tests/cage/build.sh` builds into
+patched cage that `crates/thornyui-app/tests/cage/build.sh` builds into
 `target/thornyui-cage/cage`. The script downloads cage 0.3.1 and applies
-[`thornyui-cage.patch`](app/tests/cage/thornyui-cage.patch), which adds those
-protocols and a virtual touchscreen and pen that read events from sockets,
-sends title changes to other clients, resizes windows that have a parent from
-their right and bottom edges, and reports layer geometry, focus, icons,
-toplevel size limits, each resize commit and the stylus cursor on stderr for
-the test. It needs meson, ninja, a C compiler, the wayland-protocols
+[`thornyui-cage.patch`](crates/thornyui-app/tests/cage/thornyui-cage.patch),
+which adds those protocols and a virtual touchscreen and pen that read events
+from sockets, sends title changes to other clients, resizes windows that have a
+parent from their right and bottom edges, and reports layer geometry, focus,
+icons, toplevel size limits, each resize commit and the stylus cursor on stderr
+for the test. It needs meson, ninja, a C compiler, the wayland-protocols
 development files and the wlroots 0.20 development files, which it downloads
 on Fedora if they are missing. The test uses that cage when it exists, then
 `cage` on `PATH`, and skips the last four sessions on any other cage.
@@ -220,4 +228,4 @@ on Fedora if they are missing. The test uses that cage when it exists, then
   whose names contain `windows`.
 
 The library is MIT-licensed. Instrument Sans is distributed under the
-[SIL Open Font License](assets/fonts/OFL.txt).
+[SIL Open Font License](crates/thornyui/assets/fonts/OFL.txt).

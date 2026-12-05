@@ -2,7 +2,7 @@
 //! menu, an about dialog and a panel on the layer shell.
 //!
 //! ```sh
-//! cargo run -p thornyui-app --example windows
+//! cargo run --example windows
 //! ```
 //!
 //! The panel needs a compositor with the wlr layer shell, such as Sway, Hyprland or KDE Plasma.

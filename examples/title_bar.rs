@@ -2,7 +2,7 @@
 //! search field, one built from parts, a frameless window and the compositor's decorations.
 //!
 //! ```sh
-//! cargo run -p thornyui-app --example title_bar
+//! cargo run --example title_bar
 //! ```
 use thornyui_app::{
     App, AppContext, Decorations, Element, Size, ToplevelSettings, WindowAction, WindowId,

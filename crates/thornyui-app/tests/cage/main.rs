@@ -99,7 +99,8 @@ fn main() -> ExitCode {
         }
         if needs_patch && !*patched.get_or_insert_with(|| is_patched(&cage)) {
             println!(
-                "cage test: skipping {name}: {} is not the patched cage; run app/tests/cage/build.sh",
+                "cage test: skipping {name}: {} is not the patched cage; \
+                 run crates/thornyui-app/tests/cage/build.sh",
                 cage.display()
             );
             continue;

@@ -1,15 +1,15 @@
 [package]
 name = "thornyui-app"
 version = "0.1.0"
-edition = "2024"
-rust-version = "1.99"
-license = "MIT"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
 description = "Windows, popups, layer surfaces, layout, input and widgets for ThornyUI applications on Wayland"
 
 [dependencies]
 log = "0.4"
 pollster = "1"
-thornyui = { path = ".." }
+thornyui = { path = "../thornyui" }
 unicode-segmentation = "1.12"
 raw-window-handle = "0.6"
 smithay-client-toolkit = { version = "0.20", default-features = false, features = ["calloop", "xkbcommon"] }

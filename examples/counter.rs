@@ -1,7 +1,7 @@
 //! A window with a counter and a text field.
 //!
 //! ```sh
-//! cargo run -p thornyui-app --example counter
+//! cargo run --example counter
 //! ```
 use thornyui_app::{
     App, AppContext, AppEvent, Element, Key, Size, ToplevelSettings, WindowId, hstack, vstack,

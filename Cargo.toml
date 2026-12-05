@@ -1,24 +1,11 @@
-[package]
-name = "thornyui"
-version = "0.1.0"
+[workspace]
+resolver = "3"
+members = ["crates/thornyui", "crates/thornyui-app", "examples"]
+
+[workspace.package]
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
-description = "Reusable controls and styling for wgpu applications"
-
-[dependencies]
-bytemuck = "1.25"
-cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash", "fontconfig"] }
-etagere = "0.3"
-png = "0.18"
-pollster = "1"
-resvg = { version = "0.45", default-features = false }
-sys-locale = "0.3"
-unicode-script = "0.5.8"
-wgpu = { version = "30", default-features = false, features = ["vulkan", "gles", "metal", "dx12", "wgsl", "std"] }
-
-[workspace]
-members = ["app"]
 
 [workspace.lints.rust]
 unsafe_code = "deny"
@@ -38,6 +25,3 @@ unwrap_used = "warn"
 dbg_macro = "warn"
 todo = "warn"
 allow_attributes_without_reason = "warn"
-
-[lints]
-workspace = true

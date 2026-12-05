@@ -2,7 +2,7 @@
 //! scrolling, overscroll bounce, overlay scrollbars, and surface vs list scrolling defaults.
 //!
 //! ```sh
-//! cargo run -p thornyui-app --example text_and_scroll
+//! cargo run --example text_and_scroll
 //! ```
 use thornyui_app::{
     App, AppContext, AppEvent, Decorations, Element, Key, Overflow, ScrollAxes, ScrollPolicy,

@@ -19,7 +19,7 @@ sha256=edafc173b6f56a3e1564933e272a54aaa9fe158d330e6a415d57b44ab880fe2b
 url="https://github.com/cage-kiosk/cage/releases/download/v$version/cage-$version.tar.gz"
 
 here=$(cd "$(dirname "$0")" && pwd)
-root=$(cd "$here/../../.." && pwd)
+root=$(cd "$here/../../../.." && pwd)
 work="$root/target/thornyui-cage"
 mkdir -p "$work"
 cd "$work"
