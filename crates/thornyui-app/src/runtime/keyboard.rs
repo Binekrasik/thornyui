@@ -27,6 +27,9 @@ pub(super) fn key(keysym: Keysym) -> Key {
 }
 
 /// A key event from xkbcommon's interpretation of a key.
+///
+/// Compositors that repeat keys themselves send each repeat without the text xkbcommon gives a
+/// press, so a repeat types the character of its keysym, which already reflects the modifiers.
 pub(super) fn key_event(
     event: &keyboard::KeyEvent,
     pressed: bool,
@@ -37,7 +40,15 @@ pub(super) fn key_event(
         key: key(event.keysym),
         pressed,
         repeat,
-        text: if pressed { event.utf8.clone() } else { None },
+        text: match &event.utf8 {
+            _ if !pressed => None,
+            None if repeat => event
+                .keysym
+                .key_char()
+                .filter(|character| !character.is_control())
+                .map(String::from),
+            utf8 => utf8.clone(),
+        },
         modifiers,
     }
 }
@@ -53,7 +64,7 @@ pub(super) const fn modifiers(modifiers: keyboard::Modifiers) -> Modifiers {
 
 #[cfg(test)]
 mod tests {
-    use super::{Key, Keysym, key};
+    use super::{Key, Keysym, Modifiers, key, key_event, keyboard};
 
     #[test]
     fn keysyms_map_to_named_keys_and_characters() {
@@ -66,5 +77,33 @@ mod tests {
         assert_eq!(key(Keysym::greater), Key::Character(">".to_owned()));
         assert_eq!(key(Keysym::F1), Key::Other);
         assert_eq!(key(Keysym::Shift_L), Key::Other);
+    }
+
+    fn sctk_event(keysym: Keysym, utf8: Option<&str>) -> keyboard::KeyEvent {
+        keyboard::KeyEvent {
+            time: 0,
+            raw_code: 0,
+            keysym,
+            utf8: utf8.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn repeats_without_text_type_their_keysym() {
+        let modifiers = Modifiers::default();
+        let repeat = key_event(&sctk_event(Keysym::A, None), true, true, modifiers);
+        assert_eq!(repeat.text.as_deref(), Some("A"));
+        assert!(repeat.repeat);
+        let backspace = key_event(&sctk_event(Keysym::BackSpace, None), true, true, modifiers);
+        assert_eq!(backspace.text, None);
+        let composing = key_event(
+            &sctk_event(Keysym::dead_acute, None),
+            true,
+            false,
+            modifiers,
+        );
+        assert_eq!(composing.text, None);
+        let release = key_event(&sctk_event(Keysym::a, None), false, false, modifiers);
+        assert_eq!(release.text, None);
     }
 }

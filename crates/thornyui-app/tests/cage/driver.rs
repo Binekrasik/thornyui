@@ -65,7 +65,7 @@ const KEYMAP: &str = "xkb_keymap {
 };\n\0";
 
 /// The evdev key code for `character` on a US layout, and whether it needs Shift.
-fn key_for(character: char) -> Option<(u32, bool)> {
+pub(super) fn key_for(character: char) -> Option<(u32, bool)> {
     const ROWS: [(&str, u32); 4] = [
         ("1234567890", 2),
         ("qwertyuiop", 16),
@@ -271,6 +271,17 @@ impl Driver {
         if mask != 0 {
             keyboard.modifiers(0, 0, 0, 0);
         }
+        self.sync()
+    }
+
+    /// Holds `code` down for `held`, then releases it.
+    pub(super) fn hold(&mut self, code: u32, held: Duration) -> Result<(), String> {
+        let keyboard = self.keyboard.as_ref().ok_or("no keyboard attached")?;
+        keyboard.key(self.time, code, 1);
+        self.sync()?;
+        std::thread::sleep(held);
+        let keyboard = self.keyboard.as_ref().ok_or("no keyboard attached")?;
+        keyboard.key(self.time + 1, code, 0);
         self.sync()
     }
 

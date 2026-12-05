@@ -210,7 +210,7 @@ pub enum AppEvent {
     Maximized(bool),
     /// The window entered or left fullscreen.
     Fullscreen(bool),
-    /// A key press no widget handled.
+    /// A key press no widget handled, repeats of a held key included: see [`KeyEvent::repeat`].
     Key(KeyEvent),
     /// Input method text with no widget to take it.
     Text(String),

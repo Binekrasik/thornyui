@@ -3,7 +3,7 @@
 //! surface vs list-like scrolling defaults.
 use super::{
     APP_ID,
-    driver::{Driver, KEY_BACKSPACE, KEY_DOWN, KEY_END, KEY_ENTER, KEY_HOME, KEY_UP},
+    driver::{Driver, KEY_BACKSPACE, KEY_DOWN, KEY_END, KEY_ENTER, KEY_HOME, KEY_UP, key_for},
     session::{Rect, Session, check, numbers, step},
 };
 use std::{collections::HashMap, thread, time::Duration};
@@ -163,6 +163,18 @@ fn test_text_input_and_area(
     session.expect_line("app lab input hello")?;
     driver.tap(KEY_ENTER, false)?;
     session.expect_line("app lab input submit hello")?;
+    // A held key repeats at the keyboard's rate, but a held Enter submits once.
+    driver.hold(KEY_ENTER, Duration::from_millis(1000))?;
+    session.expect_line("app lab input submit hello")?;
+    driver.type_text("!")?;
+    session.expect_without(
+        "typing after a held Enter",
+        |line| line == "app lab input hello!",
+        |line| line.starts_with("app lab input submit"),
+    )?;
+    let (x, _) = key_for('x').ok_or("no key for x")?;
+    driver.hold(x, Duration::from_millis(1200))?;
+    session.expect_line("app lab input hello!xxxx")?;
 
     // TextArea: multi-line entry, vertical arrow navigation, undo/redo, Ctrl+Enter submit.
     driver.click_at(area.center())?;

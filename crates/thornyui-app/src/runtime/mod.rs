@@ -266,6 +266,9 @@ struct Seat {
     clipboard_text: Option<String>,
     text_input: Option<TextInput>,
     keyboard_focus: Option<WindowId>,
+    /// The raw codes of the keys held down in the focused window. A press of a key already
+    /// down is a repeat: compositors forward an input method's repeats as plain presses.
+    keys_down: Vec<u32>,
     pointer_focus: Option<WindowId>,
     touch_focus: HashMap<i32, WindowId>,
     /// The seat's tablets and their tools.
@@ -1039,6 +1042,7 @@ impl<A: App> State<A> {
             Input::Key(KeyEvent {
                 key: Key::Escape,
                 pressed: true,
+                repeat: false,
                 ..
             })
         );

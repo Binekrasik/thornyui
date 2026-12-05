@@ -162,7 +162,8 @@ pub struct KeyEvent {
     pub key: Key,
     /// Whether the key went down; `false` for a release.
     pub pressed: bool,
-    /// Whether this press repeats because the key is held.
+    /// Whether this press repeats because the key is held. Commands that should run once per
+    /// press, such as saving, ignore presses where this is `true`.
     pub repeat: bool,
     /// The text the key types, if any, before shortcuts are considered.
     pub text: Option<String>,

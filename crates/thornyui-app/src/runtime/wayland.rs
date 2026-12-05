@@ -329,6 +329,7 @@ impl<A: App> SeatHandler for State<A> {
                 if let Some(text_input) = self.seat.text_input.take() {
                     text_input.proxy.destroy();
                 }
+                self.seat.keys_down.clear();
                 if let Some(id) = self.seat.keyboard_focus.take() {
                     self.focus(id, false);
                 }
@@ -382,12 +383,13 @@ impl<A: App> KeyboardHandler for State<A> {
         _: &WlKeyboard,
         surface: &WlSurface,
         _: u32,
-        _: &[u32],
+        keys: &[u32],
         _: &[Keysym],
     ) {
         let Some(id) = self.window_for(surface) else {
             return;
         };
+        self.seat.keys_down = keys.to_vec();
         if let Some(previous) = self.seat.keyboard_focus.replace(id)
             && previous != id
         {
@@ -409,6 +411,7 @@ impl<A: App> KeyboardHandler for State<A> {
         };
         if self.seat.keyboard_focus == Some(id) {
             self.seat.keyboard_focus = None;
+            self.seat.keys_down.clear();
         }
         self.focus(id, false);
     }
@@ -422,7 +425,11 @@ impl<A: App> KeyboardHandler for State<A> {
         event: KeyEvent,
     ) {
         self.seat.serial = Some(serial);
-        self.key(&event, true, false);
+        let repeat = self.seat.keys_down.contains(&event.raw_code);
+        if !repeat {
+            self.seat.keys_down.push(event.raw_code);
+        }
+        self.key(&event, true, repeat);
     }
 
     fn repeat_key(
@@ -444,6 +451,7 @@ impl<A: App> KeyboardHandler for State<A> {
         _: u32,
         event: KeyEvent,
     ) {
+        self.seat.keys_down.retain(|code| *code != event.raw_code);
         self.key(&event, false, false);
     }
 

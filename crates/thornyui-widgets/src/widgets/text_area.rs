@@ -777,6 +777,7 @@ impl<M: Clone> TextArea<M> {
         };
         match action {
             EditAction::Ignored => Status::Ignored,
+            EditAction::Unchanged => Status::Handled,
             EditAction::Moved => {
                 self.sync_scroll_and_caret(cx, &self.value, true);
                 cx.request_paint();
@@ -797,7 +798,9 @@ impl<M: Clone> TextArea<M> {
             }
             EditAction::Submit => match &self.on_submit {
                 Some(message) => {
-                    cx.emit(message.clone());
+                    if !key.repeat {
+                        cx.emit(message.clone());
+                    }
                     Status::Handled
                 }
                 None => Status::Ignored,

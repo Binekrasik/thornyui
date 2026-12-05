@@ -181,6 +181,9 @@ pub enum EditAction {
     Ignored,
     /// Selection or caret moved; repaint and keep caret visible.
     Moved,
+    /// The key was handled and nothing changed: a held key repeating a command that runs once
+    /// per press.
+    Unchanged,
     /// Text content changed; emit the new value.
     Edited(String),
     /// Copy the selected text to the clipboard.
@@ -454,6 +457,9 @@ impl EditState {
 }
 
 /// Handles keyboard navigation, selection, clipboard shortcuts, undo/redo and editing.
+///
+/// A held key repeats everything except select all, copy and cut, which return
+/// [`EditAction::Unchanged`] on repeats. Widgets submit only on a press that is not a repeat.
 #[expect(
     clippy::too_many_arguments,
     reason = "pure key handler taking text, state, layout and editing flags"
@@ -480,7 +486,10 @@ pub fn handle_key(
         if matches!(action, EditAction::Moved) {
             state.break_undo_group();
         }
-        if !matches!(action, EditAction::Ignored | EditAction::Copy(_)) {
+        if !matches!(
+            action,
+            EditAction::Ignored | EditAction::Unchanged | EditAction::Copy(_)
+        ) {
             state.reset_blink(now);
         }
         return action;
@@ -550,6 +559,8 @@ fn handle_shortcut(
         return None;
     };
     match ch.to_ascii_lowercase().as_str() {
+        "a" | "c" if key.repeat => Some(EditAction::Unchanged),
+        "x" if editable && key.repeat => Some(EditAction::Unchanged),
         "a" => {
             state.selection = Selection {
                 anchor: 0,

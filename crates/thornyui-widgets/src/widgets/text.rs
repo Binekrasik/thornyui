@@ -316,6 +316,7 @@ impl<M> Widget<M> for Text {
                         cx.copy(copied);
                         Status::Handled
                     }
+                    EditAction::Unchanged => Status::Handled,
                     EditAction::Ignored
                     | EditAction::Edited(_)
                     | EditAction::Cut { .. }

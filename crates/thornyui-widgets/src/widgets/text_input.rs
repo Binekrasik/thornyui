@@ -145,6 +145,7 @@ impl<M> TextInput<M> {
         };
         match action {
             EditAction::Ignored => Status::Ignored,
+            EditAction::Unchanged => Status::Handled,
             EditAction::Moved => {
                 self.update_scroll(cx);
                 cx.request_paint();
@@ -165,7 +166,9 @@ impl<M> TextInput<M> {
             }
             EditAction::Submit => match &self.on_submit {
                 Some(message) => {
-                    cx.emit(message.clone());
+                    if !key.repeat {
+                        cx.emit(message.clone());
+                    }
                     Status::Handled
                 }
                 None => Status::Ignored,

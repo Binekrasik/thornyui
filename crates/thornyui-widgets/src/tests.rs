@@ -104,6 +104,28 @@ impl<S, M> Harness<S, M> {
         unhandled
     }
 
+    /// Presses `key`, repeats it `repeats` times as if held, then releases it. Returns what each
+    /// press and repeat left unhandled.
+    fn hold_with(
+        &mut self,
+        key: Key,
+        text: Option<&str>,
+        modifiers: Modifiers,
+        repeats: usize,
+    ) -> Vec<Option<Unhandled>> {
+        let mut event = KeyEvent::press(key, text);
+        event.modifiers = modifiers;
+        let mut unhandled = vec![self.input(Input::Key(event.clone()))];
+        event.repeat = true;
+        for _ in 0..repeats {
+            unhandled.push(self.input(Input::Key(event.clone())));
+        }
+        event.pressed = false;
+        event.repeat = false;
+        self.input(Input::Key(event));
+        unhandled
+    }
+
     fn type_text(&mut self, typed: &str) {
         for character in typed.chars() {
             let text = character.to_string();
@@ -623,6 +645,57 @@ fn text_input_selection_clipboard_and_undo_redo() {
     assert_eq!(harness.state.value, "");
     harness.press_with(Key::Character("y".into()), Some("y"), ctrl);
     assert_eq!(harness.state.value, "pasted text");
+}
+
+#[test]
+fn held_keys_repeat_editing_but_not_one_shot_commands() {
+    let mut harness = form();
+    harness.click("input");
+    let none = Modifiers::default();
+    let ctrl = Modifiers {
+        control: true,
+        ..Modifiers::default()
+    };
+
+    harness.hold_with(Key::Character("x".into()), Some("x"), none, 2);
+    assert_eq!(harness.state.value, "xxx");
+    harness.hold_with(Key::Backspace, None, none, 1);
+    assert_eq!(harness.state.value, "x");
+
+    // Three undo groups, split by caret moves; a held Ctrl+Z undoes all of them.
+    harness.press(Key::ArrowLeft, None);
+    harness.press(Key::ArrowRight, None);
+    harness.type_text("y");
+    harness.press(Key::ArrowLeft, None);
+    harness.press(Key::ArrowRight, None);
+    harness.type_text("z");
+    assert_eq!(harness.state.value, "xyz");
+    harness.hold_with(Key::Character("z".into()), Some("z"), ctrl, 2);
+    assert_eq!(harness.state.value, "xxx");
+    harness.hold_with(Key::Character("y".into()), Some("y"), ctrl, 1);
+    assert_eq!(harness.state.value, "xy");
+
+    // A held Ctrl+V asks for the clipboard on every repeat.
+    harness.hold_with(Key::Character("v".into()), Some("v"), ctrl, 2);
+    assert_eq!(harness.ui.take_clipboard_requests().len(), 3);
+
+    // Select all, copy, cut and submit run once per press, and their repeats stay handled.
+    harness.press_with(Key::Character("a".into()), Some("a"), ctrl);
+    let unhandled = harness.hold_with(Key::Character("c".into()), Some("c"), ctrl, 2);
+    assert!(unhandled.iter().all(Option::is_none), "{unhandled:?}");
+    assert_eq!(
+        harness.ui.take_clipboard_requests(),
+        [ClipboardRequest::Copy("xy".to_owned())]
+    );
+    let unhandled = harness.hold_with(Key::Enter, Some("\r"), none, 2);
+    assert!(unhandled.iter().all(Option::is_none), "{unhandled:?}");
+    assert_eq!(harness.state.submitted, ["xy"]);
+    harness.hold_with(Key::Character("x".into()), Some("x"), ctrl, 2);
+    assert_eq!(harness.state.value, "");
+    assert_eq!(
+        harness.ui.take_clipboard_requests(),
+        [ClipboardRequest::Copy("xy".to_owned())]
+    );
 }
 
 #[test]
