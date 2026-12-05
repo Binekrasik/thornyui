@@ -6,7 +6,7 @@ use crate::{
 use thornyui::Bounds;
 
 /// A region that moves the window: dragging it with the primary button moves the window, a
-/// double click maximizes or restores it, and a secondary click opens the compositor's window
+/// double click maximizes or restores it, and a secondary click opens the window system's window
 /// menu.
 ///
 /// Interactive widgets inside it, such as buttons, keep their own behavior; the rest of the

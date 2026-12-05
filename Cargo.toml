@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/thornyui", "crates/thornyui-app", "examples"]
+members = ["crates/thornyui", "crates/thornyui-widgets", "crates/thornyui-app", "examples"]
 
 [workspace.package]
 edition = "2024"

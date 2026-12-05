@@ -1,7 +1,7 @@
 use crate::{
     event::{Event, PointerButton},
     ui::{EventCx, LayoutCx, PaintCx, Size, Status, Widget},
-    window::WindowAction,
+    window::WindowRequest,
 };
 use thornyui::{
     Glyph, Rgba, Theme,
@@ -21,8 +21,8 @@ pub enum WindowControl {
     /// Maximizes a floating window and restores a maximized one. It shows the restore glyph
     /// while the window is maximized and does nothing in a window that cannot be resized.
     Maximize,
-    /// Asks to close the window, which [`App::close_requested`](crate::App::close_requested)
-    /// may refuse. Its hover warns in the theme's destructive color.
+    /// Asks to close the window, which the application may refuse. Its hover warns in the
+    /// theme's destructive color.
     Close,
 }
 
@@ -30,12 +30,12 @@ impl WindowControl {
     /// The minimize, maximize and close controls in their usual order.
     pub const ALL: [Self; 3] = [Self::Minimize, Self::Maximize, Self::Close];
 
-    /// The action the control sends.
-    pub const fn action(self) -> WindowAction {
+    /// The request the control sends.
+    pub const fn request(self) -> WindowRequest {
         match self {
-            Self::Minimize => WindowAction::Minimize,
-            Self::Maximize => WindowAction::ToggleMaximize,
-            Self::Close => WindowAction::Close,
+            Self::Minimize => WindowRequest::Minimize,
+            Self::Maximize => WindowRequest::ToggleMaximize,
+            Self::Close => WindowRequest::Close,
         }
     }
 
@@ -153,7 +153,7 @@ impl<M> Widget<M> for WindowButton {
                 button: PointerButton::Left,
             } => {
                 if cx.bounds().contains(*x, *y) {
-                    cx.window_action(self.control.action());
+                    cx.window_request(self.control.request());
                 }
                 cx.request_paint();
                 Status::Handled

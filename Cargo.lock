@@ -1358,7 +1358,7 @@ dependencies = [
  "raw-window-handle",
  "smithay-client-toolkit",
  "thornyui",
- "unicode-segmentation",
+ "thornyui-widgets",
  "wayland-backend",
  "wayland-client",
  "wayland-protocols",
@@ -1372,6 +1372,14 @@ version = "0.0.0"
 dependencies = [
  "thornyui",
  "thornyui-app",
+]
+
+[[package]]
+name = "thornyui-widgets"
+version = "0.1.0"
+dependencies = [
+ "thornyui",
+ "unicode-segmentation",
 ]
 
 [[package]]

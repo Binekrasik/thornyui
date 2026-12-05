@@ -1,9 +1,9 @@
 //! One open window: its Wayland role object, wgpu surface, widget tree and frame state.
 use super::{gpu::Target, icon::IconBuffers};
 use crate::{
+    Size, Ui,
     event::Cursor,
     settings::{Icon, LayerSettings, PopupPlacement, WindowId, WindowKind},
-    ui::{Size, Ui},
     window::WindowState,
 };
 use smithay_client_toolkit::shell::{

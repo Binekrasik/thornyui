@@ -1,8 +1,8 @@
 //! The application model: state, messages, and per-window views and details.
 use crate::{
+    Element, Size,
     event::KeyEvent,
     settings::{Icon, WindowId, WindowSettings},
-    ui::{Element, Size},
     widgets::title_bar,
     window::{Decorations, WindowAction, WindowState},
 };

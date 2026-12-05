@@ -103,7 +103,7 @@ pub enum TitleAlign {
 /// Every part can change:
 ///
 /// ```
-/// use thornyui_app::{Decorations, widgets::{TitleAlign, WindowControls, button, text_input, title_bar}};
+/// use thornyui_widgets::{Decorations, widgets::{TitleAlign, WindowControls, button, text_input, title_bar}};
 ///
 /// #[derive(Clone)]
 /// enum Message { Back, Search(String), Menu }

@@ -73,38 +73,31 @@
 //! can change any part of it, replace it with any element, remove it or hand decorations to the
 //! compositor. The [`window`] module describes the parts.
 //!
-//! [`Ui`] is the window-independent core: it lays out, paints and routes [`Input`] without a
-//! window, which is how the widgets are tested.
+//! # Widgets
+//!
+//! The widget tree, its layout and input handling and the built-in widgets come from
+//! [`thornyui_widgets`], which works without a window. This crate re-exports them, so an
+//! application needs only `thornyui-app`.
 mod app;
-pub mod event;
 mod runtime;
-pub mod scroll;
 pub mod settings;
-pub mod text_edit;
-mod ui;
-pub mod widgets;
 pub mod window;
 
-#[cfg(test)]
-mod tests;
-#[cfg(test)]
-mod window_tests;
-
 pub use app::{App, AppContext, AppEvent};
-pub use event::{
-    Cursor, Event, Input, Key, KeyEvent, Modifiers, PointerButton, PointerKind, ScrollEvent,
-    ScrollSource, ScrollUnit, Stylus, StylusTool,
-};
 pub use runtime::{Error, run};
-pub use scroll::{ScrollAxes, ScrollPolicy, ScrollbarVisibility};
 pub use settings::{
     Anchor, Icon, KeyboardInteractivity, Layer, LayerSettings, Margin, PopupConstraints, PopupEdge,
     PopupPlacement, PopupSettings, ToplevelSettings, WindowId, WindowKind, WindowSettings,
 };
-pub use text_edit::CursorBlink;
 pub use thornyui;
-pub use ui::{
-    Axis, ClipboardRequest, Element, EventCx, LayoutCx, MULTI_CLICK_DISTANCE, MULTI_CLICK_INTERVAL,
-    PaintCx, Size, Status, Ui, Unhandled, Widget, WidgetExt, WidgetId,
+pub use thornyui_widgets;
+pub use thornyui_widgets::{
+    Axis, ClipboardRequest, Cursor, CursorBlink, Element, Event, EventCx, Input, Key, KeyEvent,
+    LayoutCx, MULTI_CLICK_DISTANCE, MULTI_CLICK_INTERVAL, Modifiers, PaintCx, PointerButton,
+    PointerKind, ScrollAxes, ScrollEvent, ScrollPolicy, ScrollSource, ScrollUnit,
+    ScrollbarVisibility, Size, Status, Stylus, StylusTool, Ui, Unhandled, Widget, WidgetExt,
+    WidgetId, event, hstack, scroll, text_edit, vstack, widgets,
 };
-pub use window::{Decorations, Overflow, ResizeEdge, WindowAction, WindowState, decorate};
+pub use window::{
+    Decorations, Overflow, ResizeEdge, WindowAction, WindowRequest, WindowState, decorate,
+};

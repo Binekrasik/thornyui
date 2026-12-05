@@ -16,6 +16,7 @@
 //! While the compositor resizes a toplevel interactively, the window's swapchain keeps room to
 //! grow and its viewport crops the images to the window, so most sizes skip reconfiguring the
 //! swapchain, which waits for the GPU to go idle.
+mod desktop;
 mod gpu;
 mod icon;
 mod keyboard;
@@ -24,6 +25,7 @@ mod tablet;
 mod wayland;
 
 use crate::{
+    ClipboardRequest, Size, Ui, Unhandled, WidgetExt, WidgetId,
     app::{App, AppContext, AppEvent, Command},
     event::{Cursor, Input, Key, KeyEvent, Modifiers, PointerButton},
     scroll::{ScrollAxes, ScrollPolicy},
@@ -32,7 +34,6 @@ use crate::{
         ToplevelSettings, WindowId, WindowKind, WindowSettings,
     },
     text_edit::CursorBlink,
-    ui::{ClipboardRequest, Size, Ui, Unhandled, WidgetExt, WidgetId},
     widgets::scroll_view,
     window::{ResizeEdge, WindowAction, WindowState, decorate},
 };
@@ -388,7 +389,7 @@ impl<A: App> State<A> {
             started: false,
             exit: false,
             reduce_motion: std::env::var_os("THORNYUI_REDUCE_MOTION").is_some(),
-            cursor_blink: CursorBlink::system(),
+            cursor_blink: desktop::cursor_blink(),
             retry: false,
             error: None,
         })
@@ -1064,7 +1065,7 @@ impl<A: App> State<A> {
             return;
         };
         let messages = window.ui.take_messages();
-        let actions = window.ui.take_window_actions();
+        let requests = window.ui.take_window_requests();
         let clipboard = window.ui.take_clipboard_requests();
         self.deliver(Some(id), messages);
         for request in clipboard {
@@ -1073,8 +1074,8 @@ impl<A: App> State<A> {
                 ClipboardRequest::Paste(target) => self.request_paste(id, target),
             }
         }
-        for action in actions {
-            self.perform(id, action);
+        for request in requests {
+            self.perform(id, request.into());
         }
     }
 

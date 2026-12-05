@@ -10,7 +10,7 @@ use crate::{
         ScrollSource, ScrollUnit, Stylus,
     },
     text_edit::CursorBlink,
-    window::{WindowAction, WindowState},
+    window::{WindowRequest, WindowState},
 };
 use std::{
     any::Any,
@@ -542,7 +542,7 @@ impl<'a> PaintCx<'a> {
 /// What event handling code may use, for the element receiving the event.
 pub struct EventCx<'a, M> {
     messages: &'a mut Vec<M>,
-    actions: &'a mut Vec<WindowAction>,
+    requests: &'a mut Vec<WindowRequest>,
     clipboard: &'a mut Vec<ClipboardRequest>,
     local_clipboard: &'a mut Option<String>,
     ime_cursors: &'a mut HashMap<WidgetId, Bounds>,
@@ -567,7 +567,7 @@ pub struct EventCx<'a, M> {
 }
 
 impl<'a, M> EventCx<'a, M> {
-    /// Sends `message` to the application's `update`.
+    /// Sends `message` to the application, which the host collects with [`Ui::take_messages`].
     pub fn emit(&mut self, message: M) {
         self.messages.push(message);
         *self.repaint = true;
@@ -603,8 +603,8 @@ impl<'a, M> EventCx<'a, M> {
 
     /// Asks the window system to act on the window, for example to start moving it while the
     /// pointer button that pressed this widget is held.
-    pub fn window_action(&mut self, action: WindowAction) {
-        self.actions.push(action);
+    pub fn window_request(&mut self, request: WindowRequest) {
+        self.requests.push(request);
     }
 
     /// Places `text` on the clipboard.
@@ -613,7 +613,7 @@ impl<'a, M> EventCx<'a, M> {
         self.clipboard.push(ClipboardRequest::Copy(text));
     }
 
-    /// Asks the runtime to read clipboard text and deliver it via [`Event::Paste`].
+    /// Asks the host to read clipboard text and deliver it via [`Event::Paste`].
     pub fn request_paste(&mut self) {
         self.clipboard.push(ClipboardRequest::Paste(self.id));
     }
@@ -807,7 +807,7 @@ pub struct Ui<M> {
     states: States,
     ime_cursors: HashMap<WidgetId, Bounds>,
     messages: Vec<M>,
-    actions: Vec<WindowAction>,
+    requests: Vec<WindowRequest>,
     clipboard_requests: Vec<ClipboardRequest>,
     local_clipboard: Option<String>,
     needs_arrange: HashSet<WidgetId>,
@@ -845,7 +845,7 @@ impl<M> Ui<M> {
             states: States::new(),
             ime_cursors: HashMap::new(),
             messages: Vec::new(),
-            actions: Vec::new(),
+            requests: Vec::new(),
             clipboard_requests: Vec::new(),
             local_clipboard: None,
             needs_arrange: HashSet::new(),
@@ -1164,7 +1164,7 @@ impl<M> Ui<M> {
     /// Routes `input` to widgets and returns what none of them handled.
     ///
     /// Messages the widgets emit wait in [`Ui::take_messages`], and their requests of the window
-    /// in [`Ui::take_window_actions`].
+    /// in [`Ui::take_window_requests`].
     pub fn input(&mut self, input: Input, text: &mut TextSystem) -> Option<Unhandled> {
         self.input_at(input, Instant::now(), text)
     }
@@ -1892,11 +1892,11 @@ impl<M> Ui<M> {
         let Some(element) = self.root.as_mut().and_then(|root| find_mut(root, id)) else {
             return Status::Ignored;
         };
-        let actions = self.actions.len();
+        let requests = self.requests.len();
         let mut captured = false;
         let mut cx = EventCx {
             messages: &mut self.messages,
-            actions: &mut self.actions,
+            requests: &mut self.requests,
             clipboard: &mut self.clipboard_requests,
             local_clipboard: &mut self.local_clipboard,
             ime_cursors: &mut self.ime_cursors,
@@ -1928,9 +1928,9 @@ impl<M> Ui<M> {
         }
         // A move or resize carries the window along with the pointer, so the next press lands
         // where the last one did without being a double click.
-        if self.actions[actions..]
+        if self.requests[requests..]
             .iter()
-            .any(|action| matches!(action, WindowAction::Drag | WindowAction::Resize(_)))
+            .any(|request| matches!(request, WindowRequest::Drag | WindowRequest::Resize(_)))
         {
             self.last_click = None;
         }
@@ -1969,9 +1969,9 @@ impl<M> Ui<M> {
         std::mem::take(&mut self.messages)
     }
 
-    /// The window actions widgets asked for since the last call, oldest first.
-    pub fn take_window_actions(&mut self) -> Vec<WindowAction> {
-        std::mem::take(&mut self.actions)
+    /// The window requests widgets asked for since the last call, oldest first.
+    pub fn take_window_requests(&mut self) -> Vec<WindowRequest> {
+        std::mem::take(&mut self.requests)
     }
 
     /// The clipboard requests widgets emitted since the last call, oldest first.

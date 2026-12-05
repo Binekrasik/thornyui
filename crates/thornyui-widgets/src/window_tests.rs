@@ -2,7 +2,7 @@
 //! resize borders, driven through a [`Ui`] the way the runtime drives it.
 use crate::{
     Decorations, Element, Input, Key, KeyEvent, PointerButton, ResizeEdge, Size, Ui, WidgetExt,
-    WindowAction, WindowState, decorate,
+    WindowRequest, WindowState, decorate,
     event::Cursor,
     hstack, vstack,
     widgets::{
@@ -26,7 +26,7 @@ struct Decorated<S, M> {
     ui: Ui<M>,
     text: TextSystem,
     now: Instant,
-    actions: Vec<WindowAction>,
+    requests: Vec<WindowRequest>,
 }
 
 impl<S, M: 'static> Decorated<S, M> {
@@ -51,7 +51,7 @@ impl<S, M: 'static> Decorated<S, M> {
             ui,
             text: TextSystem::bundled_only(),
             now: Instant::now(),
-            actions: Vec::new(),
+            requests: Vec::new(),
         };
         window.rebuild();
         window
@@ -73,7 +73,7 @@ impl<S, M: 'static> Decorated<S, M> {
 
     fn input(&mut self, input: Input) {
         self.ui.input_at(input, self.now, &mut self.text);
-        self.actions.extend(self.ui.take_window_actions());
+        self.requests.extend(self.ui.take_window_requests());
         let messages = self.ui.take_messages();
         if !messages.is_empty() {
             for message in messages {
@@ -88,8 +88,8 @@ impl<S, M: 'static> Decorated<S, M> {
         self.now += duration;
     }
 
-    fn take_actions(&mut self) -> Vec<WindowAction> {
-        std::mem::take(&mut self.actions)
+    fn take_requests(&mut self) -> Vec<WindowRequest> {
+        std::mem::take(&mut self.requests)
     }
 
     fn find(&mut self, name: &str) -> Option<Bounds> {
@@ -270,17 +270,17 @@ fn the_default_title_bar_sits_above_the_content() {
 }
 
 #[test]
-fn window_buttons_send_their_actions() {
+fn window_buttons_send_their_requests() {
     let mut window = notes();
     window.click("title-bar.minimize");
     window.click("title-bar.maximize");
     window.click("title-bar.close");
     assert_eq!(
-        window.take_actions(),
+        window.take_requests(),
         [
-            WindowAction::Minimize,
-            WindowAction::ToggleMaximize,
-            WindowAction::Close
+            WindowRequest::Minimize,
+            WindowRequest::ToggleMaximize,
+            WindowRequest::Close
         ]
     );
     let (x, y) = window.center("title-bar.close");
@@ -289,7 +289,7 @@ fn window_buttons_send_their_actions() {
     window.move_to(200.0, 200.0);
     window.button(PointerButton::Left, false);
     assert_eq!(
-        window.take_actions(),
+        window.take_requests(),
         [],
         "releasing away from a window button cancels it"
     );
@@ -300,7 +300,7 @@ fn the_title_bar_moves_the_window_only_after_a_drag() {
     let mut window = notes();
     window.click_at(200.0, 16.0);
     assert_eq!(
-        window.take_actions(),
+        window.take_requests(),
         [],
         "a click does not move the window"
     );
@@ -309,11 +309,11 @@ fn the_title_bar_moves_the_window_only_after_a_drag() {
     window.move_to(200.0, 16.0);
     window.button(PointerButton::Left, true);
     window.move_to(202.0, 17.0);
-    assert_eq!(window.take_actions(), [], "a small wobble stays a click");
+    assert_eq!(window.take_requests(), [], "a small wobble stays a click");
     window.move_to(210.0, 18.0);
     window.move_to(260.0, 18.0);
     window.button(PointerButton::Left, false);
-    assert_eq!(window.take_actions(), [WindowAction::Drag]);
+    assert_eq!(window.take_requests(), [WindowRequest::Drag]);
 
     window.wait(Duration::from_secs(1));
     let (x, y) = window.center("title-bar.title");
@@ -322,8 +322,8 @@ fn the_title_bar_moves_the_window_only_after_a_drag() {
     window.move_to(x + 20.0, y);
     window.input(Input::PointerLeft);
     assert_eq!(
-        window.take_actions(),
-        [WindowAction::Drag],
+        window.take_requests(),
+        [WindowRequest::Drag],
         "the title text moves the window too"
     );
 }
@@ -334,14 +334,14 @@ fn double_clicks_maximize_and_secondary_clicks_open_the_window_menu() {
     window.click_at(200.0, 16.0);
     window.wait(Duration::from_millis(150));
     window.click_at(201.0, 16.0);
-    assert_eq!(window.take_actions(), [WindowAction::ToggleMaximize]);
+    assert_eq!(window.take_requests(), [WindowRequest::ToggleMaximize]);
 
     window.wait(Duration::from_secs(2));
     window.click_at(200.0, 16.0);
     window.wait(Duration::from_secs(1));
     window.click_at(200.0, 16.0);
     assert_eq!(
-        window.take_actions(),
+        window.take_requests(),
         [],
         "slow clicks are two single clicks"
     );
@@ -351,7 +351,7 @@ fn double_clicks_maximize_and_secondary_clicks_open_the_window_menu() {
     window.wait(Duration::from_millis(100));
     window.click_at(250.0, 16.0);
     assert_eq!(
-        window.take_actions(),
+        window.take_requests(),
         [],
         "distant clicks are two single clicks"
     );
@@ -360,8 +360,8 @@ fn double_clicks_maximize_and_secondary_clicks_open_the_window_menu() {
     window.button(PointerButton::Right, true);
     window.button(PointerButton::Right, false);
     assert_eq!(
-        window.take_actions(),
-        [WindowAction::ShowMenu { x: 120.0, y: 10.0 }]
+        window.take_requests(),
+        [WindowRequest::ShowMenu { x: 120.0, y: 10.0 }]
     );
 
     window.set_window(|state| state.resizable = false);
@@ -369,7 +369,7 @@ fn double_clicks_maximize_and_secondary_clicks_open_the_window_menu() {
     window.click_at(200.0, 16.0);
     window.click_at(200.0, 16.0);
     assert_eq!(
-        window.take_actions(),
+        window.take_requests(),
         [],
         "a window that cannot be resized does not maximize"
     );
@@ -432,10 +432,10 @@ fn resize_borders_follow_the_window_state() {
     window.click_at(200.0, 1.0);
     window.click_at(399.0, 299.0);
     assert_eq!(
-        window.take_actions(),
+        window.take_requests(),
         [
-            WindowAction::Resize(ResizeEdge::Top),
-            WindowAction::Resize(ResizeEdge::BottomRight)
+            WindowRequest::Resize(ResizeEdge::Top),
+            WindowRequest::Resize(ResizeEdge::BottomRight)
         ]
     );
 
@@ -443,8 +443,8 @@ fn resize_borders_follow_the_window_state() {
     assert_eq!(cursor_at(&mut window, 1.0, 150.0), Cursor::Default);
     window.click_at(399.0, 1.0);
     assert_eq!(
-        window.take_actions(),
-        [WindowAction::Close],
+        window.take_requests(),
+        [WindowRequest::Close],
         "a maximized window's corner belongs to the close button"
     );
 
@@ -564,7 +564,7 @@ fn custom_title_bars_hold_any_widget() {
     window.click("search");
     assert_eq!(window.focused_name().as_deref(), Some("search"));
     window.click("title-bar.close");
-    assert_eq!(window.take_actions(), [WindowAction::Close]);
+    assert_eq!(window.take_requests(), [WindowRequest::Close]);
 }
 
 #[test]
@@ -584,8 +584,8 @@ fn title_bars_can_be_built_from_parts() {
     window.click("x");
     window.click("back");
     assert_eq!(
-        window.take_actions(),
-        [WindowAction::Drag, WindowAction::Close]
+        window.take_requests(),
+        [WindowRequest::Drag, WindowRequest::Close]
     );
     assert_eq!(window.state.count, 1);
 }
@@ -864,8 +864,8 @@ fn a_click_right_after_a_drag_is_not_a_double_click() {
     window.wait(Duration::from_millis(100));
     window.click_at(200.0, 16.0);
     assert_eq!(
-        window.take_actions(),
-        [WindowAction::Drag],
+        window.take_requests(),
+        [WindowRequest::Drag],
         "the window moved with the pointer, so this is a new click"
     );
 }

@@ -10,7 +10,7 @@ description = "Windows, popups, layer surfaces, layout, input and widgets for Th
 log = "0.4"
 pollster = "1"
 thornyui = { path = "../thornyui" }
-unicode-segmentation = "1.12"
+thornyui-widgets = { path = "../thornyui-widgets" }
 raw-window-handle = "0.6"
 smithay-client-toolkit = { version = "0.20", default-features = false, features = ["calloop", "xkbcommon"] }
 wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }

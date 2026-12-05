@@ -852,7 +852,7 @@ impl ScrollState {
         self.x.is_animating() || self.y.is_animating() || bar_fading
     }
 
-    /// Handles a Wayland/pointer [`ScrollEvent`]. Returns `true` if the container consumed it.
+    /// Handles a pointer [`ScrollEvent`]. Returns `true` if the container consumed it.
     #[expect(
         clippy::too_many_arguments,
         reason = "scroll handling takes axes, policy, line height, snap hook and timing"

@@ -286,7 +286,7 @@ pub enum Input {
         /// Event timestamp in milliseconds.
         time_ms: u32,
     },
-    /// All active touch points were cancelled by the compositor.
+    /// All active touch points were cancelled by the window system.
     TouchCancel,
     /// A stylus came into range of the window or moved, hovering or touching it. The first
     /// event after [`Input::StylusLeft`] brings the stylus into range.

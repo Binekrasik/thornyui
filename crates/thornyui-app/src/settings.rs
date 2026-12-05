@@ -11,9 +11,11 @@
 //!
 //! Every window gets its own [`WindowId`], widget tree, theme, size, scale and frames. The
 //! [`App`](crate::App) builds each window's content and details from its state and the id.
-use crate::ui::Size;
+pub use thornyui_widgets::WindowKind;
+
 use std::{fmt, ops::BitOr, sync::Arc};
 use thornyui::{Bounds, Image};
+use thornyui_widgets::Size;
 
 /// Identifies one window of the application for as long as it is open.
 ///
@@ -36,18 +38,6 @@ impl fmt::Display for WindowId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(f)
     }
-}
-
-/// The kind of surface a window is.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum WindowKind {
-    /// An ordinary application window.
-    #[default]
-    Toplevel,
-    /// A popup placed relative to another window.
-    Popup,
-    /// A wlr layer shell surface.
-    Layer,
 }
 
 /// How to open a window; see the [module documentation](self).

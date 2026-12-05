@@ -8,12 +8,15 @@ text. `Renderer` draws a scene into any wgpu texture, such as a window
 surface's current frame. `Headless` owns its own device and returns frames as
 images, so it works with no window or display.
 
-The workspace holds two crates and the examples:
+The workspace holds three crates and the examples:
 
 - [`crates/thornyui`](crates/thornyui): the renderer, controls and styling.
+- [`crates/thornyui-widgets`](crates/thornyui-widgets): retained widgets,
+  layout, input routing and window decorations, independent of any window
+  system.
 - [`crates/thornyui-app`](crates/thornyui-app): windowed Wayland applications
-  built on `thornyui`.
-- [`examples`](examples): example programs for both crates. Run one from the
+  built on `thornyui-widgets`.
+- [`examples`](examples): example programs for the crates. Run one from the
   workspace root with `cargo run --example <name>`.
 
 ```toml
@@ -38,18 +41,20 @@ events with `Rect::contains`.
 `cargo run --example headless -- out.png` renders a sample Start panel
 offscreen and writes the result to `out.png`.
 
-## Applications
+## Widgets
 
-The `thornyui-app` crate builds windowed Wayland applications
-on top of this library. An application implements `App`: its state, the
-messages that change it, and a `view` that builds each window's widgets from
-the state. `thornyui_app::run` connects to the compositor, opens the first
-window, routes pointer and keyboard input to the widgets, passes their messages
-to `App::update`, and redraws with `Renderer` when something changes.
+The `thornyui-widgets` crate builds interfaces as a retained tree of widgets.
+An application builds `Element`s from its state, and a `Ui` keeps their
+identity across rebuilds, lays them out, paints them into a `Scene` and routes
+input to them. A `Ui` has no window of its own. Its host passes it the
+window's size, scale, state and input, renders what it paints, and carries out
+the messages, window requests and clipboard requests the widgets produce.
+`thornyui-app` is that host on Wayland, and the crate's own tests drive a `Ui`
+directly.
 
 ```toml
 [dependencies]
-thornyui-app = { path = "../thornyui/crates/thornyui-app" }
+thornyui-widgets = { path = "../thornyui/crates/thornyui-widgets" }
 ```
 
 The widgets are single- and multi-line text labels (selection off by default,
@@ -58,7 +63,7 @@ multi-line `text_area` boxes, `scroll_view`, `list_view`, `carousel`, and
 horizontal and vertical stacks with spacers. Tab and Shift+Tab move keyboard
 focus, Enter and Space press the focused button, and a click only counts when
 the button is released over the button it started on. Text fields support
-selection, Wayland clipboard copy/cut/paste, undo/redo, editing by grapheme or
+selection, clipboard copy/cut/paste, undo/redo, editing by grapheme or
 (with Control) by word, and input method text. Surfaces keep scrolling off by
 default and enable physics scrolling automatically only when content overflows,
 while `list_view` and `carousel` enable smooth kinetic scrolling and trackpad /
@@ -66,17 +71,16 @@ touch / stylus overscroll bounce by default.
 
 ### Pointing devices
 
-The runtime keeps a mouse or trackpad, a touchscreen and a stylus apart, and
-widgets learn which one an event came from with `EventCx::pointer_kind`:
+A `Ui` keeps a mouse or trackpad, a touchscreen and a stylus apart, and widgets
+learn which one an event came from with `EventCx::pointer_kind`:
 
 - A mouse hovers, clicks, selects text and drags scrollbar thumbs. Dragging
   over scrollable content does not scroll it; the wheel and trackpad do.
 - A finger taps like a click. Once it moves 8 logical pixels, the innermost
   scroll container that can scroll that way takes the drag, cancels the press
   and moves its content with the finger, and a quick lift lets it coast.
-- A stylus on a graphics tablet or pen display (`zwp_tablet_v2`) hovers like a
-  mouse, with its own cursor through `wp_cursor_shape_v1`, and its tip taps
-  and drags content like a finger, starting the drag after 6 pixels. Pressed on
+- A stylus on a graphics tablet or pen display hovers like a mouse, with its
+  own cursor, and its tip taps and drags content like a finger, starting the drag after 6 pixels. Pressed on
   a scrollbar, the tip drags the thumb instead. The first barrel button presses
   the secondary button and the second the middle one. `EventCx::stylus` gives
   the tool (pen, eraser and so on), pressure and tilt. While a stylus is in
@@ -87,6 +91,23 @@ A press belongs to the device that made it: only that device's release or lift
 ends it. A widget that wants a finger or stylus drag for itself, such as a
 slider, calls `EventCx::capture_drag` when pressed and then receives the drag
 as pointer movement.
+
+## Applications
+
+The `thornyui-app` crate builds windowed Wayland applications on top of
+`thornyui-widgets`, and re-exports its widgets. An application implements `App`:
+its state, the messages that change it, and a `view` that builds each window's
+widgets from the state. `thornyui_app::run` connects to the compositor, opens
+the first window, routes pointer and keyboard input to the widgets, passes their
+messages to `App::update`, and redraws with `Renderer` when something changes.
+
+```toml
+[dependencies]
+thornyui-app = { path = "../thornyui/crates/thornyui-app" }
+```
+
+The runtime reads styluses through `zwp_tablet_v2` and sets their cursors
+through `wp_cursor_shape_v1`.
 
 `cargo run --example counter` opens a small example window, and
 `cargo run --example text_and_scroll` showcases multi-line labels, input
@@ -159,15 +180,15 @@ keyboard focus where it was.
 
 A title bar can also be any element. Build one from `drag_area` (moves the
 window), `window_button` (minimize, maximize or close) and any other widget.
-Widgets send window requests with `EventCx::window_action`, and `App::update`
-sends them with `AppContext::window_action`.
+Widgets send window requests with `EventCx::window_request`, and `App::update`
+sends window actions with `AppContext::window_action`.
 
 `cargo run --example title_bar` switches between title bar
 styles.
 
 ## Testing
 
-Run `cargo test --workspace --locked` to test both crates, and
+Run `cargo test --workspace --locked` to test all crates, and
 `cargo doc --locked --no-deps --open` to browse the API. The rendering tests
 need a graphics adapter. Mesa's lavapipe is enough on machines without a GPU:
 run the tests with `WGPU_ADAPTER_NAME=llvmpipe` to select it.
