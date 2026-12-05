@@ -224,8 +224,8 @@ fn rubber_limit(viewport: f32) -> f32 {
     (viewport * RUBBER_LIMIT_FRACTION).clamp(RUBBER_LIMIT_RANGE.0, RUBBER_LIMIT_RANGE.1)
 }
 
-/// Rubber-band overscroll mapping: resists smoothly as `raw` grows past 0 and approaches 30% of
-/// `viewport`, kept between 48 and 160 logical pixels.
+/// Rubber-band overscroll mapping: resists smoothly as `raw` grows past 0 and approaches a
+/// share of `viewport` (`RUBBER_LIMIT_FRACTION`, clamped to `RUBBER_LIMIT_RANGE`).
 pub fn rubber_band(raw: f32, viewport: f32) -> f32 {
     if raw == 0.0 {
         return 0.0;
@@ -1804,9 +1804,15 @@ mod tests {
             );
             assert!(rubber_band(1.0e6, view) < limit);
         }
-        // Pulling 100 px past the edge of a 600 px view shows a fraction of that pull.
-        let shown = rubber_band(100.0, 600.0);
-        assert!(shown > 20.0 && shown < 40.0, "shown={shown}");
+        // A pull that stays short of the limit shows less than the edge's slope would, but more
+        // than half of it.
+        let pull = 100.0;
+        assert!(pull * RUBBER_COEFF < rubber_limit(600.0));
+        let shown = rubber_band(pull, 600.0);
+        assert!(
+            shown < pull * RUBBER_COEFF && shown > pull * RUBBER_COEFF / 2.0,
+            "shown={shown}"
+        );
     }
 
     #[test]
