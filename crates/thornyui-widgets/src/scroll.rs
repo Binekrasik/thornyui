@@ -13,20 +13,20 @@ use std::{
 };
 use thornyui::{Bounds, Quad, Rgba, Scene, Theme, theme::TEXT_CONTROL};
 
-/// Deceleration rate per millisecond during kinetic coasting (floaty, iOS-like glide).
+/// Deceleration rate per millisecond during kinetic coasting.
 const DECEL_RATE: f64 = 0.996;
-/// Natural frequency (rad/s) for critically damped overscroll spring-back (~0.35 s settle).
-const SPRING_OMEGA: f64 = 2.0 * PI / 0.34;
+/// Natural frequency (rad/s) for critically damped overscroll spring-back.
+const SPRING_OMEGA: f64 = 2.0 * PI / 0.32;
 /// Duration (seconds) of the ease-out that carries the view to each new mouse wheel target.
-const WHEEL_DURATION_S: f64 = 0.18;
+const WHEEL_DURATION_S: f64 = 0.21;
 /// Rubber-band resistance: visual pixels moved per pixel pulled just past an edge.
-const RUBBER_COEFF: f32 = 0.6;
+const RUBBER_COEFF: f32 = 0.9;
 /// Share of the viewport that limits how far content can be pulled past an edge.
-const RUBBER_LIMIT_FRACTION: f32 = 0.15;
+const RUBBER_LIMIT_FRACTION: f32 = 0.2;
 /// Smallest and largest overscroll limit (logical px), whatever the viewport size.
-const RUBBER_LIMIT_RANGE: (f32, f32) = (48.0, 160.0);
+const RUBBER_LIMIT_RANGE: (f32, f32) = (20.0, 120.0);
 /// Share of the overscroll limit a fling that hits an edge may bounce past it.
-const EDGE_BOUNCE_FRACTION: f64 = 0.25;
+const EDGE_BOUNCE_FRACTION: f64 = 0.15;
 /// Minimum velocity (logical px/s) to launch kinetic coasting on finger lift.
 const MIN_FLING_VELOCITY: f32 = 50.0;
 /// Maximum clamped fling velocity (logical px/s).
