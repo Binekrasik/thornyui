@@ -2,7 +2,8 @@
 //!
 //! Controls paint into a [`Scene`], a display list that [`renderer::Renderer`] draws with wgpu
 //! into any render target, such as a window surface, and [`renderer::Headless`] draws into CPU
-//! images with no window at all. Applications own their state, layout, windows and input, and hit
+//! images with no window at all, and [`software`] draws them with the CPU when there is no
+//! graphics device. Applications own their state, layout, windows and input, and hit
 //! test with [`Rect::contains`].
 //!
 //! Geometry is in logical pixels unless a parameter name says `physical`; a scene's scale maps
@@ -17,6 +18,7 @@ pub mod images;
 pub mod renderer;
 pub mod scene;
 pub mod shadow;
+pub mod software;
 pub mod text;
 pub mod theme;
 
