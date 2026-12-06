@@ -3,10 +3,16 @@
 ThornyUI is a Rust library for drawing shell interfaces with wgpu. It provides
 controls, panel materials, typography, glyphs, icon decoding, and analytic drop shadows.
 
-Controls paint into a `Scene`, a display list of rounded boxes, images, and
-text. `Renderer` draws a scene into any wgpu texture, such as a window
-surface's current frame. `Headless` owns its own device and returns frames as
-images, so it works with no window or display.
+Controls paint into a `Scene`, a display list of boxes (per-corner radii,
+borders and linear gradients), soft shadows, images, icons and text, clipped
+to rounded rectangles. `Renderer` draws a scene into any wgpu texture, such as
+a window surface's current frame. `Headless` owns its own device and returns
+frames as images, so it works with no window or display. `software::render`
+draws the same scene with the CPU, for machines without a working graphics
+device. Both blend colors as sRGB values and agree to within a few levels.
+
+wgpu draws with Vulkan or OpenGL ES by default; the `metal` and `dx12`
+features add the other backends.
 
 The workspace holds three crates and the examples:
 
@@ -24,13 +30,14 @@ The workspace holds three crates and the examples:
 thornyui = { path = "../thornyui/crates/thornyui" }
 ```
 
-ThornyUI re-exports `wgpu` and `cosmic_text`. Use these re-exports so that the
-application and the library share one version of each.
+ThornyUI re-exports `wgpu`. Use the re-export so that the application and the
+library share one version.
 
 Each frame, an application:
 
 1. Keeps one `TextSystem`, `Glyphs` cache, and `Renderer` (or `Headless`).
-2. Builds a `Theme` from `ThemeOptions`.
+2. Builds a `Theme` from `ThemeOptions`: dark or light, optionally high
+   contrast, with an accent color and text size.
 3. Lays out `Rect`s and paints controls into a `Scene` at the window's scale,
    passing each control's hover, selection, and focus as a `ControlState`.
 4. Renders the scene with `Renderer::render` or `Headless::render`.
@@ -62,7 +69,10 @@ opt-in via `.selectable(true)`), buttons, single-line `text_input` and
 multi-line `text_area` boxes, `scroll_view`, `list_view`, `virtual_list` (which
 builds only the rows in view), `carousel`, `container` (padding, size limits,
 alignment and a background), horizontal and vertical stacks with spacers, and
-`layers` for in-window dialogs, dropdowns, tooltips and toasts. Stacks shrink
+`layers` for in-window dialogs, dropdowns, tooltips and toasts, `checkbox`,
+`radio`, `switch`, `slider`, `progress_bar`, `spinner`, `grid`, `zstack`,
+`icon` (bundled glyphs or the application's own SVG icons), `image` and
+`canvas` for custom drawing. Stacks shrink
 text that does not fit, so wrapping text grows taller instead of overflowing,
 and mirror in right-to-left themes. Tab and Shift+Tab move keyboard
 focus, Enter and Space press the focused button, and a click only counts when
@@ -104,14 +114,29 @@ its state, the messages that change it, and a `view` that builds each window's
 widgets from the state. `thornyui_app::run` connects to the compositor, opens
 the first window, routes pointer and keyboard input to the widgets, passes their
 messages to `App::update`, and redraws with `Renderer` when something changes.
+`run_with` takes `RunOptions`; `RunOptions::hermetic()` uses only the bundled
+font, reads no desktop settings and draws with the CPU, so a recovery tool
+needs nothing beyond its binary and the compositor connection.
+
+`AppContext` also runs timers (`after`, `every`), background tasks (`spawn`),
+and hands out a `Proxy` that other threads use to send messages. The
+application and its windows live in an `AppHost`, which knows nothing about
+Wayland: `run` is its Wayland platform, and other platforms, such as a
+compositor showing ThornyUI windows in its own process, can drive an `AppHost`
+themselves.
 
 ```toml
 [dependencies]
 thornyui-app = { path = "../thornyui/crates/thornyui-app" }
 ```
 
-The runtime reads styluses through `zwp_tablet_v2` and sets their cursors
-through `wp_cursor_shape_v1`.
+The runtime handles every seat the compositor announces, reads styluses
+through `zwp_tablet_v2` and sets their cursors through `wp_cursor_shape_v1`.
+Clipboard and primary selection transfers never block: they are read and
+written a little at a time on the event loop, with a size cap and a timeout.
+Files and text dropped on a window arrive as `AppEvent::Dropped`, monitors
+come and go through `App::output_event`, and windows draw with the CPU into
+shared memory when the graphics device is missing or lost.
 
 `cargo run --example counter` opens a small example window, and
 `cargo run --example text_and_scroll` showcases multi-line labels, input
@@ -138,7 +163,10 @@ or `App::update`. It takes one of:
   overlay or wallpaper. It sets the layer, the anchored edges, the size, the
   exclusive zone that other windows keep clear of, margins, keyboard
   interactivity, the namespace and the output. `LayerSettings::bar` makes a
-  panel along one edge.
+  panel along one edge. A transparent layer surface can ask the compositor
+  to blur what is behind it, and limit the parts that take input.
+- `LockSettings`: a lock screen on one output through `ext-session-lock-v1`.
+  The first one locks the session and closing the last one unlocks it.
 
 `App::view`, `App::title`, `App::icon`, `App::theme` and `App::decorations`
 take the window's id, so each window has its own widgets, title, icon and
@@ -151,8 +179,9 @@ size, popup position, scale, focus, state and closing, and
 `AppContext::window_action` changes a window: it maximizes, minimizes or
 fullscreens a toplevel, changes its size limits or whether it can be resized,
 moves or resizes a popup,
-and moves a layer surface to another layer or edge or changes its size,
-exclusive zone, margins or keyboard interactivity. `AppContext::close` closes
+moves a layer surface to another layer or edge or changes its size,
+exclusive zone, margins or keyboard interactivity, sets input regions and
+blur, and asks the compositor to raise a window through `xdg-activation`. `AppContext::close` closes
 a window and its popups, and `run` returns when the last window closes or the
 application calls `AppContext::exit`.
 

@@ -17,6 +17,16 @@ pub enum Transparency {
     Opaque,
 }
 
+/// Whether surfaces are dark with light text or light with dark text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ColorScheme {
+    /// Dark surfaces, light text.
+    #[default]
+    Dark,
+    /// Light surfaces, dark text.
+    Light,
+}
+
 /// A user accent color as `0xRRGGBB`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Accent(pub u32);
@@ -30,6 +40,8 @@ impl Default for Accent {
 /// Appearance preferences that select a [`Theme`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ThemeOptions {
+    /// Dark or light surfaces.
+    pub scheme: ColorScheme,
     /// Panel tint strength. High contrast forces opaque panels.
     pub transparency: Transparency,
     /// Opaque fills with clear outlines and maximum foreground contrast.
@@ -47,6 +59,8 @@ pub struct ThemeOptions {
 /// Concrete design tokens. Colors are straight-alpha sRGB.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Theme {
+    /// Dark or light surfaces.
+    pub scheme: ColorScheme,
     /// The panels' tint strength after high contrast applies.
     pub transparency: Transparency,
     /// Whether high contrast is on.
@@ -77,6 +91,14 @@ pub struct Theme {
     pub running_mark: Rgba,
     /// Static tile fill.
     pub tile_fill: Rgba,
+    /// The resting fill of controls such as the track of a switch, slider or progress bar.
+    pub control_fill: Rgba,
+    /// Text and marks drawn over the accent, such as a checkbox's tick.
+    pub on_accent: Rgba,
+    /// Positive status, such as a finished task.
+    pub success: Rgba,
+    /// Cautionary status that does not block the user.
+    pub warning: Rgba,
     /// Inline direction of the shell's language.
     pub direction: Direction,
     text_percent: u16,
@@ -92,6 +114,109 @@ const TRANSLUCENT_PANEL_ALPHA: u8 = 0xb6;
 const STRONG_PANEL_ALPHA: u8 = 0xe0;
 const MENU_ALPHA: u8 = 0xcc;
 const NEUTRAL_TINT: u32 = 0x1c_1c1c;
+const NEUTRAL_TINT_LIGHT: u32 = 0xf3_f3f3;
+
+/// The colors that differ between schemes and contrast levels.
+struct Palette {
+    tint: u32,
+    text_primary: Rgba,
+    text_secondary: Rgba,
+    outline: Rgba,
+    hover: Rgba,
+    selected: Rgba,
+    focus: Rgba,
+    running_mark: Rgba,
+    tile_fill: Rgba,
+    control_fill: Rgba,
+    success: Rgba,
+    warning: Rgba,
+}
+
+impl Palette {
+    fn new(scheme: ColorScheme, high_contrast: bool) -> Self {
+        match (scheme, high_contrast) {
+            (ColorScheme::Dark, false) => Self {
+                tint: NEUTRAL_TINT,
+                text_primary: rgba(0xf8f8_f8ff),
+                text_secondary: rgba(0xe6e6_e6ff),
+                outline: rgba(0xffff_ff2e),
+                hover: rgba(0xffff_ff1f),
+                selected: rgba(0xffff_ff33),
+                focus: rgba(0xffff_ffff),
+                running_mark: rgba(0xffff_ff7a),
+                tile_fill: rgba(0xffff_ff1a),
+                control_fill: rgba(0xffff_ff29),
+                success: rgba(0x6ccb_5fff),
+                warning: rgba(0xfcd1_16ff),
+            },
+            (ColorScheme::Dark, true) => Self {
+                tint: NEUTRAL_TINT,
+                text_primary: rgba(0xffff_ffff),
+                text_secondary: rgba(0xffff_ffff),
+                outline: rgba(0xffff_ffff),
+                hover: rgba(0xffff_ff1f),
+                selected: rgba(0xffff_ff33),
+                focus: rgba(0xffff_ffff),
+                running_mark: rgba(0xffff_ff7a),
+                tile_fill: rgba(0xffff_ff1a),
+                control_fill: rgba(0xffff_ff66),
+                success: rgba(0x7fff_7fff),
+                warning: rgba(0xffff_00ff),
+            },
+            (ColorScheme::Light, false) => Self {
+                tint: NEUTRAL_TINT_LIGHT,
+                text_primary: rgba(0x1b1b_1bff),
+                text_secondary: rgba(0x3d3d_3dff),
+                outline: rgba(0x0000_002e),
+                hover: rgba(0x0000_0014),
+                selected: rgba(0x0000_0024),
+                focus: rgba(0x0000_00ff),
+                running_mark: rgba(0x0000_0073),
+                tile_fill: rgba(0x0000_000f),
+                control_fill: rgba(0x0000_0024),
+                success: rgba(0x0f7b_0fff),
+                warning: rgba(0x9d5d_00ff),
+            },
+            (ColorScheme::Light, true) => Self {
+                tint: 0xff_ffff,
+                text_primary: rgba(0x0000_00ff),
+                text_secondary: rgba(0x0000_00ff),
+                outline: rgba(0x0000_00ff),
+                hover: rgba(0x0000_003d),
+                selected: rgba(0x0000_005c),
+                focus: rgba(0x0000_00ff),
+                running_mark: rgba(0x0000_00ff),
+                tile_fill: rgba(0x0000_001a),
+                control_fill: rgba(0x0000_0066),
+                success: rgba(0x0050_00ff),
+                warning: rgba(0x6b3e_00ff),
+            },
+        }
+    }
+}
+
+/// Black or white, whichever reads better over `background`.
+fn readable_over(background: Rgba) -> Rgba {
+    let luminance = relative_luminance(background);
+    // White wins when its contrast, 1.05 / (L + 0.05), beats black's, (L + 0.05) / 0.05.
+    if (luminance + 0.05) * (luminance + 0.05) < 1.05 * 0.05 {
+        rgba(0xffff_ffff)
+    } else {
+        rgba(0x0000_00ff)
+    }
+}
+
+/// WCAG relative luminance of an opaque sRGB color.
+pub fn relative_luminance(color: Rgba) -> f32 {
+    let linear = |channel: f32| {
+        if channel <= 0.040_45 {
+            channel / 12.92
+        } else {
+            ((channel + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * linear(color.red) + 0.7152 * linear(color.green) + 0.0722 * linear(color.blue)
+}
 
 impl Theme {
     /// Builds the tokens for `options`.
@@ -106,30 +231,31 @@ impl Theme {
             Transparency::Strong => (STRONG_PANEL_ALPHA, STRONG_PANEL_ALPHA),
             Transparency::Opaque => (0xff, 0xff),
         };
-        let panel_fill = rgba(with_alpha(NEUTRAL_TINT, panel_alpha));
-        let menu_fill = rgba(with_alpha(NEUTRAL_TINT, menu_alpha));
-        let (text_primary, text_secondary, outline) = if options.high_contrast {
-            (rgba(0xffff_ffff), rgba(0xffff_ffff), rgba(0xffff_ffff))
-        } else {
-            (rgba(0xf8f8_f8ff), rgba(0xe6e6_e6ff), rgba(0xffff_ff2e))
-        };
-        let accent_rgb = options.accent.0 & 0x00ff_ffff;
+        let palette = Palette::new(options.scheme, options.high_contrast);
+        let panel_fill = rgba(with_alpha(palette.tint, panel_alpha));
+        let menu_fill = rgba(with_alpha(palette.tint, menu_alpha));
+        let accent = rgba(with_alpha(options.accent.0 & 0x00ff_ffff, 0xff));
         Self {
+            scheme: options.scheme,
             transparency,
             high_contrast: options.high_contrast,
-            accent: rgba(with_alpha(accent_rgb, 0xff)),
+            accent,
             strip_fill: panel_fill,
             panel_fill,
             menu_fill,
-            outline,
-            text_primary,
-            text_secondary,
-            hover: rgba(0xffff_ff1f),
-            selected: rgba(0xffff_ff33),
-            focus: rgba(0xffff_ffff),
+            outline: palette.outline,
+            text_primary: palette.text_primary,
+            text_secondary: palette.text_secondary,
+            hover: palette.hover,
+            selected: palette.selected,
+            focus: palette.focus,
             destructive: rgba(0xc42b_1cff),
-            running_mark: rgba(0xffff_ff7a),
-            tile_fill: rgba(0xffff_ff1a),
+            running_mark: palette.running_mark,
+            tile_fill: palette.tile_fill,
+            control_fill: palette.control_fill,
+            on_accent: readable_over(accent),
+            success: palette.success,
+            warning: palette.warning,
             direction: options.direction,
             text_percent: options.text_percent.clamp(100, 200),
             large_targets: options.large_targets,
@@ -311,6 +437,58 @@ mod tests {
                     "{transparency:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn every_scheme_meets_text_contrast_over_any_backdrop() {
+        let over = |tint: Rgba, backdrop: f32| {
+            let blend = |c: f32| c * tint.alpha + backdrop * (1.0 - tint.alpha);
+            [blend(tint.red), blend(tint.green), blend(tint.blue)]
+        };
+        for scheme in [ColorScheme::Dark, ColorScheme::Light] {
+            for high_contrast in [false, true] {
+                for transparency in [
+                    Transparency::Translucent,
+                    Transparency::Strong,
+                    Transparency::Opaque,
+                ] {
+                    let theme = Theme::new(ThemeOptions {
+                        scheme,
+                        transparency,
+                        high_contrast,
+                        ..ThemeOptions::default()
+                    });
+                    // Light panels are checked over black, dark ones over white: the worst case.
+                    let backdrop = if scheme == ColorScheme::Light {
+                        0.0
+                    } else {
+                        1.0
+                    };
+                    for fill in [theme.panel_fill, theme.menu_fill] {
+                        let composite = over(fill, backdrop);
+                        for text in [theme.text_primary, theme.text_secondary] {
+                            let ratio = contrast(opaque(text), composite);
+                            assert!(
+                                ratio >= 4.5,
+                                "{scheme:?} {high_contrast} {transparency:?}: {ratio}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn marks_over_the_accent_stay_readable() {
+        for accent in [0xe1_a042, 0x00_5fb8, 0xff_ffff, 0x00_0000, 0x7f_7f7f] {
+            let theme = Theme::new(ThemeOptions {
+                accent: Accent(accent),
+                ..ThemeOptions::default()
+            });
+            let ratio = contrast(opaque(theme.on_accent), opaque(theme.accent));
+            assert!(ratio >= 4.5, "{accent:06x}: {ratio}");
         }
     }
 

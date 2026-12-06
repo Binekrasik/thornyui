@@ -1,7 +1,9 @@
-//! Monochrome shell glyphs, rasterized per size as coverage masks and cached.
+//! Monochrome icons, rasterized per size as coverage masks and cached.
 //!
-//! Application icons keep their own colors and come from [`images`](crate::images); these glyphs
-//! are drawn in one foreground color that the renderer applies, so one mask serves every color.
+//! An [`Icon`] is an SVG drawn in one foreground color that the renderer applies, so one mask
+//! serves every color. [`Glyph`] names the icons bundled with ThornyUI; applications make their
+//! own with [`Icon::new`] from SVG files they embed. Application icons that keep their own colors
+//! come from [`images`](crate::images) instead.
 use crate::images::Image;
 use std::{collections::VecDeque, sync::Arc};
 
@@ -41,6 +43,8 @@ pub enum Glyph {
     Rename,
     /// Remove an item.
     Trash,
+    /// A check mark.
+    Check,
 }
 
 impl Glyph {
@@ -61,13 +65,91 @@ impl Glyph {
             Self::Move => include_bytes!("../assets/glyphs/move.svg"),
             Self::Rename => include_bytes!("../assets/glyphs/rename.svg"),
             Self::Trash => include_bytes!("../assets/glyphs/trash.svg"),
+            Self::Check => include_bytes!("../assets/glyphs/check.svg"),
         }
+    }
+
+    /// The glyph as an [`Icon`].
+    pub fn icon(self) -> Icon {
+        Icon {
+            name: self.name(),
+            svg: self.svg(),
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Search => "search",
+            Self::More => "more",
+            Self::Close => "close",
+            Self::Minimize => "minimize",
+            Self::Maximize => "maximize",
+            Self::Restore => "restore",
+            Self::Pin => "pin",
+            Self::Unpin => "unpin",
+            Self::ChevronRight => "chevron-right",
+            Self::ChevronLeft => "chevron-left",
+            Self::Plus => "plus",
+            Self::Move => "move",
+            Self::Rename => "rename",
+            Self::Trash => "trash",
+            Self::Check => "check",
+        }
+    }
+}
+
+/// A monochrome icon: a square SVG whose coverage becomes a mask drawn in any color.
+///
+/// Embed the SVG so it lives as long as the program: `Icon::new("bell",
+/// include_bytes!("bell.svg"))`. Icons compare by name and by the SVG's address, so two icons
+/// made from the same embedded file are the same icon.
+#[derive(Clone, Copy, Debug)]
+pub struct Icon {
+    name: &'static str,
+    svg: &'static [u8],
+}
+
+impl Icon {
+    /// An icon called `name`, for logs and automation, drawn from the SVG document `svg`.
+    pub const fn new(name: &'static str, svg: &'static [u8]) -> Self {
+        Self { name, svg }
+    }
+
+    /// The icon's name.
+    pub const fn name(self) -> &'static str {
+        self.name
+    }
+
+    fn address(self) -> (usize, usize) {
+        (self.svg.as_ptr().addr(), self.svg.len())
+    }
+}
+
+impl PartialEq for Icon {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name && self.address() == other.address()
+    }
+}
+
+impl Eq for Icon {}
+
+impl std::hash::Hash for Icon {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.name.hash(state);
+        self.address().hash(state);
+    }
+}
+
+impl From<Glyph> for Icon {
+    fn from(glyph: Glyph) -> Self {
+        glyph.icon()
     }
 }
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 struct Key {
-    glyph: Glyph,
+    icon: Icon,
     physical_size: u32,
 }
 
@@ -93,37 +175,45 @@ impl Glyphs {
     /// # Panics
     /// Panics if a bundled glyph is malformed, which a unit test rules out.
     pub fn get(&mut self, glyph: Glyph, physical_size: u32) -> Arc<Image> {
+        self.icon(glyph.icon(), physical_size)
+            .expect("bundled glyphs parse")
+    }
+
+    /// The mask of `icon` at `physical_size` pixels square, rasterizing on first use, or `None`
+    /// when its SVG does not parse.
+    ///
+    /// Sizes are clamped to 1..=512. The mask is white with the icon's coverage as alpha.
+    pub fn icon(&mut self, icon: impl Into<Icon>, physical_size: u32) -> Option<Arc<Image>> {
         let key = Key {
-            glyph,
+            icon: icon.into(),
             physical_size: physical_size.clamp(1, 512),
         };
         if let Some((_, image)) = self.entries.iter().find(|(entry, _)| *entry == key) {
-            return Arc::clone(image);
+            return Some(Arc::clone(image));
         }
-        let image = Arc::new(rasterize(key));
+        let image = Arc::new(rasterize(key)?);
         if self.entries.len() >= MAX_ENTRIES {
             self.entries.pop_front();
         }
         self.entries.push_back((key, Arc::clone(&image)));
-        image
+        Some(image)
     }
 }
 
-fn rasterize(key: Key) -> Image {
-    let image =
-        crate::images::svg_image(key.glyph.svg(), key.physical_size).expect("bundled glyph parses");
+fn rasterize(key: Key) -> Option<Image> {
+    let image = crate::images::svg_image(key.icon.svg, key.physical_size)?;
     let mut pixels = image.pixels().to_vec();
     for pixel in pixels.as_chunks_mut::<4>().0 {
         *pixel = [255, 255, 255, pixel[3]];
     }
-    Image::from_rgba(key.physical_size, key.physical_size, pixels).expect("same size as the SVG")
+    Image::from_rgba(image.width(), image.height(), pixels)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const ALL: [Glyph; 15] = [
+    const ALL: [Glyph; 16] = [
         Glyph::Start,
         Glyph::Search,
         Glyph::More,
@@ -139,15 +229,17 @@ mod tests {
         Glyph::Move,
         Glyph::Rename,
         Glyph::Trash,
+        Glyph::Check,
     ];
 
     #[test]
     fn every_glyph_rasterizes_as_a_white_mask_with_visible_coverage() {
         for glyph in ALL {
             let image = rasterize(Key {
-                glyph,
+                icon: glyph.icon(),
                 physical_size: 24,
-            });
+            })
+            .expect("a bundled glyph");
             let pixels = image.pixels().as_chunks::<4>().0;
             assert!(pixels.iter().any(|p| p[3] > 0), "{glyph:?}");
             assert!(
@@ -155,6 +247,19 @@ mod tests {
                 "{glyph:?} is a pure coverage mask"
             );
         }
+    }
+
+    #[test]
+    fn application_icons_rasterize_and_bad_ones_are_none() {
+        static BELL: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/></svg>"#;
+        let mut glyphs = Glyphs::new();
+        let bell = Icon::new("bell", BELL);
+        let mask = glyphs.icon(bell, 16).expect("a valid SVG");
+        assert_eq!(mask.pixel(8, 8), Some([255, 255, 255, 255]));
+        assert!(Arc::ptr_eq(&mask, &glyphs.icon(bell, 16).expect("cached")));
+        assert!(glyphs.icon(Icon::new("broken", b"not svg"), 16).is_none());
+        assert_eq!(Icon::from(Glyph::Close), Glyph::Close.icon());
+        assert_ne!(Glyph::Close.icon(), Glyph::Plus.icon());
     }
 
     #[test]

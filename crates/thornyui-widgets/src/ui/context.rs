@@ -92,9 +92,17 @@ pub struct PaintCx<'a> {
     pub(crate) bounds: Bounds,
     pub(crate) now: Instant,
     pub(crate) cursor_blink: CursorBlink,
+    pub(crate) repaint_at: Option<Instant>,
 }
 
 impl<'a> PaintCx<'a> {
+    /// Asks for the window to be painted again at `at`, for something that changes with time
+    /// alone, such as a busy indicator. The request lasts for one paint: ask again each time to
+    /// keep moving.
+    pub fn request_repaint_at(&mut self, at: Instant) {
+        self.repaint_at = Some(self.repaint_at.map_or(at, |current| current.min(at)));
+    }
+
     /// The display list.
     pub fn scene(&mut self) -> &mut Scene {
         self.scene

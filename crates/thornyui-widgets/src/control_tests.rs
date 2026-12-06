@@ -1,0 +1,185 @@
+//! The toggles, ranges, grids and pictures: what they send, where they place children and what
+//! they draw.
+use crate::{
+    Element, Input, Key, KeyEvent, PointerButton, Size, Ui, WidgetExt, vstack,
+    widgets::{
+        canvas, checkbox, grid, icon, image, progress_bar, radio, slider, spinner, switch, text,
+        zstack,
+    },
+};
+use std::{sync::Arc, time::Instant};
+use thornyui::{Bounds, Glyph, Image, Scene, TextSystem, Theme, ThemeOptions, rgba};
+
+fn ui<M: 'static>(root: Element<M>) -> (Ui<M>, TextSystem) {
+    let mut ui = Ui::new(Theme::new(ThemeOptions::default()));
+    let mut text = TextSystem::bundled_only();
+    ui.resize(Size::new(400.0, 300.0), 1.0);
+    ui.set_root(root);
+    ui.input(Input::WindowFocused(true), &mut text);
+    ui.layout(&mut text);
+    (ui, text)
+}
+
+fn bounds(ui: &Ui<impl Sized + 'static>, name: &str) -> Bounds {
+    ui.find_named(name)
+        .unwrap_or_else(|| panic!("no element named {name}"))
+        .1
+}
+
+fn press_at<M: 'static>(ui: &mut Ui<M>, text: &mut TextSystem, x: f32, y: f32, pressed: bool) {
+    ui.input(Input::PointerMoved { x, y }, text);
+    ui.input(
+        Input::PointerButton {
+            button: PointerButton::Left,
+            pressed,
+        },
+        text,
+    );
+}
+
+fn click<M: 'static>(ui: &mut Ui<M>, text: &mut TextSystem, name: &str) {
+    let area = bounds(ui, name);
+    let (x, y) = (area.x + 4.0, area.y + area.height / 2.0);
+    press_at(ui, text, x, y, true);
+    press_at(ui, text, x, y, false);
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Message {
+    Checked(bool),
+    Picked(u8),
+    Switched(bool),
+    Value(f32),
+}
+
+#[test]
+fn toggles_send_their_next_state_and_disabled_ones_send_nothing() {
+    let root: Element<Message> = vstack![
+        checkbox("Wrap lines", false)
+            .on_toggle(Message::Checked)
+            .name("check"),
+        radio("Small", true)
+            .on_select(Message::Picked(0))
+            .name("small"),
+        radio("Large", false)
+            .on_select(Message::Picked(1))
+            .name("large"),
+        switch("Wi-Fi", true)
+            .on_toggle(Message::Switched)
+            .name("switch"),
+        checkbox::<Message>("Disabled", false).name("disabled"),
+    ]
+    .into();
+    let (mut ui, mut text) = ui(root);
+    for name in ["check", "small", "large", "switch", "disabled"] {
+        click(&mut ui, &mut text, name);
+    }
+    assert_eq!(
+        ui.take_messages(),
+        [
+            Message::Checked(true),
+            Message::Picked(1),
+            Message::Switched(false),
+        ],
+        "a selected radio sends nothing again"
+    );
+    // Keyboard: Tab to the checkbox and press Space.
+    ui.input(Input::Key(KeyEvent::press(Key::Tab, None)), &mut text);
+    ui.input(Input::Key(KeyEvent::press(Key::Space, None)), &mut text);
+    assert_eq!(ui.take_messages(), [Message::Checked(true)]);
+}
+
+#[test]
+fn sliders_follow_drags_and_keys_within_their_range() {
+    let root: Element<Message> = slider(0.0..=10.0, 5.0)
+        .step(1.0)
+        .on_change(Message::Value)
+        .name("slider");
+    let (mut ui, mut text) = ui(root);
+    let area = bounds(&ui, "slider");
+    let y = area.y + area.height / 2.0;
+    press_at(&mut ui, &mut text, area.x + 1.0, y, true);
+    ui.input(
+        Input::PointerMoved {
+            x: area.right() - 1.0,
+            y,
+        },
+        &mut text,
+    );
+    press_at(&mut ui, &mut text, area.right() - 1.0, y, false);
+    // Moving without a press changes nothing.
+    ui.input(
+        Input::PointerMoved {
+            x: area.x + 50.0,
+            y,
+        },
+        &mut text,
+    );
+    ui.input(Input::Key(KeyEvent::press(Key::ArrowLeft, None)), &mut text);
+    ui.input(Input::Key(KeyEvent::press(Key::Home, None)), &mut text);
+    assert_eq!(
+        ui.take_messages(),
+        [
+            Message::Value(0.0),
+            Message::Value(10.0),
+            Message::Value(9.0),
+            Message::Value(0.0),
+        ]
+    );
+}
+
+#[test]
+fn grids_fill_rows_of_equal_columns_and_zstacks_overlap() {
+    let cell = |name: &str| -> Element<()> { text(name).name(name) };
+    let root: Element<()> = vstack![
+        grid(3, ["a", "b", "c", "d"].map(cell)).spacing(10.0),
+        zstack([cell("under"), cell("over")]),
+    ]
+    .into();
+    let (ui, _) = ui(root);
+    let (a, b, c, d) = (
+        bounds(&ui, "a"),
+        bounds(&ui, "b"),
+        bounds(&ui, "c"),
+        bounds(&ui, "d"),
+    );
+    assert!((a.width - b.width).abs() < 0.01 && (b.width - c.width).abs() < 0.01);
+    assert!((b.x - (a.right() + 10.0)).abs() < 0.01, "spaced columns");
+    assert!(
+        (d.x - a.x).abs() < 0.01,
+        "the fourth wraps to the first column"
+    );
+    assert!((d.y - (a.bottom() + 10.0)).abs() < 0.01, "spaced rows");
+    assert_eq!(bounds(&ui, "under"), bounds(&ui, "over"));
+}
+
+#[test]
+fn pictures_and_busy_indicators_draw() {
+    let picture = Arc::new(Image::from_rgba(2, 2, vec![255; 16]).expect("a valid image"));
+    let root: Element<()> = vstack![
+        icon(Glyph::Check, 16.0).name("icon"),
+        image(picture).size(40.0, 20.0).name("image"),
+        canvas(30.0, 30.0, |scene: &mut Scene, bounds, _| {
+            scene.fill(bounds, rgba(0xff00_00ff));
+        })
+        .name("canvas"),
+        progress_bar(Some(0.5)).name("progress"),
+        spinner(24.0).name("spinner"),
+    ]
+    .into();
+    let (mut ui, mut text) = ui(root);
+    assert_eq!(bounds(&ui, "image").height, 20.0);
+    assert_eq!(bounds(&ui, "canvas").width, 30.0);
+    let mut scene = Scene::new(1.0);
+    ui.paint(&mut scene, &mut text);
+    assert!(
+        scene.len() >= 1 + 1 + 1 + 2 + 8,
+        "{} primitives",
+        scene.len()
+    );
+    let now = Instant::now();
+    assert!(
+        ui.next_wake_at(now).is_some(),
+        "busy indicators keep redrawing"
+    );
+}

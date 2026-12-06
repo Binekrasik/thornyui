@@ -186,6 +186,13 @@ fn fs_main(in: Varyings) -> @location(0) vec4<f32> {
     }
     let half_size = in.size * 0.5;
     let point = in.local - half_size;
+    let border_width = in.params.x;
+    // Plain rectangles, most of what a frame draws, skip the rounded-box distance.
+    let square = max(max(in.radii.x, in.radii.y), max(in.radii.z, in.radii.w)) <= 0.0;
+    if square && border_width <= 0.0 && in.extra.z < 0.5 {
+        let edges = clamp(half_size - abs(point) + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+        return encode(premultiply(in.color) * (edges.x * edges.y * clipped));
+    }
     let outer = coverage(point, half_size, in.radii) * clipped;
     var fill_color = premultiply(in.color);
     if in.extra.z > 0.5 {
@@ -195,7 +202,6 @@ fn fs_main(in: Varyings) -> @location(0) vec4<f32> {
         fill_color = mix(fill_color, premultiply(in.end_color), t);
     }
     let fill = fill_color * outer;
-    let border_width = in.params.x;
     if border_width <= 0.0 {
         return encode(fill);
     }

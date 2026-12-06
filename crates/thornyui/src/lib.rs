@@ -24,7 +24,7 @@ pub mod theme;
 pub use color::{Rgba, rgba};
 pub use fonts::FONT_FAMILY;
 pub use geometry::{Bounds, Rect};
-pub use glyphs::{Glyph, Glyphs};
+pub use glyphs::{Glyph, Glyphs, Icon};
 pub use images::Image;
 pub use renderer::{Headless, Renderer};
 pub use scene::{Corners, LinearGradient, Quad, Scene, Shadow};
@@ -32,5 +32,5 @@ pub use text::{
     Affinity, Direction, FontWeight, LineMetrics, TextAlign, TextLayout, TextStyle, TextSystem,
     TextWrap,
 };
-pub use theme::{Accent, Theme, ThemeOptions, Transparency};
+pub use theme::{Accent, ColorScheme, Theme, ThemeOptions, Transparency};
 pub use wgpu;

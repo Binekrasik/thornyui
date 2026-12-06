@@ -3,14 +3,18 @@ mod button;
 mod carousel;
 mod container;
 mod drag_area;
+mod grid;
 mod layers;
 mod list_view;
+mod media;
+mod range;
 mod scroll_view;
 mod stack;
 mod text;
 mod text_area;
 mod text_input;
 mod title_bar;
+mod toggle;
 mod virtual_list;
 mod window_button;
 
@@ -18,14 +22,18 @@ pub use button::{Button, button};
 pub use carousel::{Carousel, carousel};
 pub use container::{Container, Insets, container};
 pub use drag_area::{DragArea, drag_area};
+pub use grid::{Grid, ZStack, grid, zstack};
 pub use layers::{Layer, Layers, Placement, Side, layers};
 pub use list_view::{ListView, list_view};
+pub use media::{Canvas, Fit, IconView, ImageView, Painter, canvas, icon, image};
+pub use range::{ProgressBar, Slider, Spinner, progress_bar, slider, spinner};
 pub use scroll_view::{ScrollView, scroll_view};
 pub use stack::{Align, Spacer, Stack, hstack, spacer, vstack};
 pub use text::{Text, multiline_text, text};
 pub use text_area::{TextArea, text_area};
 pub use text_input::{TextInput, text_input};
 pub use title_bar::{TitleAlign, TitleBar, WindowControls, title_bar};
+pub use toggle::{Checkbox, Radio, Switch, checkbox, radio, switch};
 pub use virtual_list::{VirtualList, virtual_list};
 pub use window_button::{WindowButton, WindowControl, window_button};
 
@@ -62,6 +70,17 @@ into_element!(
     DragArea<M>,
     WindowButton,
     VirtualList<M>,
+    Checkbox<M>,
+    Radio<M> where Clone,
+    Switch<M>,
+    Slider<M>,
+    ProgressBar,
+    Spinner,
+    ZStack<M>,
+    Grid<M>,
+    IconView,
+    ImageView,
+    Canvas,
 );
 
 /// Where a line of text sits horizontally in its bounds.

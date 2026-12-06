@@ -54,6 +54,8 @@ pub mod widgets;
 pub mod window;
 
 #[cfg(test)]
+mod control_tests;
+#[cfg(test)]
 mod layout_tests;
 #[cfg(test)]
 mod tests;

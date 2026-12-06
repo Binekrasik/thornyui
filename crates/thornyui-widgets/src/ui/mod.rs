@@ -83,6 +83,15 @@ pub enum ClipboardRequest {
     PastePrimary(WidgetId),
 }
 
+/// A count of children or rows as a coordinate, exact for any count a layout holds.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "child counts stay far below f32's 2^24 exact integer range"
+)]
+pub(crate) const fn count(value: usize) -> f32 {
+    value as f32
+}
+
 /// A width and height in logical pixels. Either may be infinite in a size proposal.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Size {
@@ -290,6 +299,8 @@ pub struct Ui<M> {
     cursor_blink: CursorBlink,
     last_now: Instant,
     scheduled_wake: Option<Instant>,
+    /// When a widget asked, while painting, to be painted again.
+    paint_wake: Option<Instant>,
     message: PhantomData<fn() -> M>,
 }
 
@@ -324,6 +335,7 @@ impl<M: 'static> Ui<M> {
             cursor_blink: CursorBlink::default(),
             last_now: Instant::now(),
             scheduled_wake: None,
+            paint_wake: None,
             message: PhantomData,
         }
     }
@@ -355,7 +367,7 @@ impl<M: 'static> Ui<M> {
     /// The next low-frequency deadline: the next text cursor blink flip, or the earliest
     /// animation frame a widget asked for with [`EventCx::request_animation_frame_at`].
     pub fn next_wake_at(&self, now: Instant) -> Option<Instant> {
-        let widgets = self.fx.wakes.values().copied().min();
+        let widgets = self.fx.wakes.values().copied().chain(self.paint_wake).min();
         match (self.next_blink_at(now), widgets) {
             (Some(blink), Some(widgets)) => Some(blink.min(widgets)),
             (blink, widgets) => blink.or(widgets),
@@ -389,6 +401,11 @@ impl<M: 'static> Ui<M> {
             !due
         });
         let woke = animating.len() != before;
+        if self.paint_wake.is_some_and(|at| now >= at) {
+            self.paint_wake = None;
+            self.fx.repaint = true;
+            return true;
+        }
         if self.scheduled_wake.is_some_and(|at| now >= at) {
             self.fx.repaint = true;
             self.scheduled_wake = self.next_blink_at(now);
@@ -660,8 +677,10 @@ impl<M: 'static> Ui<M> {
             bounds: root.bounds,
             now: self.last_now,
             cursor_blink: self.cursor_blink,
+            repaint_at: None,
         };
         root.paint(&mut cx);
+        self.paint_wake = cx.repaint_at;
     }
 
     /// Routes `input` to widgets and returns what none of them handled.
