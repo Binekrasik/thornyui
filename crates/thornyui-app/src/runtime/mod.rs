@@ -16,15 +16,17 @@
 //! widget that shows nothing new for a while, such as a scrollbar holding still before it fades,
 //! asks for a frame at a later time, and the event loop sleeps until then.
 //!
-//! While the compositor resizes a toplevel interactively, the window's swapchain keeps room to
-//! grow and its viewport crops the images to the window, so most sizes skip reconfiguring the
-//! swapchain, which waits for the GPU to go idle.
+//! While the compositor resizes a toplevel interactively, the window's swapchain or shared memory
+//! buffers keep room to grow and its viewport crops them to the window, so most sizes skip
+//! replacing them. Windows drawn with the CPU redraw only what changed since the frame each
+//! buffer holds.
 mod desktop;
 mod gpu;
 mod icon;
 mod keyboard;
 mod outputs;
 mod seat;
+mod slack;
 mod software;
 mod surface;
 mod tablet;
@@ -331,7 +333,9 @@ struct IconManager {
 pub(crate) struct State<A: App> {
     host: AppHost<A>,
     windows: BTreeMap<WindowId, Window>,
-    gpu: Gpu,
+    /// The graphics device, started when the first window draws with the GPU. Applications that
+    /// draw with the CPU never start wgpu, so no graphics driver is loaded into the process.
+    gpu: Option<Gpu>,
     seats: Vec<Seat>,
     /// The seat whose input arrived last, whose serial grabs, moves and the clipboard use.
     active_seat: Option<usize>,
@@ -426,7 +430,7 @@ impl<A: App> State<A> {
         Ok(Self {
             host,
             windows: BTreeMap::new(),
-            gpu: Gpu::new(connection),
+            gpu: None,
             seats: Vec::new(),
             active_seat: None,
             globals: Globals {
@@ -729,33 +733,29 @@ impl<A: App> State<A> {
                 .theme(id)
                 .map_or(Rgba::TRANSPARENT, |theme| theme.panel_fill)
         };
-        if self.software || self.gpu.is_unusable() {
+        if self.software {
+            return self.draw_software(id, physical, clear, animating);
+        }
+        let gpu = self.gpu.get_or_insert_with(|| Gpu::new(&self.connection));
+        if gpu.is_unusable() {
             return self.draw_software(id, physical, clear, animating);
         }
         if window.target.is_none() {
-            match self
-                .gpu
-                .create_target(window.wl_surface(), window.transparent, physical)
-            {
+            match gpu.create_target(window.wl_surface(), window.transparent, physical) {
                 Ok(target) => window.target = Some(target),
                 Err(error) => {
                     log::error!("window {id} cannot draw with the GPU ({error}); using the CPU");
-                    self.gpu.give_up();
+                    gpu.give_up();
                     return self.draw_software(id, physical, clear, animating);
                 }
             }
         }
+        let slack = resize_slack(window);
         let Some(target) = window.target.as_mut() else {
             return false;
         };
         let resized = target.size() != physical;
-        // While the compositor resizes the window, the swapchain keeps room to grow, and the
-        // viewport crops its images to the window.
-        let slack = (window.resizing && window.viewport.is_some()).then(|| match window.scale {
-            Scale::Integer(scale) => u32::try_from(scale.max(1)).unwrap_or(1),
-            Scale::Fractional(_) => 1,
-        });
-        self.gpu.resize(target, physical, slack);
+        gpu.resize(target, physical, slack);
         let source = target.cropped().then_some(physical);
         let rescaled = windows::apply_scale(window, source);
         // A frame that shows what the window already shows is not drawn, unless it answers a
@@ -777,7 +777,7 @@ impl<A: App> State<A> {
         let Some(target) = window.target.as_mut() else {
             return false;
         };
-        match self.gpu.present(target, &window.frames.scene, clear) {
+        match gpu.present(target, &window.frames.scene, clear) {
             Presented::Yes => {
                 window.frame_pending = true;
                 window.frame_requested_at = Some(Instant::now());
@@ -820,11 +820,25 @@ impl<A: App> State<A> {
         };
         // A window that drew with the GPU before gives up its wgpu surface first.
         window.target = None;
-        let rescaled = windows::apply_scale(window, None);
         let resized = window
             .software
             .as_ref()
             .is_none_or(|buffers| buffers.size() != physical);
+        if window.software.is_none() {
+            log::info!("window {id} draws with the CPU");
+        }
+        let slack = resize_slack(window);
+        if !software::resize(&mut window.software, &self.globals.shm, physical, slack) {
+            window.frames.presented = None;
+            self.retry = true;
+            return false;
+        }
+        let source = window
+            .software
+            .as_ref()
+            .is_some_and(software::Buffers::cropped)
+            .then_some(physical);
+        let rescaled = windows::apply_scale(window, source);
         if !window.respond
             && !resized
             && !rescaled
@@ -838,14 +852,10 @@ impl<A: App> State<A> {
         std::mem::swap(&mut window.frames.scene, &mut window.frames.spare);
         let surface = window.wl_surface().clone();
         surface.frame(&self.qh, surface.clone());
-        let presented = software::present(
-            &mut window.software,
-            &self.globals.shm,
-            &surface,
-            physical,
-            &window.frames.scene,
-            clear,
-        );
+        let previous = (window.frames.presented == Some(clear)).then_some(&window.frames.spare);
+        let presented = window.software.as_mut().is_some_and(|buffers| {
+            software::present(buffers, &surface, &window.frames.scene, previous, clear)
+        });
         if !presented {
             window.frames.presented = None;
             self.retry = true;
@@ -856,8 +866,9 @@ impl<A: App> State<A> {
         window.dirty = false;
         window.respond = false;
         window.frames.presented = Some(clear);
+        let scale = window.scale.factor();
         log::debug!(
-            "window {id} presented {}x{} with the CPU",
+            "window {id} presented {}x{} at scale {scale}",
             physical.0,
             physical.1
         );
@@ -873,7 +884,9 @@ impl<A: App> State<A> {
             window.dirty = true;
             window.respond = true;
         }
-        self.gpu.reset();
+        if let Some(gpu) = &mut self.gpu {
+            gpu.reset();
+        }
     }
 
     fn sync_cursor(&mut self) {
@@ -972,6 +985,16 @@ impl<A: App> State<A> {
             self.apply_requests();
         }
     }
+}
+
+/// The buffer scale to keep room to grow by while the compositor resizes `window`
+/// interactively, or `None` when its buffers should match its frames; see [`slack`]. Cropping
+/// larger buffers to the window needs a viewport.
+fn resize_slack(window: &Window) -> Option<u32> {
+    (window.resizing && window.viewport.is_some()).then(|| match window.scale {
+        Scale::Integer(scale) => u32::try_from(scale.max(1)).unwrap_or(1),
+        Scale::Fractional(_) => 1,
+    })
 }
 
 /// Whether the automation log wants this frame's named bounds: someone listens and scrolling

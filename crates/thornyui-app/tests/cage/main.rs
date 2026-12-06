@@ -23,7 +23,9 @@
 //! cage that is not the current patched one, only the scenarios that need it are.
 //! `THORNYUI_CAGE_RENDERER` picks the compositor's renderer (default `pixman`, which only takes shared-memory buffers, so the
 //! client is pointed at lavapipe unless `WGPU_ADAPTER_NAME` says otherwise), and
-//! `THORNYUI_CAGE_SHOTS` names a directory to keep the screenshots in.
+//! `THORNYUI_CAGE_SHOTS` names a directory to keep the screenshots in. `THORNYUI_CAGE_SOFTWARE`
+//! makes the app draw with the CPU into shared memory buffers; unoptimized, that is too slow for
+//! the interactive resizing scenario's timing, so run it with `--release`.
 use std::{path::Path, process::ExitCode, time::Duration};
 
 mod child;

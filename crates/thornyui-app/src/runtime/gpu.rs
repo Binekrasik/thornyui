@@ -17,7 +17,7 @@
     unsafe_code,
     reason = "wgpu takes Wayland surfaces as raw display and surface pointers"
 )]
-use super::GpuError as Error;
+use super::{GpuError as Error, slack};
 use raw_window_handle::{
     DisplayHandle, HandleError, HasDisplayHandle, RawDisplayHandle, RawWindowHandle,
     WaylandDisplayHandle, WaylandWindowHandle,
@@ -98,11 +98,6 @@ pub(super) enum Presented {
     /// The device is gone: drop every target and call [`Gpu::reset`].
     Lost,
 }
-
-/// How much larger than the window a swapchain grows while the window is resized interactively,
-/// in buffer pixels per buffer scale. Reconfiguring a swapchain waits for the GPU to go idle and
-/// replaces its images, which takes longer than drawing most frames.
-const SLACK: u32 = 256;
 
 /// A window's wgpu surface and its configuration.
 pub(super) struct Target {
@@ -342,10 +337,11 @@ impl Gpu {
 
     /// Matches `target` to a physical size. A zero size leaves it unconfigured.
     ///
-    /// With `slack`, the buffer scale of a window being resized interactively, the swapchain
-    /// keeps or grows to images up to [`SLACK`] buffer pixels per scale larger than the frames
-    /// in each direction, so most sizes the resize passes through reuse it. The caller then
-    /// crops the images to [`Target::size`]. Without it, the images match the frames exactly.
+    /// With `slack`, the buffer scale of a window being resized interactively, the swapchain's
+    /// images keep room to grow as [`slack::buffer_size`] describes, because reconfiguring a
+    /// swapchain waits for the GPU to go idle and replaces its images, which takes longer than
+    /// drawing most frames. The caller then crops the images to [`Target::size`]. Without it,
+    /// the images match the frames exactly.
     pub(super) fn resize(
         &self,
         target: &mut Target,
@@ -364,7 +360,7 @@ impl Gpu {
             .configured
             .then_some((target.config.width, target.config.height));
         let max = device.logical.limits().max_texture_dimension_2d;
-        let Some(wanted) = swapchain_size((width, height), allocated, slack, max) else {
+        let Some(wanted) = slack::buffer_size((width, height), allocated, slack, max) else {
             return;
         };
         target.config.width = wanted.0;
@@ -470,29 +466,6 @@ fn create_surface(
     .map_err(Error::Surface)
 }
 
-/// The image size a swapchain needs for `content`-sized frames, or `None` when its `allocated`
-/// size will do. See [`Gpu::resize`] for `slack`; `max` is the largest texture side.
-fn swapchain_size(
-    (width, height): (u32, u32),
-    allocated: Option<(u32, u32)>,
-    slack: Option<u32>,
-    max: u32,
-) -> Option<(u32, u32)> {
-    let Some(scale) = slack else {
-        return (allocated != Some((width, height))).then_some((width, height));
-    };
-    let step = SLACK.saturating_mul(scale.max(1));
-    let fits = |extent: u32, allocated: u32| extent <= allocated && allocated - extent <= 2 * step;
-    if allocated.is_some_and(|(w, h)| fits(width, w) && fits(height, h)) {
-        return None;
-    }
-    let grown = |extent: u32| {
-        let grown = extent.div_ceil(step).saturating_add(1).saturating_mul(step);
-        if grown <= max { grown } else { extent }
-    };
-    Some((grown(width), grown(height)))
-}
-
 /// The format of a window's swapchain: 8-bit sRGB-encoded color, as the renderer blends.
 ///
 /// Surfaces may list float formats first, but wgpu presents `Rgba16Float` as linear extended
@@ -527,7 +500,7 @@ pub(super) fn alpha_mode(
 
 #[cfg(test)]
 mod tests {
-    use super::{SLACK, alpha_mode, surface_format, swapchain_size};
+    use super::{alpha_mode, surface_format};
     use thornyui::wgpu::{CompositeAlphaMode, TextureFormat};
 
     #[test]
@@ -547,56 +520,6 @@ mod tests {
             Some(TextureFormat::Rgb10a2Unorm)
         );
         assert_eq!(surface_format(&[]), None);
-    }
-
-    #[test]
-    fn swapchains_match_frames_unless_resized_interactively() {
-        assert_eq!(
-            swapchain_size((640, 480), None, None, 8192),
-            Some((640, 480))
-        );
-        assert_eq!(
-            swapchain_size((640, 480), Some((640, 480)), None, 8192),
-            None
-        );
-        assert_eq!(
-            swapchain_size((640, 480), Some((1024, 768)), None, 8192),
-            Some((640, 480))
-        );
-    }
-
-    #[test]
-    fn swapchains_keep_room_to_grow_while_resized_interactively() {
-        // Rounded up to the step, in multiples of the buffer scale, plus one more step.
-        assert_eq!(
-            swapchain_size((640, 480), None, Some(1), 8192),
-            Some((4 * SLACK, 3 * SLACK))
-        );
-        assert_eq!(
-            swapchain_size((640, 480), None, Some(2), 8192),
-            Some((6 * SLACK, 4 * SLACK))
-        );
-        // Sizes that fit reuse the swapchain; growing past it or shrinking far below it does not.
-        assert_eq!(
-            swapchain_size((640, 480), Some((640, 480)), Some(1), 8192),
-            None
-        );
-        let allocated = Some((3 * SLACK, 3 * SLACK));
-        assert_eq!(swapchain_size((700, 600), allocated, Some(1), 8192), None);
-        assert_eq!(swapchain_size((260, 300), allocated, Some(1), 8192), None);
-        assert_eq!(
-            swapchain_size((800, 600), allocated, Some(1), 8192),
-            Some((5 * SLACK, 4 * SLACK))
-        );
-        assert_eq!(
-            swapchain_size((200, 600), allocated, Some(1), 8192),
-            Some((2 * SLACK, 4 * SLACK))
-        );
-        // Never past the largest texture.
-        assert_eq!(
-            swapchain_size((8000, 600), None, Some(1), 8192),
-            Some((8000, 4 * SLACK))
-        );
     }
 
     #[test]

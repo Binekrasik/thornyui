@@ -726,7 +726,11 @@ pub(super) fn run() -> ExitCode {
         app_id: Some(APP_ID.to_owned()),
         ..ToplevelSettings::default()
     };
-    match thornyui_app::run(Demo::default(), settings) {
+    let mut options = thornyui_app::RunOptions::default();
+    if std::env::var_os("THORNYUI_CAGE_SOFTWARE").is_some() {
+        options.renderer = thornyui_app::Renderer::Software;
+    }
+    match thornyui_app::run_with(Demo::default(), settings, options) {
         Ok(()) => {
             report("exited");
             ExitCode::SUCCESS

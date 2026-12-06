@@ -10,6 +10,8 @@ a window surface's current frame. `Headless` owns its own device and returns
 frames as images, so it works with no window or display. `software::render`
 draws the same scene with the CPU, for machines without a working graphics
 device. Both blend colors as sRGB values and agree to within a few levels.
+`software::damage` finds the pixels two scenes draw differently, and
+`software::render_region` redraws only those.
 
 wgpu draws with Vulkan or OpenGL ES by default; the `metal` and `dx12`
 features add the other backends.
@@ -116,7 +118,10 @@ the first window, routes pointer and keyboard input to the widgets, passes their
 messages to `App::update`, and redraws with `Renderer` when something changes.
 `run_with` takes `RunOptions`; `RunOptions::hermetic()` uses only the bundled
 font, reads no desktop settings and draws with the CPU, so a recovery tool
-needs nothing beyond its binary and the compositor connection.
+needs nothing beyond its binary and the compositor connection. Such an
+application never starts wgpu or loads a graphics driver. With the default
+fonts, the system's fonts are scanned only once text needs a character the
+bundled font lacks.
 
 `AppContext` also runs timers (`after`, `every`), background tasks (`spawn`),
 and hands out a `Proxy` that other threads use to send messages. The
@@ -136,7 +141,8 @@ Clipboard and primary selection transfers never block: they are read and
 written a little at a time on the event loop, with a size cap and a timeout.
 Files and text dropped on a window arrive as `AppEvent::Dropped`, monitors
 come and go through `App::output_event`, and windows draw with the CPU into
-shared memory when the graphics device is missing or lost.
+shared memory when the graphics device is missing or lost, redrawing only
+what changed since the frame each buffer holds.
 
 `cargo run --example counter` opens a small example window, and
 `cargo run --example text_and_scroll` showcases multi-line labels, input
