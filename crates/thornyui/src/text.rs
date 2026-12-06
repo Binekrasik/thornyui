@@ -254,11 +254,23 @@ struct CachedLayout {
     last_used: u64,
 }
 
+/// Whether a [`TextSystem`] draws with the system's fonts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SystemFonts {
+    /// Only the bundled typeface, for good.
+    Never,
+    /// Not scanned yet: the first text the bundled typeface cannot draw scans them.
+    Pending,
+    /// Scanned and in the font database.
+    Loaded,
+}
+
 /// Fonts, shaping and bounded caches of rasterized glyphs and laid-out text.
 ///
-/// Building one scans the system's fonts, which takes a moment, so keep one per application.
+/// The caches make it worth keeping one per application.
 pub struct TextSystem {
     fonts: FontSystem,
+    system_fonts: SystemFonts,
     rasterizer: SwashCache,
     /// Rasterized glyphs and the frame each was last used in.
     glyphs: HashMap<CacheKey, (Option<Raster>, u64)>,
@@ -268,22 +280,26 @@ pub struct TextSystem {
 }
 
 impl TextSystem {
-    /// The system's fonts plus the bundled typeface, falling back through
+    /// The bundled typeface plus the system's fonts, falling back through
     /// [`FONT_FALLBACKS`](crate::fonts::FONT_FALLBACKS).
+    ///
+    /// The system's fonts are scanned the first time text needs a character the bundled
+    /// typeface lacks, or [`font_system_mut`](Self::font_system_mut) is called, because the
+    /// scan reads every installed font file: tens of milliseconds and a few megabytes on a
+    /// typical desktop. Text the bundled typeface covers never pays for it.
     pub fn new() -> Self {
-        let mut db = fontdb::Database::new();
-        db.load_system_fonts();
-        Self::with_database(db)
+        Self::with_system_fonts(SystemFonts::Pending)
     }
 
     /// Only the bundled typeface, so text draws the same on every machine.
     ///
     /// Characters the typeface lacks draw nothing. Suits tests and reproducible renders.
     pub fn bundled_only() -> Self {
-        Self::with_database(fontdb::Database::new())
+        Self::with_system_fonts(SystemFonts::Never)
     }
 
-    fn with_database(mut db: fontdb::Database) -> Self {
+    fn with_system_fonts(system_fonts: SystemFonts) -> Self {
+        let mut db = fontdb::Database::new();
         db.set_sans_serif_family(crate::FONT_FAMILY);
         let locale = sys_locale::get_locale().unwrap_or_else(|| "en-US".to_owned());
         let mut fonts =
@@ -291,6 +307,7 @@ impl TextSystem {
         fonts::register(&mut fonts);
         Self {
             fonts,
+            system_fonts,
             rasterizer: SwashCache::new(),
             glyphs: HashMap::new(),
             layouts: HashMap::new(),
@@ -300,8 +317,33 @@ impl TextSystem {
     }
 
     /// The underlying font system, for loading more fonts.
+    ///
+    /// Scans the system's fonts first if [`TextSystem::new`] has not yet, so the database is
+    /// complete.
     pub fn font_system_mut(&mut self) -> &mut FontSystem {
+        self.load_system_fonts();
         &mut self.fonts
+    }
+
+    /// Scans the system's fonts into the database once, if this system uses them.
+    ///
+    /// The font system is built again around the grown database, because cosmic-text sorts
+    /// fonts into fallback lists only when it is built. Font IDs stay the same, so cached
+    /// glyphs, lines and layouts remain valid.
+    fn load_system_fonts(&mut self) {
+        if self.system_fonts != SystemFonts::Pending {
+            return;
+        }
+        self.system_fonts = SystemFonts::Loaded;
+        let placeholder = FontSystem::new_with_locale_and_db_and_fallback(
+            String::new(),
+            fontdb::Database::new(),
+            fonts::ShellFallback,
+        );
+        let (locale, mut db) = std::mem::replace(&mut self.fonts, placeholder).into_locale_and_db();
+        db.load_system_fonts();
+        self.fonts =
+            FontSystem::new_with_locale_and_db_and_fallback(locale, db, fonts::ShellFallback);
     }
 
     /// Advances the frame counter and evicts cached [`TextLayout`] entries that were not used
@@ -676,6 +718,24 @@ impl TextSystem {
             .weight(Weight(weight.0));
         buffer.set_text(text, &attrs, Shaping::Advanced, Some(align));
         buffer.shape_until_scroll(&mut self.fonts, false);
+        let missing = || {
+            buffer
+                .layout_runs()
+                .any(|run| run.glyphs.iter().any(|glyph| glyph.glyph_id == 0))
+        };
+        if self.system_fonts == SystemFonts::Pending && missing() {
+            // A character the bundled typeface lacks: shape again with the system's fonts.
+            self.load_system_fonts();
+            return self.shape_buffer(
+                text,
+                physical_size,
+                physical_line_height,
+                weight,
+                wrap,
+                align,
+                physical_width,
+            );
+        }
         buffer
     }
 
@@ -1221,6 +1281,36 @@ mod tests {
             "unused lines are evicted"
         );
         assert_eq!(a.glyphs().len(), c.glyphs().len());
+    }
+
+    #[test]
+    fn system_fonts_load_only_for_characters_the_bundled_font_lacks() {
+        let mut text = TextSystem::new();
+        let style = TextStyle::multiline(14.0, FontWeight::NORMAL);
+        text.measure("Start menu", 14.0, FontWeight::NORMAL);
+        text.layout_text("Settings, Files and Terminal", &style, Some(80.0), 1.0);
+        assert_eq!(text.system_fonts, SystemFonts::Pending, "covered text");
+        let faces = text.fonts.db().len();
+        text.measure("日本語", 14.0, FontWeight::NORMAL);
+        assert_eq!(text.system_fonts, SystemFonts::Loaded, "a missing glyph");
+        assert!(text.fonts.db().len() >= faces);
+
+        let mut later = TextSystem::new();
+        later.layout_text("Ελληνικά and 日本語", &style, None, 1.0);
+        assert_eq!(later.system_fonts, SystemFonts::Loaded, "a layout");
+        let mut explicit = TextSystem::new();
+        explicit.font_system_mut();
+        assert_eq!(
+            explicit.system_fonts,
+            SystemFonts::Loaded,
+            "the database asked for"
+        );
+
+        let mut bundled = TextSystem::bundled_only();
+        bundled.measure("日本語", 14.0, FontWeight::NORMAL);
+        bundled.font_system_mut();
+        assert_eq!(bundled.system_fonts, SystemFonts::Never);
+        assert_eq!(bundled.fonts.db().len(), faces, "only the bundled typeface");
     }
 
     #[test]

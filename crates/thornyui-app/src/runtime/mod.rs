@@ -139,8 +139,8 @@ impl fmt::Display for GpuError {
 /// Which fonts the application draws text with.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Fonts {
-    /// The system's fonts and the bundled typeface. Scanning the system's fonts takes a moment
-    /// at startup.
+    /// The bundled typeface, and the system's fonts for characters it lacks. The system's fonts
+    /// are scanned when the first such character is drawn, which takes a moment.
     #[default]
     System,
     /// Only the bundled typeface: text looks the same everywhere and no font files are read,
