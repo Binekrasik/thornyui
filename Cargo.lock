@@ -1345,6 +1345,7 @@ dependencies = [
  "resvg",
  "sys-locale",
  "unicode-script",
+ "unicode-segmentation",
  "wgpu",
 ]
 

@@ -14,6 +14,7 @@ png = "0.18"
 pollster = "1"
 resvg = { version = "0.45", default-features = false }
 sys-locale = "0.3"
+unicode-segmentation = "1.12"
 unicode-script = "0.5.8"
 wgpu = { version = "30", default-features = false, features = ["vulkan", "gles", "metal", "dx12", "wgsl", "std"] }
 

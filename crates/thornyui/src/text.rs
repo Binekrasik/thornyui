@@ -10,6 +10,7 @@ use std::{
     ops::Range,
     sync::Arc,
 };
+use unicode_segmentation::UnicodeSegmentation;
 
 const ELLIPSIS: &str = "…";
 /// Longest input considered by [`single_line`], in characters, before control filtering.
@@ -632,10 +633,12 @@ impl TextSystem {
             .nth(target_index)
             .map_or((0, text.len()), |run| {
                 let base = line_starts.get(run.line_i).copied().unwrap_or(0);
-                let run_start = run.glyphs.first().map_or(0, |g| g.start);
-                let prefix_end = (base + run_start).min(text.len());
-                let rest_end = base + run.text.len();
-                (prefix_end, rest_end.min(text.len()))
+                // Glyphs of a right-to-left run come in visual order, so the first one is not
+                // the run's first character.
+                let run_start = run.glyphs.iter().map(|g| g.start).min().unwrap_or(0);
+                let prefix_end = text.floor_char_boundary((base + run_start).min(text.len()));
+                let rest_end = text.floor_char_boundary((base + run.text.len()).min(text.len()));
+                (prefix_end, rest_end.max(prefix_end))
             });
 
         let mut clipped = text[..cut.0].to_owned();
@@ -1106,8 +1109,10 @@ pub fn fit_text(text: &str, width: f32, mut measure: impl FnMut(&str) -> f32) ->
         candidate.push_str(ELLIPSIS);
         (measure(&candidate) <= width).then_some(candidate)
     };
+    // Cut between grapheme clusters, so an accent, a joined emoji or a Hangul syllable never
+    // loses part of itself to the ellipsis.
     let ends: Vec<usize> = text
-        .char_indices()
+        .grapheme_indices(true)
         .map(|(index, _)| index)
         .skip(1)
         .collect();
@@ -1145,6 +1150,31 @@ mod tests {
     #[test]
     fn a_cut_label_keeps_the_space_before_its_ellipsis() {
         assert_eq!(fit_text("that long", 6.0, char_width), "that …");
+    }
+
+    #[test]
+    fn a_cut_label_keeps_grapheme_clusters_whole() {
+        // "e" followed by a combining acute accent is one grapheme of two characters.
+        let text = "cafe\u{301}s!";
+        let cut = fit_text(text, 5.0, |candidate| {
+            f32::from(u16::try_from(candidate.graphemes(true).count()).expect("short"))
+        });
+        assert_eq!(cut, "cafe\u{301}…");
+        let narrow = fit_text(text, 4.0, |candidate| {
+            f32::from(u16::try_from(candidate.graphemes(true).count()).expect("short"))
+        });
+        assert_eq!(narrow, "caf…");
+    }
+
+    #[test]
+    fn right_to_left_text_truncates_to_whole_lines() {
+        let mut text = TextSystem::bundled_only();
+        let mut style = TextStyle::multiline(14.0, FontWeight::NORMAL);
+        style.max_lines = Some(1);
+        style.direction = Direction::RightToLeft;
+        let sample = "שלום עולם זהו טקסט ארוך מאוד שצריך להיחתך בשורה אחת";
+        let layout = text.layout_text(sample, &style, Some(60.0), 1.0);
+        assert!(layout.line_count() <= 1, "lines {}", layout.line_count());
     }
 
     #[test]
