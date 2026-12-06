@@ -172,6 +172,15 @@ impl Text {
 }
 
 impl<M> Widget<M> for Text {
+    /// Text gives up width when its stack is too narrow: single lines end in an ellipsis and
+    /// multiple lines wrap.
+    fn shrink(&self, axis: crate::ui::Axis) -> f32 {
+        match axis {
+            crate::ui::Axis::Horizontal => 1.0,
+            crate::ui::Axis::Vertical => 0.0,
+        }
+    }
+
     fn measure(&mut self, cx: &mut LayoutCx<'_>, available: Size) -> Size {
         let theme = cx.theme();
         let scale = cx.scale();

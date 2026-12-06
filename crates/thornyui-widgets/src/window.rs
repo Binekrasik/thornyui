@@ -176,11 +176,14 @@ pub enum WindowRequest {
 /// How a window surface handles content taller than its viewport.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Overflow {
-    /// Scrolling is off while content fits, and activates automatically when content overflows
-    /// vertically beyond the surface bounds.
-    #[default]
+    /// The view is wrapped in a scroll view. Scrolling is off while content fits, and activates
+    /// automatically when content overflows vertically beyond the surface bounds. The view is
+    /// measured with unbounded height, so flexible children keep their natural height.
     Auto,
-    /// Never scroll at the surface level; content is clipped to the surface bounds.
+    /// The view fills the surface and is measured against its size, so flexible children share
+    /// the full height. Content that does not fit is clipped. The default, for layouts that fill
+    /// the window; views that need scrolling put a scroll view where they need it.
+    #[default]
     Clip,
 }
 
@@ -206,7 +209,7 @@ impl<M: 'static> Decorations<M> {
             kind: Kind::Compositor,
             resize_border: 0.0,
             outline: false,
-            overflow: Overflow::Auto,
+            overflow: Overflow::Clip,
         }
     }
 
@@ -220,7 +223,7 @@ impl<M: 'static> Decorations<M> {
             kind: Kind::Client(Some(title_bar.into())),
             resize_border: RESIZE_BORDER,
             outline: true,
-            overflow: Overflow::Auto,
+            overflow: Overflow::Clip,
         }
     }
 
@@ -231,7 +234,7 @@ impl<M: 'static> Decorations<M> {
             kind: Kind::Client(None),
             resize_border: RESIZE_BORDER,
             outline: true,
-            overflow: Overflow::Auto,
+            overflow: Overflow::Clip,
         }
     }
 
@@ -270,8 +273,8 @@ impl<M: 'static> Decorations<M> {
     }
 
     /// How the window surface handles content taller than its viewport. Defaults to
-    /// [`Overflow::Auto`], which keeps scrolling off while content fits and enables it on
-    /// overflow.
+    /// [`Overflow::Clip`]: the view fills the window. [`Overflow::Auto`] scrolls the whole view
+    /// once it overflows.
     #[must_use]
     pub const fn overflow(mut self, overflow: Overflow) -> Self {
         self.overflow = overflow;

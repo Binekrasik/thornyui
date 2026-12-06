@@ -15,7 +15,7 @@ pub use thornyui_widgets::WindowKind;
 
 use std::{fmt, ops::BitOr, sync::Arc};
 use thornyui::{Bounds, Image};
-use thornyui_widgets::Size;
+use thornyui_widgets::{Overflow, Size};
 
 /// Identifies one window of the application for as long as it is open.
 ///
@@ -262,16 +262,20 @@ pub struct PopupSettings {
     /// Whether the popup's background is transparent where the view paints nothing; see
     /// [`LayerSettings::transparent`].
     pub transparent: bool,
+    /// Whether the popup scrolls its view when it is taller than the popup, or the view fills
+    /// the popup; see [`Overflow`].
+    pub overflow: Overflow,
 }
 
 impl PopupSettings {
-    /// A grabbing popup on `parent` at `placement`.
+    /// A grabbing popup on `parent` at `placement` whose view fills it.
     pub const fn new(parent: WindowId, placement: PopupPlacement) -> Self {
         Self {
             parent,
             placement,
             grab: true,
             transparent: false,
+            overflow: Overflow::Clip,
         }
     }
 }

@@ -1,6 +1,7 @@
 //! The built-in widgets and the functions that make them.
 mod button;
 mod carousel;
+mod container;
 mod drag_area;
 mod layers;
 mod list_view;
@@ -10,10 +11,12 @@ mod text;
 mod text_area;
 mod text_input;
 mod title_bar;
+mod virtual_list;
 mod window_button;
 
 pub use button::{Button, button};
 pub use carousel::{Carousel, carousel};
+pub use container::{Container, Insets, container};
 pub use drag_area::{DragArea, drag_area};
 pub use layers::{Layer, Layers, Placement, Side, layers};
 pub use list_view::{ListView, list_view};
@@ -23,6 +26,7 @@ pub use text::{Text, multiline_text, text};
 pub use text_area::{TextArea, text_area};
 pub use text_input::{TextInput, text_input};
 pub use title_bar::{TitleAlign, TitleBar, WindowControls, title_bar};
+pub use virtual_list::{VirtualList, virtual_list};
 pub use window_button::{WindowButton, WindowControl, window_button};
 
 use crate::ui::{Element, PaintCx};
@@ -50,12 +54,14 @@ into_element!(
     ScrollView<M>,
     ListView<M>,
     Carousel<M>,
+    Container<M>,
     Button<M> where Clone,
     Layers<M> where Clone,
     TextInput<M> where Clone,
     TextArea<M> where Clone,
     DragArea<M>,
     WindowButton,
+    VirtualList<M>,
 );
 
 /// Where a line of text sits horizontally in its bounds.

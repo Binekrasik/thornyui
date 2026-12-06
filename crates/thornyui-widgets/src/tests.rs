@@ -1,6 +1,6 @@
 //! Behavior of the widget tree without a window: layout, input routing and widget state.
 use crate::{
-    ClipboardRequest, CursorBlink, Decorations, Element, Input, Key, KeyEvent, Modifiers,
+    ClipboardRequest, CursorBlink, Decorations, Element, Input, Key, KeyEvent, Modifiers, Overflow,
     PointerButton, ScrollAxes, ScrollSource, ScrollUnit, ScrollbarVisibility, Size, Stylus,
     StylusTool, Ui, Unhandled, WidgetExt, WindowState, decorate,
     event::Cursor,
@@ -765,21 +765,13 @@ fn text_area_edits_multiline_navigates_and_scrolls() {
 }
 
 #[test]
-fn surface_scrolling_is_off_by_default_and_activates_only_on_overflow() {
-    #[expect(
-        clippy::trivially_copy_pass_by_ref,
-        reason = "views take the state by reference"
-    )]
-    fn short_view(_: &()) -> Element<()> {
+fn surface_scrolling_is_opt_in_and_activates_only_on_overflow() {
+    fn short_view() -> Element<()> {
         vstack![text("Short content").name("item")]
             .padding(10.0)
             .into()
     }
-    #[expect(
-        clippy::trivially_copy_pass_by_ref,
-        reason = "views take the state by reference"
-    )]
-    fn tall_view(_: &()) -> Element<()> {
+    fn tall_view() -> Element<()> {
         let mut stack = vstack![].padding(10.0).spacing(8.0);
         for i in 0..30 {
             stack = stack.push(
@@ -797,10 +789,17 @@ fn surface_scrolling_is_off_by_default_and_activates_only_on_overflow() {
         ..WindowState::default()
     };
 
+    let auto = |view| {
+        decorate(
+            Decorations::frameless().overflow(Overflow::Auto),
+            view,
+            &window,
+        )
+    };
     // Short surface: scrolling stays off (even trackpad finger pull does NOT move or bounce).
     let mut short_ui = Ui::new(Theme::new(ThemeOptions::default()));
     short_ui.resize(Size::new(300.0, 200.0), 1.0);
-    short_ui.set_root(decorate(Decorations::frameless(), short_view(&()), &window));
+    short_ui.set_root(auto(short_view()));
     short_ui.layout(&mut text_sys);
     let before = short_ui.find_named("item").expect("item").1;
     let t0 = Instant::now();
@@ -833,7 +832,7 @@ fn surface_scrolling_is_off_by_default_and_activates_only_on_overflow() {
     // Tall surface: overflows viewport -> wheel & trackpad scrolling activate automatically!
     let mut tall_ui = Ui::new(Theme::new(ThemeOptions::default()));
     tall_ui.resize(Size::new(300.0, 200.0), 1.0);
-    tall_ui.set_root(decorate(Decorations::frameless(), tall_view(&()), &window));
+    tall_ui.set_root(auto(tall_view()));
     tall_ui.layout(&mut text_sys);
     let row0_start = tall_ui.find_named("row-0").expect("row-0").1;
     tall_ui.input_at(
@@ -867,6 +866,48 @@ fn surface_scrolling_is_off_by_default_and_activates_only_on_overflow() {
         row0_start.y,
         row0_scrolled.y
     );
+}
+
+#[test]
+fn surfaces_fill_the_window_without_scrolling_by_default() {
+    let mut text_sys = TextSystem::bundled_only();
+    let window = WindowState {
+        focused: true,
+        ..WindowState::default()
+    };
+    let mut stack = vstack![].padding(10.0).spacing(8.0);
+    for i in 0..30 {
+        stack = stack.push(
+            button(format!("Row {i}"))
+                .on_press(())
+                .name(format!("row-{i}")),
+        );
+    }
+    let t0 = Instant::now();
+    let mut clipped = Ui::new(Theme::new(ThemeOptions::default()));
+    clipped.resize(Size::new(300.0, 200.0), 1.0);
+    clipped.set_root(decorate(Decorations::frameless(), stack.into(), &window));
+    clipped.layout(&mut text_sys);
+    let start = clipped.find_named("row-0").expect("row-0").1;
+    clipped.input_at(
+        Input::Scroll {
+            delta_x: 0.0,
+            delta_y: 2.0,
+            unit: ScrollUnit::Lines,
+            source: ScrollSource::Wheel,
+            stop_x: false,
+            stop_y: false,
+            time_ms: 10,
+        },
+        t0,
+        &mut text_sys,
+    );
+    assert!(!clipped.is_animating(), "a clipped surface does not scroll");
+    clipped.layout(&mut text_sys);
+    assert!(close(
+        start.y,
+        clipped.find_named("row-0").expect("row-0").1.y
+    ));
 }
 
 #[test]

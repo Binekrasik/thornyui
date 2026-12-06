@@ -27,7 +27,14 @@ pub(crate) struct Mounted {
 /// Two siblings with the same key (or a hash collision) would share identity and with it their
 /// state. The second one gets an identity derived from its position as well, and the clash is
 /// counted so the caller can warn about it.
-pub(crate) fn mount(node: &mut Node, parent: u64, index: usize, inert: bool, out: &mut Mounted) {
+pub(crate) fn mount(
+    node: &mut Node,
+    parent: u64,
+    index: usize,
+    inert: bool,
+    states: &States,
+    out: &mut Mounted,
+) {
     let mut hasher = DefaultHasher::new();
     parent.hash(&mut hasher);
     match node.key {
@@ -48,6 +55,7 @@ pub(crate) fn mount(node: &mut Node, parent: u64, index: usize, inert: bool, out
     }
     node.id = WidgetId(id);
     out.seen.insert(node.id);
+    node.widget.mount(StateView::new(states, node.id));
     if node.widget.focusable() && !inert {
         out.focusable.insert(node.id);
     }
@@ -59,6 +67,7 @@ pub(crate) fn mount(node: &mut Node, parent: u64, index: usize, inert: bool, out
                 id,
                 child_index,
                 inert || child_index < first_live,
+                states,
                 out,
             );
         }

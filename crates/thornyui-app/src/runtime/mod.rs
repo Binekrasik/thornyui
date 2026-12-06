@@ -35,7 +35,7 @@ use crate::{
     },
     text_edit::CursorBlink,
     widgets::scroll_view,
-    window::{ResizeEdge, WindowAction, WindowState, decorate},
+    window::{Overflow, ResizeEdge, WindowAction, WindowState, decorate},
 };
 use gpu::{Gpu, Presented};
 use smithay_client_toolkit::{
@@ -465,6 +465,7 @@ impl<A: App> State<A> {
                     Shape::Popup {
                         placement: settings.placement,
                         grab: settings.grab,
+                        overflow: settings.overflow,
                     },
                     Some(settings.parent),
                     settings.placement.size,
@@ -884,10 +885,16 @@ impl<A: App> State<A> {
                 }
                 decorate(decorations, self.app.view(id), &window.state)
             }
-            Role::Popup(_) => scroll_view(self.app.view(id).key("thornyui.popup.inner"))
-                .axes(ScrollAxes::Vertical)
-                .policy(ScrollPolicy::OverflowOnly)
-                .key("thornyui.popup"),
+            Role::Popup(_) => match window.shape {
+                Shape::Popup {
+                    overflow: Overflow::Auto,
+                    ..
+                } => scroll_view(self.app.view(id).key("thornyui.popup.inner"))
+                    .axes(ScrollAxes::Vertical)
+                    .policy(ScrollPolicy::OverflowOnly)
+                    .key("thornyui.popup"),
+                _ => self.app.view(id).key("thornyui.popup"),
+            },
             Role::Layer(_) => self.app.view(id),
         };
         window.ui.set_window_state(window.state.clone());

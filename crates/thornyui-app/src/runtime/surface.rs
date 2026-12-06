@@ -4,7 +4,7 @@ use crate::{
     Size, Ui,
     event::Cursor,
     settings::{Icon, LayerSettings, PopupPlacement, WindowId, WindowKind},
-    window::WindowState,
+    window::{Overflow, WindowState},
 };
 use smithay_client_toolkit::shell::{
     WaylandSurface,
@@ -54,6 +54,7 @@ pub(super) enum Shape {
     Popup {
         placement: PopupPlacement,
         grab: bool,
+        overflow: Overflow,
     },
     Layer(LayerSettings),
 }

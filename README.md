@@ -59,15 +59,19 @@ thornyui-widgets = { path = "../thornyui/crates/thornyui-widgets" }
 
 The widgets are single- and multi-line text labels (selection off by default,
 opt-in via `.selectable(true)`), buttons, single-line `text_input` and
-multi-line `text_area` boxes, `scroll_view`, `list_view`, `carousel`, and
-horizontal and vertical stacks with spacers. Tab and Shift+Tab move keyboard
+multi-line `text_area` boxes, `scroll_view`, `list_view`, `virtual_list` (which
+builds only the rows in view), `carousel`, `container` (padding, size limits,
+alignment and a background), horizontal and vertical stacks with spacers, and
+`layers` for in-window dialogs, dropdowns, tooltips and toasts. Stacks shrink
+text that does not fit, so wrapping text grows taller instead of overflowing,
+and mirror in right-to-left themes. Tab and Shift+Tab move keyboard
 focus, Enter and Space press the focused button, and a click only counts when
 the button is released over the button it started on. Text fields support
 selection, clipboard copy/cut/paste, undo/redo, editing by grapheme or
-(with Control) by word, and input method text. Surfaces keep scrolling off by
-default and enable physics scrolling automatically only when content overflows,
-while `list_view` and `carousel` enable smooth kinetic scrolling and trackpad /
-touch / stylus overscroll bounce by default.
+(with Control) by word, and input method text. A window's view fills
+it by default; `Overflow::Auto` instead scrolls the whole view once it
+overflows. `list_view`, `virtual_list` and `carousel` enable smooth kinetic
+scrolling and trackpad / touch / stylus overscroll bounce by default.
 
 ### Pointing devices
 

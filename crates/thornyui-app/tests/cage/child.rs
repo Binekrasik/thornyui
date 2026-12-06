@@ -27,6 +27,7 @@ use thornyui_app::{
     widgets::{
         button, carousel, list_view, multiline_text, text, text_area, text_input, title_bar,
     },
+    window::Overflow,
 };
 
 /// The main window's first icon color, straight RGBA.
@@ -659,8 +660,13 @@ impl App for Demo {
         if window != WindowId::MAIN {
             return Decorations::adaptive(state, title_bar());
         }
+        let overflow = if matches!(self.mode, MainMode::SurfaceFit | MainMode::SurfaceOverflow) {
+            Overflow::Auto
+        } else {
+            Overflow::Clip
+        };
         match self.style {
-            Style::Standard => Decorations::adaptive(state, title_bar()),
+            Style::Standard => Decorations::adaptive(state, title_bar()).overflow(overflow),
             Style::Custom => Decorations::client(
                 title_bar()
                     .height(48.0)

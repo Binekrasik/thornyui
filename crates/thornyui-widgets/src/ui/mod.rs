@@ -15,7 +15,7 @@
 //! nobody handles goes to the host as [`Unhandled`].
 mod context;
 mod element;
-mod state;
+pub(crate) mod state;
 pub(crate) mod tree;
 
 pub use context::{EventCx, LayoutCx, PaintCx};
@@ -159,6 +159,13 @@ impl Axis {
 /// An element's identity, stable across rebuilds while its position or key stays the same.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct WidgetId(u64);
+
+impl WidgetId {
+    /// The hash the identities of this element's children start from.
+    pub(crate) const fn raw(self) -> u64 {
+        self.0
+    }
+}
 
 /// Whether a widget consumed an event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -455,7 +462,7 @@ impl<M: 'static> Ui<M> {
     pub fn set_root(&mut self, root: Element<M>) {
         let mut root = root.node;
         let mut mounted = tree::Mounted::default();
-        tree::mount(&mut root, 0, 0, false, &mut mounted);
+        tree::mount(&mut root, 0, 0, false, &self.states, &mut mounted);
         if mounted.duplicates > 0 {
             log::warn!(
                 "{} elements share their identity with a sibling; give siblings unique keys",

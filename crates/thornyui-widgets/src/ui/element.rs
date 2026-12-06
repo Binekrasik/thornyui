@@ -45,6 +45,14 @@ pub trait Widget<M> {
         &mut []
     }
 
+    /// Runs on every rebuild just before the [`Ui`](super::Ui) gives the children their
+    /// identities, with the state this widget kept from the last tree. Widgets that build their
+    /// children lazily, such as [`virtual_list`](crate::widgets::virtual_list), build the ones
+    /// they showed last time here, so those keep their state.
+    fn mount(&mut self, state: StateView<'_>) {
+        let _ = state;
+    }
+
     /// The size the widget wants within `available`, where either extent may be infinite.
     fn measure(&mut self, cx: &mut LayoutCx<'_>, available: Size) -> Size;
 
@@ -186,6 +194,7 @@ pub(crate) trait AnyWidget {
     fn child_count(&self) -> usize;
     fn child(&self, index: usize) -> Option<&Node>;
     fn child_mut(&mut self, index: usize) -> Option<&mut Node>;
+    fn mount(&mut self, state: StateView<'_>);
     fn measure(&mut self, cx: &mut LayoutCx<'_>, available: Size) -> Size;
     fn arrange(&mut self, cx: &mut LayoutCx<'_>, bounds: Bounds);
     fn paint(&self, cx: &mut PaintCx<'_>);
@@ -230,6 +239,10 @@ impl<W: Widget<M>, M: 'static> AnyWidget for Typed<W, M> {
             .children_mut()
             .get_mut(index)
             .map(|child| &mut child.node)
+    }
+
+    fn mount(&mut self, state: StateView<'_>) {
+        self.widget.mount(state);
     }
 
     fn measure(&mut self, cx: &mut LayoutCx<'_>, available: Size) -> Size {
