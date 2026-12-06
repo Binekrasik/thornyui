@@ -4,11 +4,15 @@
 //! The output matches what [`Renderer`](crate::Renderer) draws into a non-sRGB target: boxes,
 //! gradients, rounded clips and shadows use the same signed-distance and Gaussian formulas with
 //! the same anti-aliasing, images are sampled bilinearly, and colors blend as premultiplied sRGB
-//! values. It is a fallback: it costs a few
-//! milliseconds for a typical window and grows with the area the scene covers.
+//! values.
+//!
+//! Its cost grows with the area it draws: under a millisecond for a typical window on a desktop
+//! processor, less where whole boxes cover pixels opaquely. [`damage`] and [`render_region`]
+//! redraw only the pixels that changed since an earlier scene, which costs little more than
+//! the changed area.
 use crate::{
     Rgba,
-    geometry::Bounds,
+    geometry::{Bounds, Rect},
     images::Image,
     scene::{Clip, Primitive, Quad, Scene, Shadow},
 };
@@ -69,39 +73,109 @@ pub fn render_into(
     out: &mut [u8],
     order: ChannelOrder,
 ) -> bool {
-    if buffer_len(width, height) != Some(out.len()) {
-        return false;
+    let everything = Rect::new(0, 0, width, height);
+    render_region(scene, width, height, background, out, order, everything)
+}
+
+/// [`render_into`] for the pixels inside `region` only, physical pixels from the top-left
+/// corner; the rest of `out` keeps what it holds. The part of `region` outside the image is
+/// ignored.
+///
+/// When `out` holds another scene drawn at the same size, drawing [`damage`] between the two
+/// scenes leaves the same pixels as drawing the whole new scene, at a cost that grows with the
+/// region's area instead of the image's.
+pub fn render_region(
+    scene: &Scene,
+    width: u32,
+    height: u32,
+    background: Rgba,
+    out: &mut [u8],
+    order: ChannelOrder,
+    region: Rect,
+) -> bool {
+    Canvas::new(out, width, height, order, scene.scale(), region, true)
+        .is_some_and(|mut canvas| canvas.draw(scene, background))
+}
+
+/// The physical pixels of a `width` × `height` image that may differ between drawing `before`
+/// and drawing `after`, or `None` when both draw the same pixels.
+///
+/// Primitives that both scenes start or end with in common draw the same; the others' areas,
+/// cut by their clips, make up the damage. Scenes at different scales damage everything. The
+/// result is a covering rectangle, so changes far apart damage what lies between them too.
+pub fn damage(before: &Scene, after: &Scene, width: u32, height: u32) -> Option<Rect> {
+    let everything = Rect::new(0, 0, width, height);
+    if before.scale().to_bits() != after.scale().to_bits() {
+        return (!everything.is_empty()).then_some(everything);
     }
-    let clear = premultiplied(background);
-    for pixel in out.as_chunks_mut::<4>().0 {
-        store(pixel, clear, order);
+    let (old, new) = (before.primitives(), after.primitives());
+    let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let (old, new) = (&old[prefix..], &new[prefix..]);
+    let suffix = old
+        .iter()
+        .rev()
+        .zip(new.iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let changed = old[..old.len() - suffix]
+        .iter()
+        .chain(&new[..new.len() - suffix]);
+    let scale = after.scale();
+    let mut area: Option<(u32, u32, u32, u32)> = None;
+    for primitive in changed {
+        let Some(pixels) = pixel_area(drawn_area(primitive, scale), scale, everything) else {
+            continue;
+        };
+        area = Some(area.map_or(pixels, |(left, top, right, bottom)| {
+            (
+                left.min(pixels.0),
+                top.min(pixels.1),
+                right.max(pixels.2),
+                bottom.max(pixels.3),
+            )
+        }));
     }
-    let mut canvas = Canvas {
-        out,
-        width,
-        height,
-        order,
-        scale: scene.scale(),
-    };
-    for primitive in scene.primitives() {
-        match primitive {
-            Primitive::Quad { quad, clip } => canvas.quad(quad, *clip),
-            Primitive::Shadow { shadow, clip } => canvas.shadow(shadow, *clip),
-            Primitive::Image {
-                bounds,
-                clip,
-                image,
-                opacity,
-            } => canvas.image(*bounds, *clip, image, *opacity),
-            Primitive::Mask {
-                bounds,
-                clip,
-                image,
-                color,
-            } => canvas.mask(*bounds, *clip, image, *color),
+    area.map(|(left, top, right, bottom)| Rect::new(left, top, right - left, bottom - top))
+}
+
+/// The logical area `primitive` draws in at `scale`, cut by its clip.
+fn drawn_area(primitive: &Primitive, scale: f32) -> Bounds {
+    match primitive {
+        Primitive::Quad { quad, clip } => quad.bounds.intersect(clip.bounds),
+        Primitive::Shadow { shadow, clip } => shadow
+            .bounds
+            .inset(-shadow.blur, -shadow.blur)
+            .intersect(clip.bounds),
+        Primitive::Image { bounds, clip, .. } | Primitive::Mask { bounds, clip, .. } => {
+            snapped(*bounds, scale).intersect(clip.bounds)
         }
     }
-    true
+}
+
+/// The physical pixels, as left, top, right and bottom edges inside `limit`, that a primitive
+/// drawing in logical `area` may touch, or `None` when there are none.
+fn pixel_area(area: Bounds, scale: f32, limit: Rect) -> Option<(u32, u32, u32, u32)> {
+    let edge = |value: f32, low: u32, high: u32| {
+        let value = value.clamp(
+            crate::geometry::coordinate(low),
+            crate::geometry::coordinate(high),
+        );
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped to low..=high first"
+        )]
+        let value = value as u32;
+        value
+    };
+    if area.is_empty() || !area.x.is_finite() || !area.y.is_finite() {
+        return None;
+    }
+    let left = edge((area.x * scale).floor(), limit.x, limit.right());
+    let right = edge((area.right() * scale).ceil(), limit.x, limit.right());
+    let top = edge((area.y * scale).floor(), limit.y, limit.bottom());
+    let bottom = edge((area.bottom() * scale).ceil(), limit.y, limit.bottom());
+    (left < right && top < bottom).then_some((left, top, right, bottom))
 }
 
 fn buffer_len(width: u32, height: u32) -> Option<usize> {
@@ -113,38 +187,130 @@ fn buffer_len(width: u32, height: u32) -> Option<usize> {
 
 struct Canvas<'a> {
     out: &'a mut [u8],
+    /// Pixels per row of `out`.
     width: u32,
-    height: u32,
+    /// The pixels this pass draws; it is inside the image.
+    region: Rect,
     order: ChannelOrder,
     scale: f32,
+    /// Whether to take the shortcuts for opaque pixels, solid boxes and unscaled masks. Off,
+    /// every pixel goes through the general formulas, which tests compare the shortcuts with.
+    fast: bool,
 }
 
 /// The pixel columns or rows from `start` to `end`, physical coordinates, that lie in
-/// `0..limit`. Pixels whose centers fall inside are drawn.
-fn span(start: f32, end: f32, limit: u32) -> std::ops::Range<u32> {
+/// `low..high`. Pixels whose centers fall inside are drawn.
+fn span(start: f32, end: f32, low: u32, high: u32) -> std::ops::Range<u32> {
     let clamp = |value: f32| {
         if value.is_nan() {
-            0
+            low
         } else {
             #[expect(
                 clippy::cast_possible_truncation,
                 clippy::cast_sign_loss,
-                reason = "clamped to 0..=limit first"
+                reason = "clamped to low..=high first"
             )]
-            let value = value.clamp(0.0, crate::geometry::coordinate(limit)) as u32;
+            let value = value.clamp(
+                crate::geometry::coordinate(low),
+                crate::geometry::coordinate(high),
+            ) as u32;
             value
         }
     };
     clamp((start - 0.5).ceil())..clamp((end - 0.5).ceil())
 }
 
-impl Canvas<'_> {
-    /// The physical pixels inside `bounds` and `clip` and the canvas, calling `paint` with each
+impl<'a> Canvas<'a> {
+    /// A canvas over `out`, a `width` × `height` image, drawing inside `region`; `None` when
+    /// `out` has the wrong length or a side is zero or above [`MAX_SIDE`].
+    fn new(
+        out: &'a mut [u8],
+        width: u32,
+        height: u32,
+        order: ChannelOrder,
+        scale: f32,
+        region: Rect,
+        fast: bool,
+    ) -> Option<Self> {
+        (buffer_len(width, height) == Some(out.len())).then(|| Self {
+            out,
+            width,
+            region: region.clamped_to(Rect::new(0, 0, width, height)),
+            order,
+            scale,
+            fast,
+        })
+    }
+
+    /// Clears the region to `background` and draws `scene` in it.
+    fn draw(&mut self, scene: &Scene, background: Rgba) -> bool {
+        let clear = bytes(premultiplied(background), self.order);
+        let (rows, columns) = (
+            self.region.y..self.region.bottom(),
+            self.region.x..self.region.right(),
+        );
+        for y in rows {
+            self.row(y, &columns).fill(clear);
+        }
+        for primitive in scene.primitives() {
+            match primitive {
+                Primitive::Quad { quad, clip } => self.quad(quad, *clip),
+                Primitive::Shadow { shadow, clip } => self.shadow(shadow, *clip),
+                Primitive::Image {
+                    bounds,
+                    clip,
+                    image,
+                    opacity,
+                } => self.image(*bounds, *clip, image, *opacity),
+                Primitive::Mask {
+                    bounds,
+                    clip,
+                    image,
+                    color,
+                } => self.mask(*bounds, *clip, image, *color),
+            }
+        }
+        true
+    }
+
+    /// The rows and columns of the region's pixels whose centers lie in `area`, logical
+    /// coordinates; `None` when there are none.
+    fn pixels(&self, area: Bounds) -> Option<(std::ops::Range<u32>, std::ops::Range<u32>)> {
+        if area.is_empty() {
+            return None;
+        }
+        let scale = self.scale;
+        let region = self.region;
+        let columns = span(
+            area.x * scale,
+            area.right() * scale,
+            region.x,
+            region.right(),
+        );
+        let rows = span(
+            area.y * scale,
+            area.bottom() * scale,
+            region.y,
+            region.bottom(),
+        );
+        (!columns.is_empty() && !rows.is_empty()).then_some((rows, columns))
+    }
+
+    /// The pixels of row `y` in `columns`, which lie inside the image.
+    fn row(&mut self, y: u32, columns: &std::ops::Range<u32>) -> &mut [[u8; 4]] {
+        let stride = self.width as usize;
+        let start = (y as usize * stride + columns.start as usize) * 4;
+        let end = start + columns.len() * 4;
+        self.out
+            .get_mut(start..end)
+            .map_or(&mut [], |row| row.as_chunks_mut::<4>().0)
+    }
+
+    /// The physical pixels inside `bounds` and `clip` and the region, calling `paint` with each
     /// pixel's center relative to the physical top-left corner of `bounds`; `paint` returns the
     /// premultiplied color to draw over the pixel.
     fn each(&mut self, bounds: Bounds, clip: Clip, mut paint: impl FnMut(f32, f32) -> [f32; 4]) {
         let scale = self.scale;
-        let area = bounds.intersect(clip.bounds);
         let clip_radius = clip.radius * scale;
         let clip_half = (
             clip.bounds.width * scale * 0.5,
@@ -154,49 +320,23 @@ impl Canvas<'_> {
             clip.bounds.x * scale + clip_half.0,
             clip.bounds.y * scale + clip_half.1,
         );
-        if area.is_empty() {
+        let Some((rows, columns)) = self.pixels(bounds.intersect(clip.bounds)) else {
             return;
-        }
+        };
         let (left, top) = (bounds.x * scale, bounds.y * scale);
-        let columns = span(area.x * scale, area.right() * scale, self.width);
-        let rows = span(area.y * scale, area.bottom() * scale, self.height);
-        let stride = self.width as usize;
+        let order = self.order;
         for y in rows {
-            let center_y = crate::geometry::coordinate(y) + 0.5 - top;
-            for x in columns.clone() {
-                let center_x = crate::geometry::coordinate(x) + 0.5 - left;
-                let mut color = paint(center_x, center_y);
+            let center_y = crate::geometry::coordinate(y) + 0.5;
+            let row = self.row(y, &columns);
+            for (x, pixel) in columns.clone().zip(row) {
+                let center_x = crate::geometry::coordinate(x) + 0.5;
+                let mut color = paint(center_x - left, center_y - top);
                 if clip_radius > 0.0 && color[3] > 0.0 {
-                    let offset = (
-                        crate::geometry::coordinate(x) + 0.5 - clip_center.0,
-                        crate::geometry::coordinate(y) + 0.5 - clip_center.1,
-                    );
+                    let offset = (center_x - clip_center.0, center_y - clip_center.1);
                     let inside = coverage(offset, clip_half, [clip_radius; 4]);
                     color = color.map(|channel| channel * inside);
                 }
-                if color[3] <= 0.0 {
-                    continue;
-                }
-                let index = (y as usize * stride + x as usize) * 4;
-                let Some(pixel) = self
-                    .out
-                    .get_mut(index..index + 4)
-                    .and_then(|pixel| pixel.as_chunks_mut::<4>().0.first_mut())
-                else {
-                    continue;
-                };
-                let below = load(*pixel, self.order);
-                let keep = 1.0 - color[3];
-                store(
-                    pixel,
-                    [
-                        color[0] + below[0] * keep,
-                        color[1] + below[1] * keep,
-                        color[2] + below[2] * keep,
-                        color[3] + below[3] * keep,
-                    ],
-                    self.order,
-                );
+                blend(pixel, color, order);
             }
         }
     }
@@ -216,7 +356,7 @@ impl Canvas<'_> {
         let border_color = premultiplied(quad.border_color);
         let inner_half = (half.0 - border, half.1 - border);
         let inner_radii = radii.map(|radius| (radius - border).max(0.0));
-        self.each(quad.bounds, clip, |x, y| {
+        let paint = move |x: f32, y: f32| {
             let point = (x - half.0, y - half.1);
             let outer = coverage(point, half, radii);
             if outer <= 0.0 {
@@ -245,7 +385,75 @@ impl Canvas<'_> {
                 ring[2] + filled[2] * keep,
                 ring[3] + filled[3] * keep,
             ]
-        });
+        };
+        if self.fast && quad.gradient.is_none() && clip.radius <= 0.0 {
+            self.solid_quad(quad.bounds, clip, (fill, border.max(0.0), radii), paint);
+        } else {
+            self.each(quad.bounds, clip, paint);
+        }
+    }
+
+    /// A box of one color without a rounded clip: what [`Canvas::each`] draws with `paint`,
+    /// the box's general formula, with the formula skipped where it certainly gives `fill`.
+    ///
+    /// Inside the box's `border`, a pixel whose center lies at least one pixel inside the
+    /// border's inner edge, and at least one pixel beyond the reach of a corner's radius along
+    /// either axis, has a signed distance of -1 or less to the inner edge and so to the outer
+    /// one. Both coverages are exactly 1, no border shows, and the pixel takes the fill as it
+    /// is. Only the rim, the border and the corners run the formula.
+    fn solid_quad(
+        &mut self,
+        bounds: Bounds,
+        clip: Clip,
+        (fill, border, radii): ([f32; 4], f32, [f32; 4]),
+        paint: impl Fn(f32, f32) -> [f32; 4],
+    ) {
+        let scale = self.scale;
+        let Some((rows, columns)) = self.pixels(bounds.intersect(clip.bounds)) else {
+            return;
+        };
+        let size = (bounds.width * scale, bounds.height * scale);
+        let inner = (size.0 - 2.0 * border, size.1 - 2.0 * border);
+        let limit = (inner.0.min(inner.1) * 0.5).max(0.0);
+        let [top_left, top_right, bottom_right, bottom_left] =
+            radii.map(|radius| (radius - border).clamp(0.0, limit));
+        let opaque = (fill[3] >= 1.0).then(|| bytes(fill, self.order));
+        let (left, top) = (bounds.x * scale, bounds.y * scale);
+        let order = self.order;
+        for y in rows {
+            let center_y = crate::geometry::coordinate(y) + 0.5 - top;
+            let from_edge = (center_y - border).min(size.1 - border - center_y);
+            let (left_radius, right_radius) = if center_y < size.1 * 0.5 {
+                (top_left, top_right)
+            } else {
+                (bottom_left, bottom_right)
+            };
+            let inset = |radius: f32| {
+                border
+                    + if from_edge >= radius + 1.0 {
+                        1.0
+                    } else {
+                        radius + 1.0
+                    }
+            };
+            let whole = if from_edge >= 1.0 && inner.0 > 0.0 {
+                inset(left_radius)..=size.0 - inset(right_radius)
+            } else {
+                f32::INFINITY..=f32::NEG_INFINITY
+            };
+            let row = self.row(y, &columns);
+            for (x, pixel) in columns.clone().zip(row) {
+                let center_x = crate::geometry::coordinate(x) + 0.5 - left;
+                if whole.contains(&center_x) {
+                    match opaque {
+                        Some(bytes) => *pixel = bytes,
+                        None => blend(pixel, fill, order),
+                    }
+                } else {
+                    blend(pixel, paint(center_x, center_y), order);
+                }
+            }
+        }
     }
 
     fn shadow(&mut self, shadow: &Shadow, clip: Clip) {
@@ -283,10 +491,67 @@ impl Canvas<'_> {
         let bounds = snapped(bounds, scale);
         let size = (bounds.width * scale, bounds.height * scale);
         let color = premultiplied(color);
+        let unscaled =
+            |extent: f32, pixels: u32| (extent - crate::geometry::coordinate(pixels)).abs() < 0.01;
+        if self.fast
+            && clip.radius <= 0.0
+            && unscaled(size.0, image.width())
+            && unscaled(size.1, image.height())
+        {
+            self.unscaled_mask(bounds, clip, image, color);
+            return;
+        }
         self.each(bounds, clip, |x, y| {
             let alpha = sample(image, x / size.0, y / size.1)[3];
             color.map(|channel| channel * alpha)
         });
+    }
+
+    /// A mask drawn at its own size on whole pixels, as glyphs and icons are: each pixel takes
+    /// the alpha of the image pixel under it, which is what sampling at the pixel's center
+    /// gives. An opaque color whose channels are whole 8-bit values blends in integers, which
+    /// round to the same bytes as the general formulas.
+    fn unscaled_mask(&mut self, bounds: Bounds, clip: Clip, image: &Image, color: [f32; 4]) {
+        let Some((rows, columns)) = self.pixels(bounds.intersect(clip.bounds)) else {
+            return;
+        };
+        let pixels = image.pixels();
+        let width = image.width() as usize;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "snapped bounds lie on whole pixels inside f32's exact integer range"
+        )]
+        let (left, top) = (
+            (bounds.x * self.scale).round() as i64,
+            (bounds.y * self.scale).round() as i64,
+        );
+        let exact = (color[3] >= 1.0).then(|| whole_bytes(color)).flatten();
+        let order = self.order;
+        for y in rows {
+            let Ok(image_y) = usize::try_from(i64::from(y) - top) else {
+                continue;
+            };
+            let row = self.row(y, &columns);
+            for (x, pixel) in columns.clone().zip(row) {
+                let Some(alpha) = usize::try_from(i64::from(x) - left)
+                    .ok()
+                    .filter(|&image_x| image_x < width)
+                    .and_then(|image_x| pixels.get((image_y * width + image_x) * 4 + 3))
+                    .copied()
+                else {
+                    continue;
+                };
+                match (alpha, exact) {
+                    (0, _) => {}
+                    (255, Some(color)) => *pixel = bytes_in(color, order),
+                    (_, Some(color)) => blend_bytes(pixel, color, alpha, order),
+                    (_, None) => {
+                        let alpha = f32::from(alpha) / 255.0;
+                        blend(pixel, color.map(|channel| channel * alpha), order);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -355,7 +620,9 @@ fn rounded_box(point: (f32, f32), half: (f32, f32), radius: f32) -> f32 {
         point.0.abs() - half.0 + radius,
         point.1.abs() - half.1 + radius,
     );
-    let outside = q.0.max(0.0).hypot(q.1.max(0.0));
+    let (x, y) = (q.0.max(0.0), q.1.max(0.0));
+    // The renderer's shader takes the same square root; `hypot` costs a library call.
+    let outside = (x * x + y * y).sqrt();
     outside + q.0.max(q.1).min(0.0) - radius
 }
 
@@ -401,6 +668,80 @@ fn sample(image: &Image, u: f32, v: f32) -> [f32; 4] {
     })
 }
 
+/// Draws premultiplied `color` over `pixel`: nothing when it is transparent, the color itself
+/// when it is opaque.
+fn blend(pixel: &mut [u8; 4], color: [f32; 4], order: ChannelOrder) {
+    if color[3] <= 0.0 {
+        return;
+    }
+    if color[3] >= 1.0 {
+        store(pixel, color, order);
+        return;
+    }
+    let below = load(*pixel, order);
+    let keep = 1.0 - color[3];
+    store(
+        pixel,
+        [
+            color[0] + below[0] * keep,
+            color[1] + below[1] * keep,
+            color[2] + below[2] * keep,
+            color[3] + below[3] * keep,
+        ],
+        order,
+    );
+}
+
+/// Draws an opaque `color`, red, green, blue and alpha bytes, at `coverage` 255ths over
+/// `pixel`, rounding like [`blend`]. Each channel is `(color × coverage + below × (255 −
+/// coverage)) / 255`, an integer over 255, which is never halfway between two bytes, so the
+/// float formulas round to the same byte.
+fn blend_bytes(pixel: &mut [u8; 4], color: [u8; 4], coverage: u8, order: ChannelOrder) {
+    let (cover, keep) = (u32::from(coverage), 255 - u32::from(coverage));
+    let below = [pixel[order.red()], pixel[1], pixel[order.blue()], pixel[3]];
+    let mixed: [u8; 4] = std::array::from_fn(|i| {
+        let value = (u32::from(color[i]) * cover + u32::from(below[i]) * keep + 127) / 255;
+        u8::try_from(value).unwrap_or(u8::MAX)
+    });
+    *pixel = bytes_in(mixed, order);
+}
+
+/// The bytes of premultiplied `color` when every channel is a whole number of 255ths.
+fn whole_bytes(color: [f32; 4]) -> Option<[u8; 4]> {
+    let mut whole = [0; 4];
+    for (byte, channel) in whole.iter_mut().zip(color) {
+        let scaled = channel * 255.0;
+        if !(0.0..=255.0).contains(&scaled) || (scaled - scaled.round()).abs() > 1e-4 {
+            return None;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "checked to lie in 0..=255 first"
+        )]
+        let value = scaled.round() as u8;
+        *byte = value;
+    }
+    Some(whole)
+}
+
+/// The pixel [`store`] writes for `color`.
+fn bytes(color: [f32; 4], order: ChannelOrder) -> [u8; 4] {
+    let mut pixel = [0; 4];
+    store(&mut pixel, color, order);
+    pixel
+}
+
+/// Red, green, blue and alpha bytes laid out in `order`.
+fn bytes_in(rgba: [u8; 4], order: ChannelOrder) -> [u8; 4] {
+    let mut pixel = [0; 4];
+    pixel[order.red()] = rgba[0];
+    pixel[1] = rgba[1];
+    pixel[order.blue()] = rgba[2];
+    pixel[3] = rgba[3];
+    pixel
+}
+
 fn premultiplied(color: Rgba) -> [f32; 4] {
     let alpha = color.alpha.clamp(0.0, 1.0);
     [
@@ -426,7 +767,9 @@ fn store(pixel: &mut [u8; 4], color: [f32; 4], order: ChannelOrder) {
         clippy::cast_sign_loss,
         reason = "clamped to 0..=1 before scaling"
     )]
-    let byte = |channel: f32| (channel.clamp(0.0, 1.0) * 255.0).round() as u8;
+    // Adding a half and truncating rounds these non-negative values like `round`, which costs a
+    // library call on x86-64.
+    let byte = |channel: f32| (channel.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
     pixel[order.red()] = byte(color[0]);
     pixel[1] = byte(color[1]);
     pixel[order.blue()] = byte(color[2]);
@@ -569,6 +912,170 @@ mod tests {
         assert!(
             image.pixel(8, 20).is_some_and(|p| p[3] > 0),
             "the shadow around it"
+        );
+    }
+
+    /// `scene` drawn over an opaque gray, with or without the shortcuts.
+    fn drawn(scene: &Scene, width: u32, height: u32, fast: bool) -> Vec<u8> {
+        let mut out = vec![0; buffer_len(width, height).expect("a valid size")];
+        let everything = Rect::new(0, 0, width, height);
+        let mut canvas = Canvas::new(
+            &mut out,
+            width,
+            height,
+            ChannelOrder::Bgra,
+            scene.scale(),
+            everything,
+            fast,
+        )
+        .expect("a valid buffer");
+        assert!(canvas.draw(scene, rgba(0x4060_80ff)));
+        out
+    }
+
+    /// Boxes, rounded boxes and glyph-like masks in every shortcut's cases, over a gradient so
+    /// blending shows, at `scale`.
+    fn shortcut_scene(scale: f32) -> Scene {
+        varied_scene(&glyph(), scale, (3.3, 0x00ff_00ff), true)
+    }
+
+    /// An 8 × 6 mask with every coverage step.
+    fn glyph() -> Arc<Image> {
+        let ramp: Vec<u8> = (0..48_u8)
+            .flat_map(|i| [255, 255, 255, i.wrapping_mul(37)])
+            .collect();
+        Arc::new(Image::from_rgba(8, 6, ramp).expect("a valid mask"))
+    }
+
+    /// [`shortcut_scene`] drawing `glyph`, with its second box at `x` in `color`, and its
+    /// rounded yellow box only when `rounded`.
+    fn varied_scene(
+        glyph: &Arc<Image>,
+        scale: f32,
+        (x, color): (f32, u32),
+        rounded: bool,
+    ) -> Scene {
+        let mut scene = Scene::new(scale);
+        scene.quad(
+            Quad::filled(Bounds::new(0.0, 0.0, 64.0, 48.0), rgba(0x1020_30ff))
+                .gradient(rgba(0xe0c0_a0ff), 45.0),
+        );
+        scene.fill(Bounds::new(2.0, 2.0, 20.0, 10.0), rgba(0xff00_00ff));
+        scene.fill(Bounds::new(x, 13.7, 17.4, 9.2), rgba(color));
+        scene.fill(Bounds::new(24.5, 2.25, 0.4, 20.0), rgba(0x0000_ffff));
+        scene.fill(Bounds::new(4.0, 25.0, 30.0, 12.0), rgba(0x3366_cc80));
+        if rounded {
+            scene.quad(
+                Quad::filled(Bounds::new(30.2, 3.1, 30.0, 20.0), rgba(0xffcc_00ff)).rounded(6.5),
+            );
+        }
+        scene.quad(
+            Quad::filled(Bounds::new(36.0, 26.0, 24.0, 18.0), rgba(0x8844_ccb0)).corners(
+                crate::scene::Corners {
+                    top_left: 9.0,
+                    top_right: 0.0,
+                    bottom_right: 3.0,
+                    bottom_left: 40.0,
+                },
+            ),
+        );
+        scene.quad(Quad::filled(Bounds::new(10.0, 40.0, 4.0, 4.0), rgba(0xffff_ffff)).rounded(2.0));
+        scene.quad(
+            Quad::filled(Bounds::new(2.0, 30.0, 26.0, 16.0), rgba(0xeeee_eeff))
+                .border(1.0, rgba(0x0000_0040))
+                .rounded(5.0),
+        );
+        scene.quad(
+            Quad::filled(Bounds::new(44.2, 2.4, 18.0, 12.0), rgba(0x1122_3399))
+                .border(2.5, rgba(0xff88_00ff)),
+        );
+        scene.quad(
+            Quad::filled(Bounds::new(50.0, 38.0, 7.0, 7.0), rgba(0x00ff_00ff))
+                .border(4.0, rgba(0xff00_ff80))
+                .rounded(3.0),
+        );
+        scene.push_clip(Bounds::new(5.0, 5.0, 50.0, 30.0));
+        scene.fill(Bounds::new(0.0, 30.0, 64.0, 18.0), rgba(0x0000_00c0));
+        for (x, color) in [(6.0, 0xffff_ffff), (16.0, 0x2040_60ff), (26.0, 0xffff_ff99)] {
+            scene.mask(
+                Bounds::new(x, 8.0, 8.0 / scale, 6.0 / scale),
+                glyph,
+                rgba(color),
+            );
+        }
+        scene.mask(Bounds::new(40.0, 8.0, 12.0, 9.0), glyph, rgba(0xffff_ffff));
+        scene.pop_clip();
+        scene
+    }
+
+    #[test]
+    fn shortcuts_draw_what_the_general_formulas_draw() {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let scene = shortcut_scene(scale);
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "a small test image"
+            )]
+            let (width, height) = ((64.0 * scale) as u32, (48.0 * scale) as u32);
+            let (fast, general) = (
+                drawn(&scene, width, height, true),
+                drawn(&scene, width, height, false),
+            );
+            let different = fast
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(general.as_chunks::<4>().0)
+                .position(|(a, b)| a != b);
+            assert_eq!(
+                different, None,
+                "the first differing pixel at scale {scale}"
+            );
+        }
+    }
+
+    #[test]
+    fn redrawing_the_damage_matches_drawing_everything() {
+        let (width, height) = (96, 72);
+        let glyph = glyph();
+        let base = varied_scene(&glyph, 1.5, (3.3, 0x00ff_00ff), true);
+        let recolored = varied_scene(&glyph, 1.5, (3.3, 0xff00_ffff), true);
+        let moved = varied_scene(&glyph, 1.5, (10.8, 0x00ff_00ff), true);
+        let removed = varied_scene(&glyph, 1.5, (3.3, 0x00ff_00ff), false);
+        let mut added = base.clone();
+        added.quad(Quad::filled(Bounds::new(12.0, 12.0, 6.0, 6.0), rgba(0x00ff_ffff)).rounded(2.0));
+        let mut rescaled = shortcut_scene(1.25);
+        rescaled.fill(Bounds::new(0.0, 0.0, 1.0, 1.0), rgba(0xffff_ffff));
+        for after in [&recolored, &added, &removed, &moved, &rescaled, &base] {
+            let mut out = drawn(&base, width, height, true);
+            let damage = damage(&base, after, width, height);
+            if let Some(region) = damage {
+                assert!(render_region(
+                    after,
+                    width,
+                    height,
+                    rgba(0x4060_80ff),
+                    &mut out,
+                    ChannelOrder::Bgra,
+                    region
+                ));
+            }
+            assert!(
+                out == drawn(after, width, height, true),
+                "redrawing {damage:?} left other pixels than drawing everything"
+            );
+        }
+        assert_eq!(damage(&base, &base, width, height), None);
+        let region = damage(&base, &recolored, width, height).expect("a change");
+        assert_eq!(
+            region,
+            Rect::new(4, 20, 28, 15),
+            "the recolored box at 1.5x"
+        );
+        assert_eq!(
+            damage(&base, &rescaled, width, height),
+            Some(Rect::new(0, 0, width, height))
         );
     }
 
