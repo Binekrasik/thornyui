@@ -17,19 +17,17 @@ pub mod glyphs;
 pub mod images;
 pub mod renderer;
 pub mod scene;
-pub mod shadow;
 pub mod software;
 pub mod text;
 pub mod theme;
 
 pub use color::{Rgba, rgba};
-pub use cosmic_text;
 pub use fonts::FONT_FAMILY;
 pub use geometry::{Bounds, Rect};
 pub use glyphs::{Glyph, Glyphs};
 pub use images::Image;
 pub use renderer::{Headless, Renderer};
-pub use scene::{Quad, Scene};
+pub use scene::{Corners, LinearGradient, Quad, Scene, Shadow};
 pub use text::{
     Affinity, Direction, FontWeight, LineMetrics, TextAlign, TextLayout, TextStyle, TextSystem,
     TextWrap,

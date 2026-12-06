@@ -8,6 +8,7 @@ use std::{collections::VecDeque, sync::Arc};
 const MAX_ENTRIES: usize = 256;
 
 /// A bundled monochrome control glyph.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum Glyph {
     /// The Start button mark.

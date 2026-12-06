@@ -10,14 +10,13 @@ use thornyui::{
     controls::{self, ControlState},
     images::fallback_icon,
     rgba,
-    shadow::Shadows,
     theme::{PADDING, PANEL_RADIUS, TEXT_CONTROL, TEXT_GROUP},
 };
 
 const WIDTH: u32 = 480;
 const HEIGHT: u32 = 360;
 const SCALE: f32 = 1.5;
-const SHADOW_BLUR: u16 = 24;
+const SHADOW_BLUR: f32 = 24.0;
 
 fn main() -> Result<(), Box<dyn Error>> {
     let path = std::env::args_os().nth(1).map_or_else(
@@ -32,8 +31,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let theme = Theme::new(ThemeOptions::default());
     let mut text = TextSystem::new();
     let mut glyphs = Glyphs::new();
-    let mut shadows = Shadows::new();
-    let scene = start_panel(&theme, &mut text, &mut glyphs, &mut shadows);
+    let scene = start_panel(&theme, &mut text, &mut glyphs);
 
     let (width, height) = (physical(WIDTH), physical(HEIGHT));
     let frame = headless.render(&scene, width, height, rgba(0x3a6e_a5ff))?;
@@ -47,16 +45,10 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 
 /// The kind of frame a shell draws: a shadowed panel with a search field, rows and a tooltip.
-fn start_panel(
-    theme: &Theme,
-    text: &mut TextSystem,
-    glyphs: &mut Glyphs,
-    shadows: &mut Shadows,
-) -> Scene {
+fn start_panel(theme: &Theme, text: &mut TextSystem, glyphs: &mut Glyphs) -> Scene {
     let mut scene = Scene::new(SCALE);
     let panel = Rect::new(40, 30, 320, 290);
-    let shadow = shadows.get(panel.width, panel.height, SHADOW_BLUR, 10);
-    controls::drop_shadow(&mut scene, panel, &shadow, SHADOW_BLUR);
+    controls::drop_shadow(&mut scene, panel, 10.0, SHADOW_BLUR);
     controls::panel_surface(&mut scene, panel, theme, theme.panel_fill, PANEL_RADIUS);
 
     let inner = panel.x + PADDING;

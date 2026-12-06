@@ -236,3 +236,64 @@ fn invalid_frame_sizes_are_errors() {
             .is_err()
     );
 }
+
+#[test]
+fn the_cpu_draws_what_the_gpu_draws() {
+    use thornyui::{
+        Quad,
+        scene::{Corners, Shadow},
+        software,
+    };
+    let glyph = Arc::new(
+        Image::from_rgba(
+            4,
+            4,
+            (0..16).flat_map(|i| [255, 255, 255, i * 16]).collect(),
+        )
+        .expect("a valid mask"),
+    );
+    let mut scene = Scene::new(1.5);
+    scene.shadow(Shadow {
+        bounds: Bounds::new(8.0, 8.0, 40.0, 24.0),
+        corner_radius: 6.0,
+        blur: 8.0,
+        color: rgba(0x0000_0080),
+        hollow: true,
+    });
+    scene.quad(
+        Quad::filled(Bounds::new(8.0, 8.0, 40.0, 24.0), rgba(0x3366_ccff))
+            .corners(Corners {
+                top_left: 10.0,
+                bottom_right: 4.0,
+                ..Corners::default()
+            })
+            .gradient(rgba(0xcc66_33c0), 30.0)
+            .border(1.5, rgba(0xffff_ffa0)),
+    );
+    scene.push_rounded_clip(Bounds::new(50.0, 4.0, 20.0, 30.0), 8.0);
+    scene.fill(Bounds::new(40.0, 0.0, 40.0, 40.0), rgba(0x22aa_44ff));
+    scene.mask(Bounds::new(55.0, 10.0, 8.0, 8.0), &glyph, rgba(0xffff_ffff));
+    scene.pop_clip();
+    let background = rgba(0x1020_30ff);
+    let gpu = headless()
+        .render(&scene, 120, 64, background)
+        .expect("a frame");
+    let cpu = software::render(&scene, 120, 64, background).expect("a frame");
+    let mut worst = (0, 0, 0, [0; 4], [0; 4]);
+    for y in 0..64 {
+        for x in 0..120 {
+            let (a, b) = (pixel(&gpu, x, y), pixel(&cpu, x, y));
+            for channel in 0..4 {
+                let difference = a[channel].abs_diff(b[channel]);
+                if difference > worst.0 {
+                    worst = (difference, x, y, a, b);
+                }
+            }
+        }
+    }
+    let (difference, x, y, a, b) = worst;
+    assert!(
+        difference <= 6,
+        "the renderers differ by {difference} levels at {x},{y}: gpu {a:?}, cpu {b:?}"
+    );
+}

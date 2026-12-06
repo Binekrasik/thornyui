@@ -1,15 +1,16 @@
 //! Draws scenes with the CPU, for machines without a working graphics device and for programs
 //! that must not depend on one.
 //!
-//! The output matches what [`Renderer`](crate::Renderer) draws into a non-sRGB target: boxes
-//! are the same signed-distance shapes with the same anti-aliasing, images are sampled
-//! bilinearly, and colors blend as premultiplied sRGB values. It is a fallback: it costs a few
+//! The output matches what [`Renderer`](crate::Renderer) draws into a non-sRGB target: boxes,
+//! gradients, rounded clips and shadows use the same signed-distance and Gaussian formulas with
+//! the same anti-aliasing, images are sampled bilinearly, and colors blend as premultiplied sRGB
+//! values. It is a fallback: it costs a few
 //! milliseconds for a typical window and grows with the area the scene covers.
 use crate::{
     Rgba,
     geometry::Bounds,
     images::Image,
-    scene::{Primitive, Quad, Scene},
+    scene::{Clip, Primitive, Quad, Scene, Shadow},
 };
 
 /// The byte order of a pixel in an output buffer. Both are premultiplied and 8 bits a channel.
@@ -85,6 +86,7 @@ pub fn render_into(
     for primitive in scene.primitives() {
         match primitive {
             Primitive::Quad { quad, clip } => canvas.quad(quad, *clip),
+            Primitive::Shadow { shadow, clip } => canvas.shadow(shadow, *clip),
             Primitive::Image {
                 bounds,
                 clip,
@@ -140,9 +142,18 @@ impl Canvas<'_> {
     /// The physical pixels inside `bounds` and `clip` and the canvas, calling `paint` with each
     /// pixel's center relative to the physical top-left corner of `bounds`; `paint` returns the
     /// premultiplied color to draw over the pixel.
-    fn each(&mut self, bounds: Bounds, clip: Bounds, mut paint: impl FnMut(f32, f32) -> [f32; 4]) {
+    fn each(&mut self, bounds: Bounds, clip: Clip, mut paint: impl FnMut(f32, f32) -> [f32; 4]) {
         let scale = self.scale;
-        let area = bounds.intersect(clip);
+        let area = bounds.intersect(clip.bounds);
+        let clip_radius = clip.radius * scale;
+        let clip_half = (
+            clip.bounds.width * scale * 0.5,
+            clip.bounds.height * scale * 0.5,
+        );
+        let clip_center = (
+            clip.bounds.x * scale + clip_half.0,
+            clip.bounds.y * scale + clip_half.1,
+        );
         if area.is_empty() {
             return;
         }
@@ -154,7 +165,15 @@ impl Canvas<'_> {
             let center_y = crate::geometry::coordinate(y) + 0.5 - top;
             for x in columns.clone() {
                 let center_x = crate::geometry::coordinate(x) + 0.5 - left;
-                let color = paint(center_x, center_y);
+                let mut color = paint(center_x, center_y);
+                if clip_radius > 0.0 && color[3] > 0.0 {
+                    let offset = (
+                        crate::geometry::coordinate(x) + 0.5 - clip_center.0,
+                        crate::geometry::coordinate(y) + 0.5 - clip_center.1,
+                    );
+                    let inside = coverage(offset, clip_half, [clip_radius; 4]);
+                    color = color.map(|channel| channel * inside);
+                }
                 if color[3] <= 0.0 {
                     continue;
                 }
@@ -182,32 +201,38 @@ impl Canvas<'_> {
         }
     }
 
-    fn quad(&mut self, quad: &Quad, clip: Bounds) {
+    fn quad(&mut self, quad: &Quad, clip: Clip) {
         let scale = self.scale;
         let half = (
             quad.bounds.width * scale * 0.5,
             quad.bounds.height * scale * 0.5,
         );
-        let radius = (quad.corner_radius * scale)
-            .min(half.0.min(half.1))
-            .max(0.0);
+        let radii = quad.corner_radii.scaled(scale);
         let border = quad.border_width * scale;
         let fill = premultiplied(quad.fill);
+        let gradient = quad
+            .gradient
+            .map(|gradient| (premultiplied(gradient.end), gradient.direction()));
         let border_color = premultiplied(quad.border_color);
         let inner_half = (half.0 - border, half.1 - border);
-        let inner_radius = (radius - border).max(0.0);
+        let inner_radii = radii.map(|radius| (radius - border).max(0.0));
         self.each(quad.bounds, clip, |x, y| {
             let point = (x - half.0, y - half.1);
-            let outer = (0.5 - rounded_box(point, half, radius)).clamp(0.0, 1.0);
+            let outer = coverage(point, half, radii);
             if outer <= 0.0 {
                 return [0.0; 4];
             }
-            let filled = fill.map(|channel| channel * outer);
+            let color = gradient.map_or(fill, |(end, [dx, dy])| {
+                let reach = (dx.abs() * half.0 + dy.abs() * half.1).max(0.001);
+                let t = ((point.0 * dx + point.1 * dy) / reach * 0.5 + 0.5).clamp(0.0, 1.0);
+                std::array::from_fn(|i| fill[i] + (end[i] - fill[i]) * t)
+            });
+            let filled = color.map(|channel| channel * outer);
             if border <= 0.0 {
                 return filled;
             }
             let inner = if inner_half.0 > 0.0 && inner_half.1 > 0.0 {
-                (0.5 - rounded_box(point, inner_half, inner_radius)).clamp(0.0, 1.0)
+                coverage(point, inner_half, inner_radii)
             } else {
                 0.0
             };
@@ -223,16 +248,39 @@ impl Canvas<'_> {
         });
     }
 
-    fn image(&mut self, bounds: Bounds, clip: Bounds, image: &Image, opacity: f32) {
+    fn shadow(&mut self, shadow: &Shadow, clip: Clip) {
         let scale = self.scale;
+        let margin = shadow.blur * scale;
+        let half = (
+            shadow.bounds.width * scale * 0.5,
+            shadow.bounds.height * scale * 0.5,
+        );
+        let radius = (shadow.corner_radius * scale).clamp(0.0, half.0.min(half.1));
+        let sigma = (margin / 3.0).max(0.001);
+        let color = premultiplied(shadow.color);
+        let reach = shadow.bounds.inset(-shadow.blur, -shadow.blur);
+        self.each(reach, clip, |x, y| {
+            let point = (x - margin - half.0, y - margin - half.1);
+            let mut strength = blurred_box(point, half, radius, sigma);
+            if shadow.hollow {
+                strength *= 1.0 - coverage(point, half, [radius; 4]);
+            }
+            color.map(|channel| channel * strength)
+        });
+    }
+
+    fn image(&mut self, bounds: Bounds, clip: Clip, image: &Image, opacity: f32) {
+        let scale = self.scale;
+        let bounds = snapped(bounds, scale);
         let size = (bounds.width * scale, bounds.height * scale);
         self.each(bounds, clip, |x, y| {
             sample(image, x / size.0, y / size.1).map(|channel| channel * opacity)
         });
     }
 
-    fn mask(&mut self, bounds: Bounds, clip: Bounds, image: &Image, color: Rgba) {
+    fn mask(&mut self, bounds: Bounds, clip: Clip, image: &Image, color: Rgba) {
         let scale = self.scale;
+        let bounds = snapped(bounds, scale);
         let size = (bounds.width * scale, bounds.height * scale);
         let color = premultiplied(color);
         self.each(bounds, clip, |x, y| {
@@ -240,6 +288,64 @@ impl Canvas<'_> {
             color.map(|channel| channel * alpha)
         });
     }
+}
+
+/// `bounds` with its corners moved to whole physical pixels, as the renderer places images.
+fn snapped(bounds: Bounds, scale: f32) -> Bounds {
+    let (left, top) = ((bounds.x * scale).round(), (bounds.y * scale).round());
+    let (right, bottom) = (
+        (bounds.right() * scale).round(),
+        (bounds.bottom() * scale).round(),
+    );
+    Bounds::new(
+        left / scale,
+        top / scale,
+        (right - left) / scale,
+        (bottom - top) / scale,
+    )
+}
+
+/// How much of the pixel at `point`, relative to the center of a box of `half` size with
+/// corner `radii` (top left, top right, bottom right, bottom left), the box covers.
+fn coverage(point: (f32, f32), half: (f32, f32), radii: [f32; 4]) -> f32 {
+    let [top_left, top_right, bottom_right, bottom_left] = radii;
+    let radius = match (point.0 < 0.0, point.1 < 0.0) {
+        (true, true) => top_left,
+        (false, true) => top_right,
+        (false, false) => bottom_right,
+        (true, false) => bottom_left,
+    };
+    let radius = radius.clamp(0.0, half.0.min(half.1).max(0.0));
+    (0.5 - rounded_box(point, half, radius)).clamp(0.0, 1.0)
+}
+
+/// A rounded box of `half` size blurred by a Gaussian of `sigma`, at `point` from its center:
+/// exact across x, sampled four times across y. The renderer's shader computes the same.
+fn blurred_box(point: (f32, f32), half: (f32, f32), radius: f32, sigma: f32) -> f32 {
+    let gaussian = |x: f32| (-(x * x) / (2.0 * sigma * sigma)).exp() / (2.506_628_3 * sigma);
+    let erf = |value: f32| {
+        let a = value.abs();
+        let x = 1.0 + (0.278_393 + (0.230_389 + 0.078_108 * (a * a)) * a) * a;
+        let x = x * x;
+        value.signum() - value.signum() / (x * x)
+    };
+    let row = |x: f32, y: f32| {
+        let delta = (half.1 - radius - y.abs()).min(0.0);
+        let curved = half.0 - radius + (radius * radius - delta * delta).max(0.0).sqrt();
+        let scale = std::f32::consts::FRAC_1_SQRT_2 / sigma;
+        let low = 0.5 + 0.5 * erf((x - curved) * scale);
+        let high = 0.5 + 0.5 * erf((x + curved) * scale);
+        high - low
+    };
+    let start = (-3.0 * sigma).clamp(point.1 - half.1, point.1 + half.1);
+    let end = (3.0 * sigma).clamp(point.1 - half.1, point.1 + half.1);
+    let step = (end - start) / 4.0;
+    (0..4)
+        .map(|i| {
+            let y = start + step * (crate::geometry::coordinate(i) + 0.5);
+            row(point.0, point.1 - y) * gaussian(y) * step
+        })
+        .sum()
 }
 
 /// The signed distance from `point` to a box of `half` size centered on the origin with corners
@@ -254,7 +360,8 @@ fn rounded_box(point: (f32, f32), half: (f32, f32), radius: f32) -> f32 {
 }
 
 /// The premultiplied color of `image` at `(u, v)`, from 0 to 1 across it, interpolated between
-/// the four nearest pixels and clamped at the edges.
+/// the four nearest pixels. Outside the image is transparent, as the renderer's atlas pads each
+/// image with a transparent border.
 fn sample(image: &Image, u: f32, v: f32) -> [f32; 4] {
     let (width, height) = (image.width(), image.height());
     let column = u * crate::geometry::coordinate(width) - 0.5;
@@ -262,17 +369,20 @@ fn sample(image: &Image, u: f32, v: f32) -> [f32; 4] {
     let (left, top) = (column.floor(), row.floor());
     let (across, down) = (column - left, row - top);
     let texel = |column: f32, row: f32| -> [f32; 4] {
-        let clamp = |value: f32, limit: u32| {
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "clamped to the image first"
-            )]
-            let value = value.clamp(0.0, crate::geometry::coordinate(limit - 1)) as u32;
-            value
+        let inside = |value: f32, limit: u32| {
+            (value >= 0.0 && value < crate::geometry::coordinate(limit)).then(|| {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "checked to lie in the image first"
+                )]
+                let value = value as u32;
+                value
+            })
         };
-        let [red, green, blue, alpha] = image
-            .pixel(clamp(column, width), clamp(row, height))
+        let [red, green, blue, alpha] = inside(column, width)
+            .zip(inside(row, height))
+            .and_then(|(x, y)| image.pixel(x, y))
             .unwrap_or([0; 4]);
         let alpha = f32::from(alpha) / 255.0;
         [
@@ -386,6 +496,80 @@ mod tests {
         assert_eq!(drawn.pixel(0, 0), Some([255, 0, 0, 255]));
         assert_eq!(drawn.pixel(1, 0), Some([0, 255, 0, 255]));
         assert_eq!(drawn.pixel(0, 1), Some([0, 0, 255, 255]));
+    }
+
+    #[test]
+    fn corners_gradients_and_rounded_clips_shape_the_fill() {
+        let mut scene = Scene::new(1.0);
+        scene.quad(
+            Quad::filled(Bounds::new(0.0, 0.0, 20.0, 20.0), rgba(0xff00_00ff))
+                .corners(crate::scene::Corners {
+                    top_left: 10.0,
+                    ..crate::scene::Corners::default()
+                })
+                .gradient(rgba(0x0000_ffff), 0.0),
+        );
+        let image = render(&scene, 20, 20, rgba(0x0000_0000)).expect("a valid size");
+        assert_eq!(
+            image.pixel(0, 0).map(|p| p[3]),
+            Some(0),
+            "the rounded corner"
+        );
+        assert_eq!(
+            image.pixel(19, 0).map(|p| p[3]),
+            Some(255),
+            "a square corner"
+        );
+        let left = image.pixel(1, 10).expect("inside");
+        let right = image.pixel(18, 10).expect("inside");
+        assert!(left[0] > 200 && left[2] < 50, "starts red: {left:?}");
+        assert!(right[2] > 200 && right[0] < 50, "ends blue: {right:?}");
+
+        let mut clipped = Scene::new(1.0);
+        clipped.push_rounded_clip(Bounds::new(0.0, 0.0, 20.0, 20.0), 10.0);
+        clipped.fill(Bounds::new(0.0, 0.0, 20.0, 20.0), rgba(0xffff_ffff));
+        clipped.pop_clip();
+        let image = render(&clipped, 20, 20, rgba(0x0000_0000)).expect("a valid size");
+        assert_eq!(image.pixel(0, 0).map(|p| p[3]), Some(0), "clipped away");
+        assert_eq!(image.pixel(10, 10), Some([255, 255, 255, 255]));
+    }
+
+    #[test]
+    fn shadows_fade_out_and_hollow_ones_keep_the_box_clear() {
+        let shadow = Shadow {
+            bounds: Bounds::new(10.0, 10.0, 20.0, 20.0),
+            corner_radius: 4.0,
+            blur: 6.0,
+            color: rgba(0x0000_00ff),
+            hollow: false,
+        };
+        let mut scene = Scene::new(1.0);
+        scene.shadow(shadow);
+        let image = render(&scene, 40, 40, rgba(0x0000_0000)).expect("a valid size");
+        let alpha = |x, y| image.pixel(x, y).map_or(0, |p| p[3]);
+        assert!(alpha(20, 20) > 240, "solid in the middle");
+        assert!(
+            alpha(10, 20) > 100 && alpha(10, 20) < 160,
+            "half at the edge"
+        );
+        assert!(alpha(5, 20) < alpha(8, 20), "fades outwards");
+        assert_eq!(alpha(2, 20), 0, "gone beyond the blur");
+
+        let mut hollow = Scene::new(1.0);
+        hollow.shadow(Shadow {
+            hollow: true,
+            ..shadow
+        });
+        let image = render(&hollow, 40, 40, rgba(0x0000_0000)).expect("a valid size");
+        assert_eq!(
+            image.pixel(20, 20).map(|p| p[3]),
+            Some(0),
+            "the box stays clear"
+        );
+        assert!(
+            image.pixel(8, 20).is_some_and(|p| p[3] > 0),
+            "the shadow around it"
+        );
     }
 
     #[test]

@@ -16,7 +16,16 @@ resvg = { version = "0.45", default-features = false }
 sys-locale = "0.3"
 unicode-segmentation = "1.12"
 unicode-script = "0.5.8"
-wgpu = { version = "30", default-features = false, features = ["vulkan", "gles", "metal", "dx12", "wgsl", "std"] }
+wgpu = { version = "30", default-features = false, features = ["wgsl", "std"] }
+
+# The graphics APIs wgpu may draw with. Vulkan and OpenGL ES cover Linux; the others are for
+# ports and cost build time and binary size where they compile at all.
+[features]
+default = ["vulkan", "gles"]
+vulkan = ["wgpu/vulkan"]
+gles = ["wgpu/gles"]
+metal = ["wgpu/metal"]
+dx12 = ["wgpu/dx12"]
 
 [lints]
 workspace = true

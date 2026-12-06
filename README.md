@@ -1,7 +1,7 @@
 # ThornyUI
 
 ThornyUI is a Rust library for drawing shell interfaces with wgpu. It provides
-controls, panel materials, typography, glyphs, icon decoding, and drop shadows.
+controls, panel materials, typography, glyphs, icon decoding, and analytic drop shadows.
 
 Controls paint into a `Scene`, a display list of rounded boxes, images, and
 text. `Renderer` draws a scene into any wgpu texture, such as a window

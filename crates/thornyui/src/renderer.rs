@@ -4,14 +4,15 @@
 //! current texture. [`Headless`] owns its device and returns frames as CPU images, for tests,
 //! thumbnails and screenshots.
 //!
-//! Colors blend as sRGB values, matching the theme's contrast math. Images live in texture atlas
-//! pages; an image's texture is freed once its last [`Arc`] is dropped, or sooner when a page needs
-//! the room and the image was not drawn in the current frame.
+//! Colors blend as sRGB values, matching the theme's contrast math. Images live in RGBA texture
+//! atlas pages and masks, such as glyphs, in single-channel pages a quarter of the size. An
+//! image's texture is freed once its last [`Arc`] is dropped, or sooner when a page needs the
+//! room and the image was not drawn in the current frame, and a page left empty is freed too.
 use crate::{
     Rgba,
     geometry::Bounds,
     images::Image,
-    scene::{Primitive, Scene},
+    scene::{Primitive, Scene, Shadow},
 };
 use std::{
     collections::HashMap,
@@ -19,13 +20,15 @@ use std::{
     sync::{Arc, Weak, mpsc},
 };
 
-/// Floats per instance: bounds, clip, color, border color, texture coordinates, parameters.
-const INSTANCE_FLOATS: usize = 24;
+/// Floats per instance: bounds, clip, color, border color, texture coordinates, parameters,
+/// corner radii, gradient end color and gradient and shadow flags.
+const INSTANCE_FLOATS: usize = 36;
 const INSTANCE_BYTES: u64 = (INSTANCE_FLOATS * 4) as u64;
 const MIN_PAGE_SIZE: u32 = 2048;
 const KIND_BOX: f32 = 0.0;
 const KIND_IMAGE: f32 = 1.0;
 const KIND_MASK: f32 = 2.0;
+const KIND_SHADOW: f32 = 3.0;
 
 /// Draws scenes into textures of one format on one device.
 pub struct Renderer {
@@ -113,7 +116,7 @@ impl Renderer {
             atlas: Atlas::default(),
             frame: 0,
         };
-        renderer.add_page(device, MIN_PAGE_SIZE);
+        renderer.add_page(device, MIN_PAGE_SIZE, false);
         renderer
     }
 
@@ -218,12 +221,16 @@ impl Renderer {
             pass.set_bind_group(0, &self.globals_group, &[]);
             pass.set_vertex_buffer(0, self.instances.slice(..));
             for batch in &batches {
-                pass.set_bind_group(1, &self.atlas.pages[batch.page].group, &[]);
+                let Some(page) = self.atlas.pages.get(batch.page).and_then(Option::as_ref) else {
+                    continue;
+                };
+                pass.set_bind_group(1, &page.group, &[]);
                 pass.draw(0..4, batch.start..batch.end);
             }
         }
         let index = queue.submit([encoder.finish()]);
         self.atlas.purge_dropped();
+        self.atlas.reclaim_empty_pages();
         index
     }
 
@@ -240,28 +247,38 @@ impl Renderer {
         let mut batches: Vec<Batch> = Vec::new();
         for primitive in scene.primitives() {
             let (instance, page) = match primitive {
-                Primitive::Quad { quad, clip } => (
-                    Instance {
-                        bounds: physical(quad.bounds, scale),
-                        clip: *clip,
-                        color: quad.fill,
-                        border_color: quad.border_color,
-                        uv: [0.0; 4],
-                        params: [
-                            quad.corner_radius * scale,
-                            quad.border_width * scale,
-                            KIND_BOX,
-                        ],
-                    },
-                    None,
-                ),
+                Primitive::Quad { quad, clip } => {
+                    let gradient = quad.gradient;
+                    (
+                        Instance {
+                            bounds: physical(quad.bounds, scale),
+                            clip: clip.bounds,
+                            clip_radius: clip.radius * scale,
+                            color: quad.fill,
+                            border_color: quad.border_color,
+                            uv: [0.0; 4],
+                            border_width: quad.border_width * scale,
+                            kind: KIND_BOX,
+                            margin: 0.0,
+                            radii: quad.corner_radii.scaled(scale),
+                            end_color: gradient.map_or(Rgba::TRANSPARENT, |g| g.end),
+                            extra: gradient.map_or([0.0; 4], |g| {
+                                let [x, y] = g.direction();
+                                [x, y, 1.0, 0.0]
+                            }),
+                        },
+                        None,
+                    )
+                }
+                Primitive::Shadow { shadow, clip } => (shadow_instance(shadow, clip, scale), None),
                 Primitive::Image {
                     bounds,
                     clip,
                     image,
                     opacity,
                 } => {
-                    let Some((page, uv)) = self.upload(device, queue, image, max_side) else {
+                    let Some((page, uv)) = self.upload(device, queue, image, max_side, false)
+                    else {
                         continue;
                     };
                     let color = Rgba {
@@ -269,7 +286,7 @@ impl Renderer {
                         ..Rgba::TRANSPARENT
                     };
                     (
-                        textured(*bounds, *clip, color, uv, KIND_IMAGE, scale),
+                        textured(*bounds, clip, color, uv, KIND_IMAGE, scale),
                         Some(page),
                     )
                 }
@@ -279,11 +296,11 @@ impl Renderer {
                     image,
                     color,
                 } => {
-                    let Some((page, uv)) = self.upload(device, queue, image, max_side) else {
+                    let Some((page, uv)) = self.upload(device, queue, image, max_side, true) else {
                         continue;
                     };
                     (
-                        textured(*bounds, *clip, *color, uv, KIND_MASK, scale),
+                        textured(*bounds, clip, *color, uv, KIND_MASK, scale),
                         Some(page),
                     )
                 }
@@ -316,8 +333,9 @@ impl Renderer {
         queue: &wgpu::Queue,
         image: &Arc<Image>,
         max_side: u32,
+        mask: bool,
     ) -> Option<(usize, [f32; 4])> {
-        if let Some(entry) = self.atlas.entries.get_mut(&image.id()) {
+        if let Some(entry) = self.atlas.entries.get_mut(&(image.id(), mask)) {
             entry.last_used = self.frame;
             return Some((entry.page, entry.uv));
         }
@@ -329,7 +347,16 @@ impl Renderer {
             return None;
         }
         let size = etagere::size2(i32::try_from(padded.0).ok()?, i32::try_from(padded.1).ok()?);
-        let allocation = (0..self.atlas.pages.len())
+        let candidates: Vec<usize> = self
+            .atlas
+            .pages
+            .iter()
+            .enumerate()
+            .filter(|(_, page)| page.as_ref().is_some_and(|page| page.mask == mask))
+            .map(|(index, _)| index)
+            .collect();
+        let allocation = candidates
+            .into_iter()
             .find_map(|page| self.atlas.allocate(page, size, self.frame))
             .or_else(|| {
                 let page_side = padded
@@ -337,13 +364,18 @@ impl Renderer {
                     .max(padded.1)
                     .next_power_of_two()
                     .clamp(MIN_PAGE_SIZE.min(max_side), max_side);
-                let page = self.add_page(device, page_side);
+                let page = self.add_page(device, page_side, mask);
                 self.atlas.allocate(page, size, self.frame)
             })?;
         let (page, allocation) = allocation;
         let origin = allocation.rectangle.min;
         let (x, y) = (u32::try_from(origin.x).ok()?, u32::try_from(origin.y).ok()?);
-        let page_ref = &self.atlas.pages[page];
+        let page_ref = self.atlas.pages.get(page)?.as_ref()?;
+        let (pixels, texel_bytes) = if mask {
+            (padded_coverage(image), 1)
+        } else {
+            (padded_premultiplied(image), 4)
+        };
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &page_ref.texture,
@@ -351,10 +383,10 @@ impl Renderer {
                 origin: wgpu::Origin3d { x, y, z: 0 },
                 aspect: wgpu::TextureAspect::All,
             },
-            &padded_premultiplied(image),
+            &pixels,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(padded.0 * 4),
+                bytes_per_row: Some(padded.0 * texel_bytes),
                 rows_per_image: Some(padded.1),
             },
             wgpu::Extent3d {
@@ -371,7 +403,7 @@ impl Renderer {
             crate::geometry::coordinate(y + 1 + image.height()) / extent,
         ];
         self.atlas.entries.insert(
-            image.id(),
+            (image.id(), mask),
             Entry {
                 page,
                 alloc: allocation.id,
@@ -383,7 +415,8 @@ impl Renderer {
         Some((page, uv))
     }
 
-    fn add_page(&mut self, device: &wgpu::Device, side: u32) -> usize {
+    /// Adds an atlas page of `side` pixels, single-channel for masks, in a free slot.
+    fn add_page(&mut self, device: &wgpu::Device, side: u32, mask: bool) -> usize {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("thornyui atlas page"),
             size: wgpu::Extent3d {
@@ -394,7 +427,11 @@ impl Renderer {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
+            format: if mask {
+                wgpu::TextureFormat::R8Unorm
+            } else {
+                wgpu::TextureFormat::Rgba8Unorm
+            },
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
@@ -414,13 +451,25 @@ impl Renderer {
             ],
         });
         let edge = i32::try_from(side).unwrap_or(i32::MAX);
-        self.atlas.pages.push(Page {
+        let page = Some(Page {
             texture,
             group,
             side,
+            mask,
             allocator: etagere::AtlasAllocator::new(etagere::size2(edge, edge)),
         });
-        self.atlas.pages.len() - 1
+        if let Some(free) = self.atlas.pages.iter().position(Option::is_none) {
+            self.atlas.pages[free] = page;
+            free
+        } else {
+            self.atlas.pages.push(page);
+            self.atlas.pages.len() - 1
+        }
+    }
+
+    /// The number of atlas pages holding textures, for diagnostics.
+    pub fn atlas_pages(&self) -> usize {
+        self.atlas.pages.iter().flatten().count()
     }
 
     /// The number of images with a texture, for diagnostics.
@@ -450,6 +499,9 @@ fn pipeline(
         3 => Float32x4,
         4 => Float32x4,
         5 => Float32x4,
+        6 => Float32x4,
+        7 => Float32x4,
+        8 => Float32x4,
     ];
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("thornyui pipeline"),
@@ -494,6 +546,23 @@ fn instance_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
     })
 }
 
+/// The image's alpha channel inside a one-pixel transparent border, for a single-channel page.
+fn padded_coverage(image: &Image) -> Vec<u8> {
+    let width = image.width() as usize;
+    let padded_width = width + 2;
+    let mut out = vec![0; padded_width * (image.height() as usize + 2)];
+    for (row, source) in image.pixels().chunks_exact(width * 4).enumerate() {
+        let start = (row + 1) * padded_width + 1;
+        for (target, pixel) in out[start..start + width]
+            .iter_mut()
+            .zip(source.as_chunks::<4>().0)
+        {
+            *target = pixel[3];
+        }
+    }
+    out
+}
+
 /// The image's premultiplied pixels inside a one-pixel transparent border, so filtering at its
 /// edges never reads a neighbor in the atlas.
 fn padded_premultiplied(image: &Image) -> Vec<u8> {
@@ -534,7 +603,7 @@ fn physical(bounds: Bounds, scale: f32) -> Bounds {
 /// An image instance with its corners snapped to whole physical pixels.
 fn textured(
     bounds: Bounds,
-    clip: Bounds,
+    clip: &crate::scene::Clip,
     color: Rgba,
     uv: [f32; 4],
     kind: f32,
@@ -545,11 +614,37 @@ fn textured(
     let (right, bottom) = (bounds.right().round(), bounds.bottom().round());
     Instance {
         bounds: Bounds::new(left, top, right - left, bottom - top),
-        clip,
+        clip: clip.bounds,
+        clip_radius: clip.radius * scale,
         color,
         border_color: Rgba::TRANSPARENT,
         uv,
-        params: [0.0, 0.0, kind],
+        border_width: 0.0,
+        kind,
+        margin: 0.0,
+        radii: [0.0; 4],
+        end_color: Rgba::TRANSPARENT,
+        extra: [0.0; 4],
+    }
+}
+
+/// A shadow instance: the box grown by the blur on every side.
+fn shadow_instance(shadow: &Shadow, clip: &crate::scene::Clip, scale: f32) -> Instance {
+    let margin = shadow.blur * scale;
+    let bounds = physical(shadow.bounds, scale).inset(-margin, -margin);
+    Instance {
+        bounds,
+        clip: clip.bounds,
+        clip_radius: clip.radius * scale,
+        color: shadow.color,
+        border_color: Rgba::TRANSPARENT,
+        uv: [0.0; 4],
+        border_width: 0.0,
+        kind: KIND_SHADOW,
+        margin,
+        radii: [shadow.corner_radius.max(0.0) * scale; 4],
+        end_color: Rgba::TRANSPARENT,
+        extra: [0.0, 0.0, 0.0, if shadow.hollow { 1.0 } else { 0.0 }],
     }
 }
 
@@ -557,10 +652,18 @@ fn textured(
 struct Instance {
     bounds: Bounds,
     clip: Bounds,
+    /// Physical corner radius of the clip.
+    clip_radius: f32,
     color: Rgba,
     border_color: Rgba,
     uv: [f32; 4],
-    params: [f32; 3],
+    border_width: f32,
+    kind: f32,
+    /// How far a shadow's quad reaches beyond its box, in physical pixels.
+    margin: f32,
+    radii: [f32; 4],
+    end_color: Rgba,
+    extra: [f32; 4],
 }
 
 impl Instance {
@@ -579,8 +682,10 @@ impl Instance {
         data.extend_from_slice(&self.color.to_array());
         data.extend_from_slice(&self.border_color.to_array());
         data.extend_from_slice(&self.uv);
-        data.extend_from_slice(&self.params);
-        data.push(0.0);
+        data.extend_from_slice(&[self.border_width, self.kind, self.clip_radius, self.margin]);
+        data.extend_from_slice(&self.radii);
+        data.extend_from_slice(&self.end_color.to_array());
+        data.extend_from_slice(&self.extra);
     }
 }
 
@@ -597,6 +702,8 @@ struct Page {
     texture: wgpu::Texture,
     group: wgpu::BindGroup,
     side: u32,
+    /// Whether the page is single-channel and holds masks.
+    mask: bool,
     allocator: etagere::AtlasAllocator,
 }
 
@@ -608,10 +715,12 @@ struct Entry {
     last_used: u64,
 }
 
+/// Atlas pages and the images in them, keyed by image identity and whether it is a mask. The
+/// first page is never freed, so boxes always have a page to bind.
 #[derive(Default)]
 struct Atlas {
-    pages: Vec<Page>,
-    entries: HashMap<u64, Entry>,
+    pages: Vec<Option<Page>>,
+    entries: HashMap<(u64, bool), Entry>,
 }
 
 impl Atlas {
@@ -622,10 +731,10 @@ impl Atlas {
         size: etagere::Size,
         frame: u64,
     ) -> Option<(usize, etagere::Allocation)> {
-        if let Some(allocation) = self.pages[page].allocator.allocate(size) {
+        if let Some(allocation) = self.pages.get_mut(page)?.as_mut()?.allocator.allocate(size) {
             return Some((page, allocation));
         }
-        let stale: Vec<u64> = self
+        let stale: Vec<(u64, bool)> = self
             .entries
             .iter()
             .filter(|(_, entry)| entry.page == page && entry.last_used < frame)
@@ -637,21 +746,34 @@ impl Atlas {
         for id in stale {
             self.remove(id);
         }
-        self.pages[page]
+        self.pages
+            .get_mut(page)?
+            .as_mut()?
             .allocator
             .allocate(size)
             .map(|allocation| (page, allocation))
     }
 
-    fn remove(&mut self, id: u64) {
-        if let Some(entry) = self.entries.remove(&id) {
-            self.pages[entry.page].allocator.deallocate(entry.alloc);
+    fn remove(&mut self, id: (u64, bool)) {
+        if let Some(entry) = self.entries.remove(&id)
+            && let Some(Some(page)) = self.pages.get_mut(entry.page)
+        {
+            page.allocator.deallocate(entry.alloc);
+        }
+    }
+
+    /// Frees every page but the first that holds no image.
+    fn reclaim_empty_pages(&mut self) {
+        for (index, page) in self.pages.iter_mut().enumerate().skip(1) {
+            if page.is_some() && !self.entries.values().any(|entry| entry.page == index) {
+                *page = None;
+            }
         }
     }
 
     /// Frees the textures of images nobody holds any more.
     fn purge_dropped(&mut self) {
-        let dropped: Vec<u64> = self
+        let dropped: Vec<(u64, bool)> = self
             .entries
             .iter()
             .filter(|(_, entry)| entry.image.strong_count() == 0)
@@ -664,6 +786,7 @@ impl Atlas {
 }
 
 /// Why a headless renderer could not start or read a frame back.
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum HeadlessError {
     /// No graphics adapter is available.

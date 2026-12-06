@@ -204,7 +204,7 @@ impl FontWeight {
     pub const BOLD: Self = Self(700);
 }
 
-/// Most rasterized glyphs kept before the cache starts over.
+/// Most rasterized glyphs kept. Past it, the least recently used quarter is dropped.
 const MAX_GLYPHS: usize = 4096;
 
 /// A rasterized glyph and its offset from the pen position, in physical pixels.
@@ -260,7 +260,8 @@ struct CachedLayout {
 pub struct TextSystem {
     fonts: FontSystem,
     rasterizer: SwashCache,
-    glyphs: HashMap<CacheKey, Option<Raster>>,
+    /// Rasterized glyphs and the frame each was last used in.
+    glyphs: HashMap<CacheKey, (Option<Raster>, u64)>,
     layouts: HashMap<LayoutKey, CachedLayout>,
     lines: HashMap<LineKey, CachedLine>,
     frame: u64,
@@ -376,9 +377,7 @@ impl TextSystem {
                 }
             }
         }
-        if self.glyphs.len() > MAX_GLYPHS {
-            self.glyphs.clear();
-        }
+        self.trim_glyphs();
         let placed: Option<Arc<[ShapedGlyph]>> = glyphs.then(|| placed.into());
         if self.lines.len() >= MAX_LINES {
             let cutoff = self.frame.saturating_sub(1);
@@ -582,9 +581,7 @@ impl TextSystem {
             }
         }
 
-        if self.glyphs.len() > MAX_GLYPHS {
-            self.glyphs.clear();
-        }
+        self.trim_glyphs();
         if lines.is_empty() {
             height = logical_line_height;
             lines.push(LineMetrics {
@@ -695,8 +692,22 @@ impl TextSystem {
         )
     }
 
+    /// Drops the least recently used quarter of the glyphs once there are more than
+    /// [`MAX_GLYPHS`]. Glyphs on screen stay, because their lines and layouts hold their images.
+    fn trim_glyphs(&mut self) {
+        if self.glyphs.len() <= MAX_GLYPHS {
+            return;
+        }
+        let mut ages: Vec<u64> = self.glyphs.values().map(|(_, used)| *used).collect();
+        let quarter = ages.len() / 4;
+        let (_, cutoff, _) = ages.select_nth_unstable(quarter);
+        let cutoff = *cutoff;
+        self.glyphs.retain(|_, (_, used)| *used > cutoff);
+    }
+
     fn raster(&mut self, key: CacheKey) -> Option<Raster> {
-        if let Some(cached) = self.glyphs.get(&key) {
+        if let Some((cached, used)) = self.glyphs.get_mut(&key) {
+            *used = self.frame;
             return cached.clone();
         }
         let raster = self
@@ -741,7 +752,7 @@ impl TextSystem {
                     mask,
                 })
             });
-        self.glyphs.insert(key, raster.clone());
+        self.glyphs.insert(key, (raster.clone(), self.frame));
         raster
     }
 }

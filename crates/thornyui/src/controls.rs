@@ -89,23 +89,17 @@ pub fn panel_surface(
     );
 }
 
-/// A soft drop shadow from [`Shadows`](crate::shadow::Shadows) behind a panel at `panel`.
-///
-/// `blur` must be the value the shadow image was made with; the image extends that far past each
-/// edge of the panel.
-pub fn drop_shadow(scene: &mut Scene, panel: impl Into<Bounds>, shadow: &Arc<Image>, blur: u16) {
-    let panel = panel.into();
-    let blur = f32::from(blur);
-    scene.image(
-        Bounds::new(
-            panel.x - blur,
-            panel.y - blur,
-            panel.width + 2.0 * blur,
-            panel.height + 2.0 * blur,
-        ),
-        shadow,
-        1.0,
-    );
+/// A soft drop shadow behind a panel at `panel` with corners of `radius`, fading out `blur`
+/// logical pixels past each edge. The panel's interior stays clear, so a translucent panel is
+/// not darkened by its own shadow.
+pub fn drop_shadow(scene: &mut Scene, panel: impl Into<Bounds>, radius: f32, blur: f32) {
+    scene.shadow(crate::scene::Shadow {
+        bounds: panel.into(),
+        corner_radius: radius,
+        blur,
+        color: crate::color::rgba(0x0000_0040),
+        hollow: true,
+    });
 }
 
 /// A monochrome glyph drawn `size` logical pixels square, centered in `bounds`, in `color`.

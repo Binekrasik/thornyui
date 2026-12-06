@@ -10,19 +10,102 @@ use crate::{
 };
 use std::sync::Arc;
 
+/// The radius of each corner of a box, in logical pixels. Each is limited to half the box's
+/// shorter side.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Corners {
+    /// The top-left corner.
+    pub top_left: f32,
+    /// The top-right corner.
+    pub top_right: f32,
+    /// The bottom-right corner.
+    pub bottom_right: f32,
+    /// The bottom-left corner.
+    pub bottom_left: f32,
+}
+
+impl Corners {
+    /// Every corner rounded to `radius`.
+    pub const fn all(radius: f32) -> Self {
+        Self {
+            top_left: radius,
+            top_right: radius,
+            bottom_right: radius,
+            bottom_left: radius,
+        }
+    }
+
+    /// The radii in top-left, top-right, bottom-right, bottom-left order, scaled by `scale`.
+    pub(crate) fn scaled(self, scale: f32) -> [f32; 4] {
+        [
+            self.top_left,
+            self.top_right,
+            self.bottom_right,
+            self.bottom_left,
+        ]
+        .map(|radius| (radius * scale).max(0.0))
+    }
+}
+
+impl From<f32> for Corners {
+    fn from(radius: f32) -> Self {
+        Self::all(radius)
+    }
+}
+
+/// A fill that fades from a box's [`Quad::fill`] to another color along a direction.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LinearGradient {
+    /// The color at the end of the gradient.
+    pub end: Rgba,
+    /// The direction from the start to the end in degrees: 0 runs left to right, 90 top to
+    /// bottom.
+    pub angle: f32,
+}
+
+impl LinearGradient {
+    /// The unit direction of the gradient.
+    pub(crate) fn direction(self) -> [f32; 2] {
+        let radians = self.angle.to_radians();
+        if radians.is_finite() {
+            [radians.cos(), radians.sin()]
+        } else {
+            [1.0, 0.0]
+        }
+    }
+}
+
 /// A filled, optionally outlined, optionally rounded box.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Quad {
     /// Where the box sits.
     pub bounds: Bounds,
-    /// Interior color.
+    /// Interior color, or the gradient's start color.
     pub fill: Rgba,
+    /// Fades the interior from `fill` to another color.
+    pub gradient: Option<LinearGradient>,
     /// Outline color, drawn inside the bounds over the fill.
     pub border_color: Rgba,
     /// Outline width in logical pixels; zero draws none.
     pub border_width: f32,
-    /// Corner radius in logical pixels, limited to half the shorter side.
+    /// Corner radii in logical pixels.
+    pub corner_radii: Corners,
+}
+
+/// A soft shadow cast by a rounded box, drawn as a Gaussian blur computed in the shader.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Shadow {
+    /// The box casting the shadow; the shadow spreads `blur` beyond it on every side.
+    pub bounds: Bounds,
+    /// Corner radius of the box in logical pixels.
     pub corner_radius: f32,
+    /// How far the shadow fades out, in logical pixels: the blur's radius, three standard
+    /// deviations.
+    pub blur: f32,
+    /// Shadow color at full strength.
+    pub color: Rgba,
+    /// Whether the box itself stays clear, so a translucent panel above is not darkened.
+    pub hollow: bool,
 }
 
 impl Quad {
@@ -43,12 +126,42 @@ impl Quad {
         self
     }
 
-    /// The box with corners rounded to `radius`.
+    /// The box with every corner rounded to `radius`.
     #[must_use]
     pub const fn rounded(mut self, radius: f32) -> Self {
-        self.corner_radius = radius;
+        self.corner_radii = Corners::all(radius);
         self
     }
+
+    /// The box with each corner rounded to its own radius.
+    #[must_use]
+    pub const fn corners(mut self, corners: Corners) -> Self {
+        self.corner_radii = corners;
+        self
+    }
+
+    /// The box filled with a gradient from its fill color to `end` at `angle` degrees; see
+    /// [`LinearGradient`].
+    #[must_use]
+    pub const fn gradient(mut self, end: Rgba, angle: f32) -> Self {
+        self.gradient = Some(LinearGradient { end, angle });
+        self
+    }
+}
+
+/// The region primitives draw in: a rectangle whose corners may be rounded.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Clip {
+    pub(crate) bounds: Bounds,
+    /// Corner radius in logical pixels.
+    pub(crate) radius: f32,
+}
+
+impl Clip {
+    const EVERYTHING: Self = Self {
+        bounds: Bounds::EVERYTHING,
+        radius: 0.0,
+    };
 }
 
 /// One drawing command with the clip in force when it was added.
@@ -56,19 +169,23 @@ impl Quad {
 pub(crate) enum Primitive {
     Quad {
         quad: Quad,
-        clip: Bounds,
+        clip: Clip,
     },
     Image {
         bounds: Bounds,
-        clip: Bounds,
+        clip: Clip,
         image: Arc<Image>,
         opacity: f32,
     },
     Mask {
         bounds: Bounds,
-        clip: Bounds,
+        clip: Clip,
         image: Arc<Image>,
         color: Rgba,
+    },
+    Shadow {
+        shadow: Shadow,
+        clip: Clip,
     },
 }
 
@@ -106,6 +223,16 @@ impl PartialEq for Primitive {
                     color: kb,
                 },
             ) => a == b && ca == cb && Arc::ptr_eq(ia, ib) && ka == kb,
+            (
+                Self::Shadow {
+                    shadow: a,
+                    clip: ca,
+                },
+                Self::Shadow {
+                    shadow: b,
+                    clip: cb,
+                },
+            ) => a == b && ca == cb,
             _ => false,
         }
     }
@@ -120,7 +247,7 @@ impl PartialEq for Primitive {
 pub struct Scene {
     scale: f32,
     primitives: Vec<Primitive>,
-    clips: Vec<Bounds>,
+    clips: Vec<Clip>,
 }
 
 impl PartialEq for Scene {
@@ -168,8 +295,26 @@ impl Scene {
 
     /// Limits later primitives to `bounds`, within any clip already in force.
     pub fn push_clip(&mut self, bounds: impl Into<Bounds>) {
-        let clip = self.clip().intersect(bounds.into());
-        self.clips.push(clip);
+        self.push_rounded_clip(bounds, 0.0);
+    }
+
+    /// Limits later primitives to `bounds` with corners rounded to `radius`, within any clip
+    /// already in force.
+    ///
+    /// Only one rounded corner shape applies at a time: inside a rounded clip, a smaller clip
+    /// keeps the outer rounding only where its own `radius` is zero and its edges coincide with
+    /// the outer clip's; otherwise its own radius replaces the outer one.
+    pub fn push_rounded_clip(&mut self, bounds: impl Into<Bounds>, radius: f32) {
+        let outer = self.current_clip();
+        let bounds = outer.bounds.intersect(bounds.into());
+        let radius = if radius > 0.0 {
+            radius
+        } else if bounds == outer.bounds {
+            outer.radius
+        } else {
+            0.0
+        };
+        self.clips.push(Clip { bounds, radius });
     }
 
     /// Restores the clip in force before the matching [`Scene::push_clip`].
@@ -177,15 +322,19 @@ impl Scene {
         self.clips.pop();
     }
 
-    /// The clip in force.
+    /// The clip rectangle in force.
     pub fn clip(&self) -> Bounds {
-        self.clips.last().copied().unwrap_or(Bounds::EVERYTHING)
+        self.current_clip().bounds
+    }
+
+    fn current_clip(&self) -> Clip {
+        self.clips.last().copied().unwrap_or(Clip::EVERYTHING)
     }
 
     /// Adds a box.
     pub fn quad(&mut self, quad: Quad) {
-        let clip = self.clip();
-        if quad.bounds.is_empty() || quad.bounds.intersect(clip).is_empty() {
+        let clip = self.current_clip();
+        if quad.bounds.is_empty() || quad.bounds.intersect(clip.bounds).is_empty() {
             return;
         }
         self.primitives.push(Primitive::Quad { quad, clip });
@@ -198,8 +347,8 @@ impl Scene {
 
     /// Draws `image` stretched over `bounds` at `opacity` from 0 to 1.
     pub fn image(&mut self, bounds: impl Into<Bounds>, image: &Arc<Image>, opacity: f32) {
-        let (bounds, clip) = (bounds.into(), self.clip());
-        if bounds.is_empty() || bounds.intersect(clip).is_empty() {
+        let (bounds, clip) = (bounds.into(), self.current_clip());
+        if bounds.is_empty() || bounds.intersect(clip.bounds).is_empty() {
             return;
         }
         self.primitives.push(Primitive::Image {
@@ -212,8 +361,8 @@ impl Scene {
 
     /// Draws `color` through the alpha channel of `mask`, stretched over `bounds`.
     pub fn mask(&mut self, bounds: impl Into<Bounds>, mask: &Arc<Image>, color: Rgba) {
-        let (bounds, clip) = (bounds.into(), self.clip());
-        if bounds.is_empty() || bounds.intersect(clip).is_empty() {
+        let (bounds, clip) = (bounds.into(), self.current_clip());
+        if bounds.is_empty() || bounds.intersect(clip.bounds).is_empty() {
             return;
         }
         self.primitives.push(Primitive::Mask {
@@ -221,6 +370,24 @@ impl Scene {
             clip,
             image: Arc::clone(mask),
             color,
+        });
+    }
+
+    /// Adds a soft shadow.
+    pub fn shadow(&mut self, shadow: Shadow) {
+        let clip = self.current_clip();
+        let blur = if shadow.blur.is_finite() {
+            shadow.blur.max(0.0)
+        } else {
+            0.0
+        };
+        let reach = shadow.bounds.inset(-blur, -blur);
+        if shadow.bounds.is_empty() || reach.intersect(clip.bounds).is_empty() {
+            return;
+        }
+        self.primitives.push(Primitive::Shadow {
+            shadow: Shadow { blur, ..shadow },
+            clip,
         });
     }
 
