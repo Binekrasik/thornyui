@@ -86,7 +86,7 @@ impl<M> Stack<M> {
 
     fn stretches(&self, child: &Element<M>) -> bool {
         self.align == Align::Stretch
-            || (child.flex(self.axis.cross()) > 0.0 && !child.widget().main_axis_only())
+            || (child.flex(self.axis.cross()) > 0.0 && !child.main_axis_only())
     }
 
     /// The proposal each child is measured with: unlimited along the axis, the inner extent
@@ -189,7 +189,7 @@ impl<M> Widget<M> for Stack<M> {
     fn flex(&self, axis: Axis) -> f32 {
         self.children
             .iter()
-            .filter(|child| axis == self.axis || !child.widget().main_axis_only())
+            .filter(|child| axis == self.axis || !child.main_axis_only())
             .map(|child| child.flex(axis))
             .fold(0.0, f32::max)
     }

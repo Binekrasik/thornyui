@@ -95,6 +95,7 @@ pub struct ScrollEvent {
 }
 
 /// A key, after the keyboard layout has been applied.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Key {
     /// Return or keypad Enter.
@@ -107,6 +108,8 @@ pub enum Key {
     Backspace,
     /// Forward delete.
     Delete,
+    /// Insert.
+    Insert,
     /// Escape.
     Escape,
     /// Left arrow.
@@ -125,10 +128,109 @@ pub enum Key {
     PageUp,
     /// Page Down.
     PageDown,
+    /// A function key, `F(1)` to `F(24)`.
+    F(u8),
+    /// Print Screen.
+    PrintScreen,
+    /// Scroll Lock.
+    ScrollLock,
+    /// Pause or Break.
+    Pause,
+    /// Caps Lock.
+    CapsLock,
+    /// Num Lock.
+    NumLock,
+    /// The context menu key.
+    ContextMenu,
+    /// Either Shift key, as a key of its own.
+    Shift,
+    /// Either Control key, as a key of its own.
+    Control,
+    /// Either Alt key, or `AltGr`, as a key of its own.
+    Alt,
+    /// The Super or Windows key, as a key of its own.
+    Super,
+    /// Play or pause media.
+    MediaPlayPause,
+    /// Stop media.
+    MediaStop,
+    /// The next track.
+    MediaNext,
+    /// The previous track.
+    MediaPrevious,
+    /// Raise the volume.
+    VolumeUp,
+    /// Lower the volume.
+    VolumeDown,
+    /// Mute or unmute.
+    VolumeMute,
+    /// Raise the screen brightness.
+    BrightnessUp,
+    /// Lower the screen brightness.
+    BrightnessDown,
+    /// The power button.
+    Power,
+    /// The sleep button.
+    Sleep,
     /// A key that produces a character in the current layout, such as `"a"` or `"A"` with Shift.
     Character(String),
     /// Any other key.
     Other,
+}
+
+/// A key's position on the keyboard, whatever the layout: its Linux input event code, as Wayland
+/// and libinput report it (`KEY_A` is 30).
+///
+/// Shortcuts that should work on every layout, such as Ctrl+C on a Cyrillic or Greek keyboard,
+/// match [`KeyEvent::shortcut`], which falls back to the key's position when the layout's
+/// character is not a Latin letter or digit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct KeyCode(pub u32);
+
+impl KeyCode {
+    /// The letter or digit printed on this key on a US QWERTY keyboard, lowercase.
+    pub const fn latin(self) -> Option<char> {
+        // Linux input event codes, from <linux/input-event-codes.h>.
+        Some(match self.0 {
+            2 => '1',
+            3 => '2',
+            4 => '3',
+            5 => '4',
+            6 => '5',
+            7 => '6',
+            8 => '7',
+            9 => '8',
+            10 => '9',
+            11 => '0',
+            16 => 'q',
+            17 => 'w',
+            18 => 'e',
+            19 => 'r',
+            20 => 't',
+            21 => 'y',
+            22 => 'u',
+            23 => 'i',
+            24 => 'o',
+            25 => 'p',
+            30 => 'a',
+            31 => 's',
+            32 => 'd',
+            33 => 'f',
+            34 => 'g',
+            35 => 'h',
+            36 => 'j',
+            37 => 'k',
+            38 => 'l',
+            44 => 'z',
+            45 => 'x',
+            46 => 'c',
+            47 => 'v',
+            48 => 'b',
+            49 => 'n',
+            50 => 'm',
+            _ => return None,
+        })
+    }
 }
 
 /// Modifier keys held during an event.
@@ -169,6 +271,8 @@ pub struct KeyEvent {
     pub text: Option<String>,
     /// Modifiers held at the time.
     pub modifiers: Modifiers,
+    /// Where the key sits on the keyboard, when the window system says.
+    pub code: Option<KeyCode>,
 }
 
 impl KeyEvent {
@@ -180,7 +284,23 @@ impl KeyEvent {
             repeat: false,
             text: text.map(str::to_owned),
             modifiers: Modifiers::default(),
+            code: None,
         }
+    }
+
+    /// The lowercase Latin letter or digit this key stands for in shortcuts: the layout's
+    /// character when it is one, and otherwise the character at the key's position on a US
+    /// QWERTY keyboard, so Ctrl+C copies on every layout.
+    pub fn shortcut(&self) -> Option<char> {
+        if let Key::Character(text) = &self.key {
+            let mut chars = text.chars();
+            if let (Some(character), None) = (chars.next(), chars.next())
+                && character.is_ascii_alphanumeric()
+            {
+                return Some(character.to_ascii_lowercase());
+            }
+        }
+        self.code.and_then(KeyCode::latin)
     }
 
     /// The printable text this press types, or `None` for releases, shortcuts and control
@@ -209,6 +329,7 @@ pub enum PointerButton {
 }
 
 /// The pointer image a widget asks for while the pointer is over it.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Cursor {
     /// The arrow.
@@ -220,9 +341,26 @@ pub enum Cursor {
     Pointer,
     /// The arrows for resizing a window from an edge or corner.
     Resize(crate::window::ResizeEdge),
+    /// The four-way arrow over something that moves.
+    Move,
+    /// The open hand over something that can be grabbed.
+    Grab,
+    /// The closed hand while dragging something grabbed.
+    Grabbing,
+    /// The crossed-out circle over something that does not accept input.
+    NotAllowed,
+    /// The crosshair, for precise picking.
+    Crosshair,
+    /// The two-headed horizontal arrow over a column or pane divider.
+    ColumnResize,
+    /// The two-headed vertical arrow over a row or pane divider.
+    RowResize,
+    /// The arrow with an hourglass, while the application works.
+    Progress,
 }
 
 /// What the window system reports, in the form the [`Ui`](crate::Ui) consumes.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Input {
     /// The pointer moved to `(x, y)` inside the window.
@@ -340,7 +478,37 @@ pub enum Input {
     Modifiers(Modifiers),
 }
 
+/// Where a touch point is in its life.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TouchPhase {
+    /// The finger touched down.
+    Down,
+    /// The finger moved.
+    Move,
+    /// The finger lifted.
+    Up,
+    /// The window system cancelled the touch, for example because the compositor took it for a
+    /// gesture of its own.
+    Cancel,
+}
+
+/// One finger on a touchscreen, as [`Event::Touch`] reports it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TouchEvent {
+    /// The touch point, unique among the fingers down at the same time.
+    pub id: i32,
+    /// What happened to it.
+    pub phase: TouchPhase,
+    /// Horizontal position.
+    pub x: f32,
+    /// Vertical position.
+    pub y: f32,
+    /// Event timestamp in milliseconds.
+    pub time_ms: u32,
+}
+
 /// What a widget receives.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     /// The pointer moved while over the widget, or anywhere while the widget holds the pointer.
@@ -433,6 +601,14 @@ pub enum Event {
     FocusGained,
     /// The widget lost keyboard focus.
     FocusLost,
+    /// A finger touched down on the widget, or moved or lifted after touching down on it.
+    ///
+    /// Every finger arrives this way, the first one included, before the window turns the first
+    /// finger into a press and a drag-scroll. A widget that returns
+    /// [`Status::Handled`](crate::Status::Handled) for [`TouchPhase::Down`] takes that finger:
+    /// the rest of it comes only as `Touch` events, and it presses nothing and scrolls nothing.
+    /// Pinch and rotate gestures take their fingers this way.
+    Touch(TouchEvent),
     /// Tab moved keyboard focus to a descendant that occupies `bounds`, in window coordinates as
     /// last laid out. A scroll container jumps without animation just far enough to show as much
     /// of it as fits and returns [`Status::Handled`](crate::Status::Handled) if it moved. The

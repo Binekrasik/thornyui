@@ -993,6 +993,7 @@ impl<A: App> State<A> {
             let event = match unhandled {
                 Unhandled::Key(key) => AppEvent::Key(key),
                 Unhandled::Text(text) => AppEvent::Text(text),
+                _ => return,
             };
             self.app_event(id, &event);
             if escape && grabs {
@@ -1017,6 +1018,7 @@ impl<A: App> State<A> {
             match request {
                 ClipboardRequest::Copy(text) => self.copy_clipboard(text),
                 ClipboardRequest::Paste(target) => self.request_paste(id, target),
+                _ => log::debug!("window {id} clipboard request {request:?} is not supported"),
             }
         }
         for request in requests {
@@ -1831,7 +1833,7 @@ fn apply_scale<M>(window: &mut Window<M>, source: Option<(u32, u32)>) -> bool {
 /// Writes where the window's named elements sit to the automation log when that changed and
 /// scrolling and bouncing have settled. Without a logger for that target, it does nothing, so
 /// applications that do not log skip the walk over the tree.
-fn log_named<M>(id: WindowId, window: &mut Window<M>) {
+fn log_named<M: 'static>(id: WindowId, window: &mut Window<M>) {
     if window.ui.is_animating()
         || !log::log_enabled!(target: "thornyui_app::automation", log::Level::Debug)
     {
@@ -1910,7 +1912,6 @@ const fn resize_edge(edge: ResizeEdge) -> xdg_toplevel::ResizeEdge {
 const fn cursor_icon(cursor: Cursor) -> smithay_client_toolkit::seat::pointer::CursorIcon {
     use smithay_client_toolkit::seat::pointer::CursorIcon;
     match cursor {
-        Cursor::Default => CursorIcon::Default,
         Cursor::Text => CursorIcon::Text,
         Cursor::Pointer => CursorIcon::Pointer,
         Cursor::Resize(edge) => match edge {
@@ -1923,6 +1924,15 @@ const fn cursor_icon(cursor: Cursor) -> smithay_client_toolkit::seat::pointer::C
             ResizeEdge::BottomLeft => CursorIcon::SwResize,
             ResizeEdge::BottomRight => CursorIcon::SeResize,
         },
+        Cursor::Move => CursorIcon::Move,
+        Cursor::Grab => CursorIcon::Grab,
+        Cursor::Grabbing => CursorIcon::Grabbing,
+        Cursor::NotAllowed => CursorIcon::NotAllowed,
+        Cursor::Crosshair => CursorIcon::Crosshair,
+        Cursor::ColumnResize => CursorIcon::ColResize,
+        Cursor::RowResize => CursorIcon::RowResize,
+        Cursor::Progress => CursorIcon::Progress,
+        _ => CursorIcon::Default,
     }
 }
 

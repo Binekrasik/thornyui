@@ -2,6 +2,7 @@
 mod button;
 mod carousel;
 mod drag_area;
+mod layers;
 mod list_view;
 mod scroll_view;
 mod stack;
@@ -14,6 +15,7 @@ mod window_button;
 pub use button::{Button, button};
 pub use carousel::{Carousel, carousel};
 pub use drag_area::{DragArea, drag_area};
+pub use layers::{Layer, Layers, Placement, Side, layers};
 pub use list_view::{ListView, list_view};
 pub use scroll_view::{ScrollView, scroll_view};
 pub use stack::{Align, Spacer, Stack, hstack, spacer, vstack};
@@ -49,6 +51,7 @@ into_element!(
     ListView<M>,
     Carousel<M>,
     Button<M> where Clone,
+    Layers<M> where Clone,
     TextInput<M> where Clone,
     TextArea<M> where Clone,
     DragArea<M>,

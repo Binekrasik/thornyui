@@ -1,3 +1,4 @@
+use crate::ui::StateView;
 use crate::{
     event::{Event, PointerButton, PointerKind},
     scroll::{
@@ -5,7 +6,6 @@ use crate::{
     },
     ui::{Axis, Element, EventCx, LayoutCx, PaintCx, Size, Status, Widget},
 };
-use std::any::Any;
 use thornyui::Bounds;
 
 /// Default minimum extent along a scrollable axis when measured under an infinite proposal.
@@ -272,13 +272,13 @@ impl<M> Widget<M> for ScrollView<M> {
         true
     }
 
-    fn is_flinging(&self, state: Option<&dyn Any>) -> bool {
+    fn is_flinging(&self, state: StateView<'_>) -> bool {
         state
-            .and_then(|s| s.downcast_ref::<ScrollState>())
+            .get::<ScrollState>()
             .is_some_and(ScrollState::is_flinging)
     }
 
-    fn captures_pointer_at(&self, bounds: Bounds, x: f32, y: f32, state: Option<&dyn Any>) -> bool {
+    fn captures_pointer_at(&self, bounds: Bounds, x: f32, y: f32, state: StateView<'_>) -> bool {
         scrollbar_captures_pointer(
             bounds,
             x,
@@ -301,7 +301,7 @@ pub(crate) fn scrollbar_captures_pointer(
     bounds: Bounds,
     x: f32,
     y: f32,
-    state: Option<&dyn Any>,
+    state: StateView<'_>,
     axes: ScrollAxes,
     visibility: ScrollbarVisibility,
     content_size: Size,
@@ -310,10 +310,7 @@ pub(crate) fn scrollbar_captures_pointer(
     if visibility == ScrollbarVisibility::Never {
         return false;
     }
-    let mut bar_state = state
-        .and_then(|s| s.downcast_ref::<ScrollState>())
-        .cloned()
-        .unwrap_or_default();
+    let mut bar_state = state.get::<ScrollState>().cloned().unwrap_or_default();
     bar_state.set_bounds(
         content_size.width,
         content_size.height,

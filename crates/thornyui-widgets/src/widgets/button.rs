@@ -50,7 +50,7 @@ impl<M> Button<M> {
     }
 }
 
-impl<M: Clone> Widget<M> for Button<M> {
+impl<M: Clone + 'static> Widget<M> for Button<M> {
     fn measure(&mut self, cx: &mut LayoutCx<'_>, available: Size) -> Size {
         let theme = cx.theme();
         let label = cx

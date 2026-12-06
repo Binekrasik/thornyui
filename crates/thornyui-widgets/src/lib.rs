@@ -56,18 +56,20 @@ pub mod window;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tree_tests;
+#[cfg(test)]
 mod window_tests;
 
 pub use event::{
-    Cursor, Event, Input, Key, KeyEvent, Modifiers, PointerButton, PointerKind, ScrollEvent,
-    ScrollSource, ScrollUnit, Stylus, StylusTool,
+    Cursor, Event, Input, Key, KeyCode, KeyEvent, Modifiers, PointerButton, PointerKind,
+    ScrollEvent, ScrollSource, ScrollUnit, Stylus, StylusTool, TouchEvent, TouchPhase,
 };
 pub use scroll::{ScrollAxes, ScrollPolicy, ScrollbarVisibility};
 pub use text_edit::CursorBlink;
 pub use thornyui;
 pub use ui::{
     Axis, ClipboardRequest, Element, EventCx, LayoutCx, MULTI_CLICK_DISTANCE, MULTI_CLICK_INTERVAL,
-    PaintCx, Size, Status, Ui, Unhandled, Widget, WidgetExt, WidgetId,
+    PaintCx, Size, StateView, Status, Ui, Unhandled, Widget, WidgetExt, WidgetId,
 };
 pub use window::{
     Decorations, Overflow, ResizeEdge, WindowKind, WindowRequest, WindowState, decorate,

@@ -7,6 +7,7 @@ license.workspace = true
 description = "Retained widgets, layout, input routing and window decorations for ThornyUI, independent of any window system"
 
 [dependencies]
+log = "0.4"
 thornyui = { path = "../thornyui" }
 unicode-segmentation = "1.12"
 

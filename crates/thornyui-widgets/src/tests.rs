@@ -24,7 +24,7 @@ struct Harness<S, M> {
     text: TextSystem,
 }
 
-impl<S, M> Harness<S, M> {
+impl<S, M: 'static> Harness<S, M> {
     fn new(state: S, view: fn(&S) -> Element<M>, update: fn(&mut S, M)) -> Self {
         let mut ui = Ui::new(Theme::new(ThemeOptions::default()));
         ui.resize(Size::new(400.0, 300.0), 1.0);
@@ -1110,6 +1110,7 @@ fn scrollbar_thumb_drag_scrolls_and_double_click_selects_word() {
             pressed: true,
             repeat: false,
             text: None,
+            code: None,
         }),
         &mut harness.text,
     );

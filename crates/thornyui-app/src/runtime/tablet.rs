@@ -124,7 +124,6 @@ const fn barrel_button(code: u32) -> PointerButton {
 
 const fn cursor_shape(cursor: Cursor) -> Shape {
     match cursor {
-        Cursor::Default => Shape::Default,
         Cursor::Text => Shape::Text,
         Cursor::Pointer => Shape::Pointer,
         Cursor::Resize(edge) => match edge {
@@ -137,6 +136,15 @@ const fn cursor_shape(cursor: Cursor) -> Shape {
             ResizeEdge::BottomLeft => Shape::SwResize,
             ResizeEdge::BottomRight => Shape::SeResize,
         },
+        Cursor::Move => Shape::Move,
+        Cursor::Grab => Shape::Grab,
+        Cursor::Grabbing => Shape::Grabbing,
+        Cursor::NotAllowed => Shape::NotAllowed,
+        Cursor::Crosshair => Shape::Crosshair,
+        Cursor::ColumnResize => Shape::ColResize,
+        Cursor::RowResize => Shape::RowResize,
+        Cursor::Progress => Shape::Progress,
+        _ => Shape::Default,
     }
 }
 

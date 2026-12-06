@@ -1379,6 +1379,7 @@ dependencies = [
 name = "thornyui-widgets"
 version = "0.1.0"
 dependencies = [
+ "log",
  "thornyui",
  "unicode-segmentation",
 ]

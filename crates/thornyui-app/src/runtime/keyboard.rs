@@ -1,5 +1,5 @@
 //! Turns xkbcommon key events into the crate's [`KeyEvent`].
-use crate::event::{Key, KeyEvent, Modifiers};
+use crate::event::{Key, KeyCode, KeyEvent, Modifiers};
 use smithay_client_toolkit::seat::keyboard::{self, Keysym};
 
 /// The key a keysym stands for, after the layout and Shift were applied.
@@ -19,10 +19,49 @@ pub(super) fn key(keysym: Keysym) -> Key {
         Keysym::End | Keysym::KP_End => Key::End,
         Keysym::Page_Up | Keysym::KP_Page_Up => Key::PageUp,
         Keysym::Page_Down | Keysym::KP_Page_Down => Key::PageDown,
-        _ => match keysym.key_char() {
-            Some(character) if !character.is_control() => Key::Character(character.to_string()),
-            _ => Key::Other,
+        Keysym::Insert | Keysym::KP_Insert => Key::Insert,
+        Keysym::Print => Key::PrintScreen,
+        Keysym::Scroll_Lock => Key::ScrollLock,
+        Keysym::Pause | Keysym::Break => Key::Pause,
+        Keysym::Caps_Lock => Key::CapsLock,
+        Keysym::Num_Lock => Key::NumLock,
+        Keysym::Menu => Key::ContextMenu,
+        Keysym::Shift_L | Keysym::Shift_R => Key::Shift,
+        Keysym::Control_L | Keysym::Control_R => Key::Control,
+        Keysym::Alt_L | Keysym::Alt_R | Keysym::ISO_Level3_Shift => Key::Alt,
+        Keysym::Super_L | Keysym::Super_R => Key::Super,
+        Keysym::XF86_AudioPlay | Keysym::XF86_AudioPause => Key::MediaPlayPause,
+        Keysym::XF86_AudioStop => Key::MediaStop,
+        Keysym::XF86_AudioNext => Key::MediaNext,
+        Keysym::XF86_AudioPrev => Key::MediaPrevious,
+        Keysym::XF86_AudioRaiseVolume => Key::VolumeUp,
+        Keysym::XF86_AudioLowerVolume => Key::VolumeDown,
+        Keysym::XF86_AudioMute => Key::VolumeMute,
+        Keysym::XF86_MonBrightnessUp => Key::BrightnessUp,
+        Keysym::XF86_MonBrightnessDown => Key::BrightnessDown,
+        Keysym::XF86_PowerOff => Key::Power,
+        Keysym::XF86_Sleep => Key::Sleep,
+        _ => match function_key(keysym) {
+            Some(number) => Key::F(number),
+            None => character(keysym),
         },
+    }
+}
+
+/// The number of a function key, F1 to F24.
+fn function_key(keysym: Keysym) -> Option<u8> {
+    let first = Keysym::F1.raw();
+    let offset = keysym.raw().checked_sub(first)?;
+    (offset < 24)
+        .then(|| u8::try_from(offset + 1).ok())
+        .flatten()
+}
+
+/// A key that types `keysym`'s character, or [`Key::Other`] for keys that type nothing.
+fn character(keysym: Keysym) -> Key {
+    match keysym.key_char() {
+        Some(character) if !character.is_control() => Key::Character(character.to_string()),
+        _ => Key::Other,
     }
 }
 
@@ -50,6 +89,7 @@ pub(super) fn key_event(
             utf8 => utf8.clone(),
         },
         modifiers,
+        code: Some(KeyCode(event.raw_code)),
     }
 }
 
@@ -75,8 +115,11 @@ mod tests {
         assert_eq!(key(Keysym::a), Key::Character("a".to_owned()));
         assert_eq!(key(Keysym::A), Key::Character("A".to_owned()));
         assert_eq!(key(Keysym::greater), Key::Character(">".to_owned()));
-        assert_eq!(key(Keysym::F1), Key::Other);
-        assert_eq!(key(Keysym::Shift_L), Key::Other);
+        assert_eq!(key(Keysym::F1), Key::F(1));
+        assert_eq!(key(Keysym::F12), Key::F(12));
+        assert_eq!(key(Keysym::Shift_L), Key::Shift);
+        assert_eq!(key(Keysym::XF86_AudioMute), Key::VolumeMute);
+        assert_eq!(key(Keysym::Hyper_L), Key::Other);
     }
 
     fn sctk_event(keysym: Keysym, utf8: Option<&str>) -> keyboard::KeyEvent {

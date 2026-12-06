@@ -13,6 +13,9 @@ use unicode_segmentation::UnicodeSegmentation;
 
 /// Maximum entries retained in the undo stack per text widget.
 const MAX_UNDO: usize = 128;
+/// Most bytes of removed and inserted text the undo and redo stacks of one widget keep together.
+/// Older steps are forgotten first, so pasting a huge text costs at most this much history.
+const MAX_UNDO_BYTES: usize = 4 << 20;
 /// Window during which consecutive single-character inserts coalesce into one undo step.
 const UNDO_COALESCE_WINDOW: Duration = Duration::from_millis(750);
 /// Default full blink cycle (matches GTK / GNOME 1200 ms).
@@ -144,10 +147,87 @@ enum EditKind {
     Delete,
 }
 
+/// One undoable step: at byte `start`, `removed` was replaced by `inserted`.
+///
+/// Steps store only the text they changed, so a long document costs no more per step than a
+/// short one.
 #[derive(Clone, Debug)]
-struct UndoEntry {
-    value: String,
+struct Delta {
+    start: usize,
+    removed: String,
+    inserted: String,
+    /// The selection before the step, restored by undo.
     selection: Selection,
+}
+
+impl Delta {
+    fn bytes(&self) -> usize {
+        self.removed.len() + self.inserted.len()
+    }
+
+    /// Whether `next`, an edit of the same kind right after this one, continues it: typing at
+    /// its end, or deleting backward or forward from where it left the caret.
+    fn continues(&self, kind: EditKind, range: &Range<usize>, inserted: &str) -> bool {
+        match kind {
+            EditKind::Insert => {
+                range.is_empty()
+                    && self.removed.is_empty()
+                    && range.start == self.start + self.inserted.len()
+                    && !inserted.is_empty()
+            }
+            EditKind::Delete => {
+                self.inserted.is_empty()
+                    && inserted.is_empty()
+                    && (range.end == self.start || range.start == self.start)
+            }
+            EditKind::Other => false,
+        }
+    }
+
+    /// Folds `next`, which [`Delta::continues`] this step, into it.
+    fn extend(&mut self, value: &str, range: Range<usize>, inserted: &str) {
+        if !inserted.is_empty() {
+            self.inserted.push_str(inserted);
+        } else if range.end == self.start {
+            // Backspace: the removed text grows at the front.
+            self.removed.insert_str(0, &value[range.clone()]);
+            self.start = range.start;
+        } else {
+            self.removed.push_str(&value[range]);
+        }
+    }
+}
+
+/// Undo and redo steps with their total size bounded.
+#[derive(Clone, Debug, Default)]
+struct History {
+    undo: std::collections::VecDeque<Delta>,
+    redo: Vec<Delta>,
+    bytes: usize,
+}
+
+impl History {
+    fn push_undo(&mut self, delta: Delta) {
+        self.bytes += delta.bytes();
+        self.undo.push_back(delta);
+        while self.undo.len() > MAX_UNDO || (self.bytes > MAX_UNDO_BYTES && self.undo.len() > 1) {
+            if let Some(old) = self.undo.pop_front() {
+                self.bytes -= old.bytes();
+            }
+        }
+    }
+
+    fn clear_redo(&mut self) {
+        for delta in self.redo.drain(..) {
+            self.bytes -= delta.bytes();
+        }
+    }
+
+    fn clear(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+        self.bytes = 0;
+    }
 }
 
 /// Retained selection, drag, preedit and undo/redo state for any text widget.
@@ -167,8 +247,7 @@ pub struct EditState {
     pub drag_anchor: Range<usize>,
     /// Horizontal scroll offset for single-line fields.
     pub scroll_x: f32,
-    undo: Vec<UndoEntry>,
-    redo: Vec<UndoEntry>,
+    history: History,
     last_edit_kind: EditKind,
     last_edit_at: Option<Instant>,
     caret_moved_at: Option<Instant>,
@@ -397,8 +476,7 @@ impl EditState {
         } else {
             EditKind::Other
         };
-        self.record_undo(value, sel, kind, now);
-        let (next, new_caret) = replace_range(value, range, inserted);
+        let (next, new_caret) = self.edit(value, sel, range, inserted, kind, now);
         self.selection = Selection::caret(new_caret, Affinity::After);
         self.preferred_x = None;
         self.preedit.clear();
@@ -406,53 +484,83 @@ impl EditState {
         next
     }
 
-    fn record_undo(&mut self, value: &str, selection: Selection, kind: EditKind, now: Instant) {
-        let coalesce = kind != EditKind::Other
-            && kind == self.last_edit_kind
-            && self
-                .last_edit_at
-                .is_some_and(|at| now.saturating_duration_since(at) <= UNDO_COALESCE_WINDOW)
-            && !self.undo.is_empty();
-        if !coalesce {
-            if self.undo.len() >= MAX_UNDO {
-                self.undo.remove(0);
+    /// Replaces `range` of `value` with `inserted`, recording the step for undo, and returns the
+    /// new value and the byte offset after the inserted text.
+    ///
+    /// Steps of the same `kind` close together in time and place merge into one undo step, so
+    /// undo takes back a typed word or a run of deletions at once.
+    fn edit(
+        &mut self,
+        value: &str,
+        selection: Selection,
+        range: Range<usize>,
+        inserted: &str,
+        kind: EditKind,
+        now: Instant,
+    ) -> (String, usize) {
+        let start = value.floor_char_boundary(range.start.min(value.len()));
+        let end = value
+            .floor_char_boundary(range.end.min(value.len()))
+            .max(start);
+        let range = start..end;
+        let recent = self
+            .last_edit_at
+            .is_some_and(|at| now.saturating_duration_since(at) <= UNDO_COALESCE_WINDOW);
+        let history = &mut self.history;
+        match history.undo.back_mut() {
+            Some(last)
+                if kind == self.last_edit_kind
+                    && recent
+                    && last.continues(kind, &range, inserted) =>
+            {
+                let before = last.bytes();
+                last.extend(value, range.clone(), inserted);
+                history.bytes += last.bytes() - before;
             }
-            self.undo.push(UndoEntry {
-                value: value.to_owned(),
+            _ => history.push_undo(Delta {
+                start,
+                removed: value[range.clone()].to_owned(),
+                inserted: inserted.to_owned(),
                 selection,
-            });
+            }),
         }
-        self.redo.clear();
+        history.clear_redo();
         self.last_edit_kind = kind;
         self.last_edit_at = Some(now);
+        replace_range(value, range, inserted)
     }
 
     fn apply_undo(&mut self, value: &str) -> Option<String> {
-        let entry = self.undo.pop()?;
-        let current_sel = self.selection.clamped(value);
-        self.redo.push(UndoEntry {
-            value: value.to_owned(),
-            selection: current_sel,
-        });
-        self.selection = entry.selection.clamped(&entry.value);
+        let delta = self.history.undo.pop_back()?;
+        let changed = delta.start..delta.start + delta.inserted.len();
+        if value.get(changed.clone()) != Some(delta.inserted.as_str()) {
+            // The application changed the text some other way; the history no longer fits it.
+            self.history.clear();
+            return None;
+        }
+        let (next, _) = replace_range(value, changed, &delta.removed);
+        self.selection = delta.selection.clamped(&next);
         self.preferred_x = None;
         self.last_edit_kind = EditKind::Other;
         self.last_edit_at = None;
-        Some(entry.value)
+        self.history.redo.push(delta);
+        Some(next)
     }
 
     fn apply_redo(&mut self, value: &str) -> Option<String> {
-        let entry = self.redo.pop()?;
-        let current_sel = self.selection.clamped(value);
-        self.undo.push(UndoEntry {
-            value: value.to_owned(),
-            selection: current_sel,
-        });
-        self.selection = entry.selection.clamped(&entry.value);
+        let delta = self.history.redo.pop()?;
+        let changed = delta.start..delta.start + delta.removed.len();
+        if value.get(changed.clone()) != Some(delta.removed.as_str()) {
+            self.history.clear();
+            return None;
+        }
+        let (next, caret) = replace_range(value, changed, &delta.inserted);
+        self.selection = Selection::caret(caret, Affinity::After);
         self.preferred_x = None;
         self.last_edit_kind = EditKind::Other;
         self.last_edit_at = None;
-        Some(entry.value)
+        self.history.undo.push_back(delta);
+        Some(next)
     }
 }
 
@@ -555,13 +663,13 @@ fn handle_shortcut(
     if key.key == Key::Enter && multiline && editable {
         return Some(EditAction::Submit);
     }
-    let Key::Character(ch) = &key.key else {
-        return None;
-    };
-    match ch.to_ascii_lowercase().as_str() {
-        "a" | "c" if key.repeat => Some(EditAction::Unchanged),
-        "x" if editable && key.repeat => Some(EditAction::Unchanged),
-        "a" => {
+    // Matched by position as well as by character, so Ctrl+C copies on Cyrillic or Greek
+    // layouts too.
+    let ch = key.shortcut()?;
+    match ch {
+        'a' | 'c' if key.repeat => Some(EditAction::Unchanged),
+        'x' if editable && key.repeat => Some(EditAction::Unchanged),
+        'a' => {
             state.selection = Selection {
                 anchor: 0,
                 head: value.len(),
@@ -570,7 +678,7 @@ fn handle_shortcut(
             state.preferred_x = None;
             Some(EditAction::Moved)
         }
-        "c" => {
+        'c' => {
             let range = sel.range();
             if range.is_empty() {
                 Some(EditAction::Moved)
@@ -578,14 +686,13 @@ fn handle_shortcut(
                 Some(EditAction::Copy(value[range].to_owned()))
             }
         }
-        "x" if editable => {
+        'x' if editable => {
             let range = sel.range();
             if range.is_empty() {
                 Some(EditAction::Moved)
             } else {
                 let copied = value[range.clone()].to_owned();
-                state.record_undo(value, sel, EditKind::Other, now);
-                let (next, caret) = replace_range(value, range, "");
+                let (next, caret) = state.edit(value, sel, range, "", EditKind::Other, now);
                 state.selection = Selection::caret(caret, Affinity::After);
                 state.preferred_x = None;
                 Some(EditAction::Cut {
@@ -594,18 +701,18 @@ fn handle_shortcut(
                 })
             }
         }
-        "v" if editable => Some(EditAction::Paste),
-        "z" if editable && key.modifiers.shift => Some(
+        'v' if editable => Some(EditAction::Paste),
+        'z' if editable && key.modifiers.shift => Some(
             state
                 .apply_redo(value)
                 .map_or(EditAction::Moved, EditAction::Edited),
         ),
-        "z" if editable => Some(
+        'z' if editable => Some(
             state
                 .apply_undo(value)
                 .map_or(EditAction::Moved, EditAction::Edited),
         ),
-        "y" if editable => Some(
+        'y' if editable => Some(
             state
                 .apply_redo(value)
                 .map_or(EditAction::Moved, EditAction::Edited),
@@ -701,8 +808,7 @@ fn delete_backward(
 ) -> EditAction {
     if !sel.is_empty() {
         let range = sel.range();
-        state.record_undo(value, sel, EditKind::Other, now);
-        let (next, caret) = replace_range(value, range, "");
+        let (next, caret) = state.edit(value, sel, range, "", EditKind::Other, now);
         state.selection = Selection::caret(caret, Affinity::After);
         state.preferred_x = None;
         return EditAction::Edited(next);
@@ -720,8 +826,7 @@ fn delete_backward(
     } else {
         EditKind::Delete
     };
-    state.record_undo(value, sel, kind, now);
-    let (next, caret) = replace_range(value, start..sel.head, "");
+    let (next, caret) = state.edit(value, sel, start..sel.head, "", kind, now);
     state.selection = Selection::caret(caret, Affinity::After);
     state.preferred_x = None;
     EditAction::Edited(next)
@@ -736,8 +841,7 @@ fn delete_forward(
 ) -> EditAction {
     if !sel.is_empty() {
         let range = sel.range();
-        state.record_undo(value, sel, EditKind::Other, now);
-        let (next, caret) = replace_range(value, range, "");
+        let (next, caret) = state.edit(value, sel, range, "", EditKind::Other, now);
         state.selection = Selection::caret(caret, Affinity::After);
         state.preferred_x = None;
         return EditAction::Edited(next);
@@ -755,8 +859,7 @@ fn delete_forward(
     } else {
         EditKind::Delete
     };
-    state.record_undo(value, sel, kind, now);
-    let (next, caret) = replace_range(value, sel.head..end, "");
+    let (next, caret) = state.edit(value, sel, sel.head..end, "", kind, now);
     state.selection = Selection::caret(caret, Affinity::After);
     state.preferred_x = None;
     EditAction::Edited(next)
@@ -950,6 +1053,63 @@ mod tests {
         ctrl_y.modifiers = ctrl;
         let redone = handle_key(&value, &mut state, &layout, &ctrl_y, true, false, 1, now);
         assert_eq!(redone, EditAction::Edited("hi".to_owned()));
+    }
+
+    #[test]
+    fn undo_steps_store_only_what_changed() {
+        let mut state = EditState::default();
+        let now = Instant::now();
+        let mut value = "x".repeat(100_000);
+        state.selection = Selection::caret(value.len(), Affinity::After);
+        state.initialized = true;
+        for (index, typed) in ["a", "b", "c"].into_iter().enumerate() {
+            let at = now + Duration::from_millis(u64::try_from(index).expect("small") * 100);
+            value = state.insert_text(&value, typed, at, true);
+        }
+        assert!(value.ends_with("abc"));
+        assert_eq!(
+            state.history.undo.len(),
+            1,
+            "typing coalesces into one step"
+        );
+        assert!(state.history.bytes < 16, "{} bytes", state.history.bytes);
+        let undone = state.apply_undo(&value).expect("a step to undo");
+        assert_eq!(undone.len(), 100_000);
+        let redone = state.apply_redo(&undone).expect("a step to redo");
+        assert_eq!(redone, value);
+        assert_eq!(
+            state.apply_undo("changed elsewhere"),
+            None,
+            "a stale history is dropped"
+        );
+        assert!(state.history.undo.is_empty());
+    }
+
+    #[test]
+    fn shortcuts_work_on_non_latin_layouts() {
+        let mut text = TextSystem::bundled_only();
+        let style = TextStyle::multiline(14.0, FontWeight::NORMAL);
+        let mut state = EditState::default();
+        let value = String::from("привет");
+        let layout = text.layout_text(&value, &style, None, 1.0);
+        // Ctrl with the key that types "ф" on a Russian layout, where "a" is on a US one.
+        let mut select_all = KeyEvent::press(Key::Character("ф".into()), Some("ф"));
+        select_all.modifiers.control = true;
+        select_all.code = Some(crate::event::KeyCode(30));
+        assert_eq!(
+            handle_key(
+                &value,
+                &mut state,
+                &layout,
+                &select_all,
+                true,
+                false,
+                1,
+                Instant::now()
+            ),
+            EditAction::Moved
+        );
+        assert_eq!(state.selection.range(), 0..value.len());
     }
 
     #[test]

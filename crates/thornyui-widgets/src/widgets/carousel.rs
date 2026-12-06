@@ -2,12 +2,12 @@ use super::{
     Align,
     scroll_view::{handle_scroll_widget_event, scrollbar_captures_pointer},
 };
+use crate::ui::StateView;
 use crate::{
     event::Event,
     scroll::{ScrollAxes, ScrollPolicy, ScrollState, ScrollbarVisibility},
     ui::{Axis, Element, EventCx, LayoutCx, PaintCx, Size, Status, Widget},
 };
-use std::any::Any;
 use thornyui::{Bounds, geometry::coordinate, theme::GAP};
 
 const DEFAULT_MIN_WIDTH: f32 = 160.0;
@@ -186,7 +186,7 @@ impl<M> Widget<M> for Carousel<M> {
         for item in &mut self.items {
             let measured = item.measure(cx, proposal);
             let stretches = self.align == Align::Stretch
-                || (item.flex(Axis::Vertical) > 0.0 && !item.widget().main_axis_only());
+                || (item.flex(Axis::Vertical) > 0.0 && !item.main_axis_only());
             let (h, offset_y) = if stretches {
                 (inner_h, 0.0)
             } else {
@@ -278,13 +278,13 @@ impl<M> Widget<M> for Carousel<M> {
         true
     }
 
-    fn is_flinging(&self, state: Option<&dyn Any>) -> bool {
+    fn is_flinging(&self, state: StateView<'_>) -> bool {
         state
-            .and_then(|s| s.downcast_ref::<ScrollState>())
+            .get::<ScrollState>()
             .is_some_and(ScrollState::is_flinging)
     }
 
-    fn captures_pointer_at(&self, bounds: Bounds, x: f32, y: f32, state: Option<&dyn Any>) -> bool {
+    fn captures_pointer_at(&self, bounds: Bounds, x: f32, y: f32, state: StateView<'_>) -> bool {
         scrollbar_captures_pointer(
             bounds,
             x,

@@ -54,7 +54,7 @@ impl<M> Widget<M> for DragArea<M> {
     }
 
     fn main_axis_only(&self) -> bool {
-        self.child[0].widget().main_axis_only()
+        self.child[0].main_axis_only()
     }
 
     fn interactive(&self) -> bool {

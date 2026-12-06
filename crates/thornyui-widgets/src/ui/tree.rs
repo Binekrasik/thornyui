@@ -1,0 +1,210 @@
+//! Walks over the tree of [`Node`]s: identity, hit testing, search and focus order.
+use super::{
+    WidgetId,
+    element::{Mapper, Node},
+    state::{StateView, States},
+};
+use std::{
+    collections::HashSet,
+    hash::{DefaultHasher, Hash, Hasher},
+};
+use thornyui::Bounds;
+
+/// What mounting a tree found.
+#[derive(Default)]
+pub(crate) struct Mounted {
+    /// Every identity in the tree.
+    pub(crate) seen: HashSet<WidgetId>,
+    /// The identities of focusable widgets that are not inert.
+    pub(crate) focusable: HashSet<WidgetId>,
+    /// How many elements shared an identity with an earlier one.
+    pub(crate) duplicates: usize,
+}
+
+/// Gives `node` and its descendants their identities: a hash of the parent's identity, the
+/// key or position among siblings, and the widget's kind.
+///
+/// Two siblings with the same key (or a hash collision) would share identity and with it their
+/// state. The second one gets an identity derived from its position as well, and the clash is
+/// counted so the caller can warn about it.
+pub(crate) fn mount(node: &mut Node, parent: u64, index: usize, inert: bool, out: &mut Mounted) {
+    let mut hasher = DefaultHasher::new();
+    parent.hash(&mut hasher);
+    match node.key {
+        Some(key) => (1_u8, key).hash(&mut hasher),
+        None => (0_u8, index).hash(&mut hasher),
+    }
+    node.widget.kind().hash(&mut hasher);
+    let mut id = hasher.finish();
+    if out.seen.contains(&WidgetId(id)) {
+        out.duplicates += 1;
+        let mut salt = 0_u64;
+        while out.seen.contains(&WidgetId(id)) {
+            let mut hasher = DefaultHasher::new();
+            (id, index, salt).hash(&mut hasher);
+            id = hasher.finish();
+            salt += 1;
+        }
+    }
+    node.id = WidgetId(id);
+    out.seen.insert(node.id);
+    if node.widget.focusable() && !inert {
+        out.focusable.insert(node.id);
+    }
+    let first_live = node.widget.inert_children();
+    for child_index in 0..node.widget.child_count() {
+        if let Some(child) = node.widget.child_mut(child_index) {
+            mount(
+                child,
+                id,
+                child_index,
+                inert || child_index < first_live,
+                out,
+            );
+        }
+    }
+}
+
+/// Clears every remembered measurement under `node`.
+pub(crate) fn forget_measurements(node: &mut Node) {
+    node.measured.clear();
+    for index in 0..node.widget.child_count() {
+        if let Some(child) = node.widget.child_mut(index) {
+            forget_measurements(child);
+        }
+    }
+}
+
+/// The live children of `node`, topmost first: inert children under a modal layer are left
+/// out.
+fn live_children_rev(node: &Node) -> impl Iterator<Item = &Node> {
+    let first_live = node.widget.inert_children();
+    (first_live..node.widget.child_count())
+        .rev()
+        .filter_map(|index| node.widget.child(index))
+}
+
+/// The interactive widget at `(x, y)`, topmost first.
+pub(crate) fn hit(node: &Node, x: f32, y: f32, states: &States) -> Option<WidgetId> {
+    if !node.bounds.contains(x, y) {
+        return None;
+    }
+    if node
+        .widget
+        .captures_pointer_at(node.bounds, x, y, StateView::new(states, node.id))
+    {
+        return Some(node.id);
+    }
+    live_children_rev(node)
+        .find_map(|child| hit(child, x, y, states))
+        .or_else(|| node.widget.interactive().then_some(node.id))
+}
+
+/// Pushes the identities of the elements at `(x, y)`, from `node` down to the topmost leaf.
+pub(crate) fn hit_path(node: &Node, x: f32, y: f32, path: &mut Vec<WidgetId>) -> bool {
+    if !node.bounds.contains(x, y) {
+        return false;
+    }
+    path.push(node.id);
+    for child in live_children_rev(node) {
+        if hit_path(child, x, y, path) {
+            break;
+        }
+    }
+    true
+}
+
+pub(crate) fn find(node: &Node, id: WidgetId) -> Option<&Node> {
+    if node.id == id {
+        return Some(node);
+    }
+    node.children().find_map(|child| find(child, id))
+}
+
+pub(crate) fn find_mut(node: &mut Node, id: WidgetId) -> Option<&mut Node> {
+    if node.id == id {
+        return Some(node);
+    }
+    let index = (0..node.widget.child_count()).find(|&index| {
+        node.widget
+            .child(index)
+            .is_some_and(|c| find(c, id).is_some())
+    })?;
+    find_mut(node.widget.child_mut(index)?, id)
+}
+
+/// The node at the end of `path`, which starts at `node`, and the message mappers of every
+/// node along the way, outermost first.
+pub(crate) fn follow_mut<'a>(
+    node: &'a mut Node,
+    path: &[WidgetId],
+    mappers: &mut Vec<Mapper>,
+) -> Option<&'a mut Node> {
+    let (&first, rest) = path.split_first()?;
+    if node.id != first {
+        return None;
+    }
+    if let Some(mapper) = &node.mapper {
+        mappers.push(mapper.clone());
+    }
+    let Some(&next) = rest.first() else {
+        return Some(node);
+    };
+    let index = (0..node.widget.child_count())
+        .find(|&index| node.widget.child(index).is_some_and(|c| c.id == next))?;
+    follow_mut(node.widget.child_mut(index)?, rest, mappers)
+}
+
+/// The node `id` and the clip its ancestors put it in.
+pub(crate) fn find_with_clip(node: &Node, id: WidgetId, clip: Bounds) -> Option<(&Node, Bounds)> {
+    if node.id == id {
+        return Some((node, clip));
+    }
+    let child_clip = if node.widget.clips_children() {
+        clip.intersect(node.bounds)
+    } else {
+        clip
+    };
+    node.children()
+        .find_map(|child| find_with_clip(child, id, child_clip))
+}
+
+/// Pushes the identities from `node` down to `id` onto `path`, both included. Returns whether
+/// `id` is in the subtree; `path` is left as it was if not.
+pub(crate) fn path_to(node: &Node, id: WidgetId, path: &mut Vec<WidgetId>) -> bool {
+    path.push(node.id);
+    if node.id == id || node.children().any(|child| path_to(child, id, path)) {
+        return true;
+    }
+    path.pop();
+    false
+}
+
+/// The Tab stops under `node` in tree order, skipping inert subtrees.
+pub(crate) fn focus_order(node: &Node, order: &mut Vec<WidgetId>) {
+    if node.widget.tab_stop() {
+        order.push(node.id);
+    }
+    let first_live = node.widget.inert_children();
+    for index in first_live..node.widget.child_count() {
+        if let Some(child) = node.widget.child(index) {
+            focus_order(child, order);
+        }
+    }
+}
+
+/// Calls `f` on `node` and every descendant in tree order.
+pub(crate) fn visit<'a>(node: &'a Node, f: &mut impl FnMut(&'a Node)) {
+    f(node);
+    for child in node.children() {
+        visit(child, f);
+    }
+}
+
+/// The first element named `name` under `node`.
+pub(crate) fn find_named<'a>(node: &'a Node, name: &str) -> Option<&'a Node> {
+    if node.name.as_deref() == Some(name) {
+        return Some(node);
+    }
+    node.children().find_map(|child| find_named(child, name))
+}

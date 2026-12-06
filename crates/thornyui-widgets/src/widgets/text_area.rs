@@ -1,3 +1,4 @@
+use crate::ui::StateView;
 use crate::{
     event::{Cursor, Event, PointerButton},
     scroll::{
@@ -8,7 +9,6 @@ use crate::{
     ui::{Axis, EventCx, LayoutCx, PaintCx, Size, Status, Widget},
     widgets::scroll_view::{capture_scrollbar_drag, request_frames},
 };
-use std::any::Any;
 use thornyui::{
     Affinity, Bounds, FontWeight, Quad, TextAlign, TextLayout, TextStyle, TextSystem, TextWrap,
     Theme,
@@ -61,7 +61,7 @@ pub fn text_area<M>(placeholder: impl Into<String>, value: impl Into<String>) ->
     }
 }
 
-impl<M> TextArea<M> {
+impl<M: 'static> TextArea<M> {
     /// Makes the input box editable; `on_input` turns each edited value into a message.
     #[must_use]
     pub fn on_input(mut self, on_input: impl Fn(String) -> M + 'static) -> Self {
@@ -218,7 +218,7 @@ struct TextAreaState {
     scroll: ScrollState,
 }
 
-impl<M: Clone> Widget<M> for TextArea<M> {
+impl<M: Clone + 'static> Widget<M> for TextArea<M> {
     fn measure(&mut self, cx: &mut LayoutCx<'_>, available: Size) -> Size {
         let width = if let Some(w) = self.width {
             w.min(available.width)
@@ -361,25 +361,25 @@ impl<M: Clone> Widget<M> for TextArea<M> {
         true
     }
 
-    fn is_flinging(&self, state: Option<&dyn Any>) -> bool {
+    fn is_flinging(&self, state: StateView<'_>) -> bool {
         state
-            .and_then(|s| s.downcast_ref::<TextAreaState>())
+            .get::<TextAreaState>()
             .is_some_and(|s| s.scroll.is_flinging())
     }
 
     fn next_wake(
         &self,
-        state: Option<&dyn Any>,
+        state: StateView<'_>,
         now: std::time::Instant,
         blink: crate::text_edit::CursorBlink,
     ) -> Option<std::time::Instant> {
         state
-            .and_then(|s| s.downcast_ref::<TextAreaState>())
+            .get::<TextAreaState>()
             .and_then(|s| s.edit.next_blink_at(now, blink))
     }
 }
 
-impl<M: Clone> TextArea<M> {
+impl<M: Clone + 'static> TextArea<M> {
     #[expect(
         clippy::too_many_arguments,
         reason = "internal helper painting text, selection, preedit and caret"

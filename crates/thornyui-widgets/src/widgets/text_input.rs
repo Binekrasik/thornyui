@@ -1,4 +1,5 @@
 use super::{TextAlign as LineAlign, draw_line};
+use crate::ui::StateView;
 use crate::{
     event::{Cursor, Event, PointerButton},
     scroll::selection_fill,
@@ -47,7 +48,7 @@ pub fn text_input<M>(placeholder: impl Into<String>, value: impl Into<String>) -
     }
 }
 
-impl<M> TextInput<M> {
+impl<M: 'static> TextInput<M> {
     /// Makes the field editable; `on_input` turns each edited value into a message.
     #[must_use]
     pub fn on_input(mut self, on_input: impl Fn(String) -> M + 'static) -> Self {
@@ -189,7 +190,7 @@ fn scroll_offset(current: f32, caret_x: f32, width: f32, total_width: f32) -> f3
     scroll.clamp(0.0, max_scroll)
 }
 
-impl<M: Clone> Widget<M> for TextInput<M> {
+impl<M: Clone + 'static> Widget<M> for TextInput<M> {
     fn measure(&mut self, cx: &mut LayoutCx<'_>, available: Size) -> Size {
         let width = if let Some(w) = self.width {
             w.min(available.width)
@@ -437,12 +438,12 @@ impl<M: Clone> Widget<M> for TextInput<M> {
 
     fn next_wake(
         &self,
-        state: Option<&dyn std::any::Any>,
+        state: StateView<'_>,
         now: std::time::Instant,
         blink: crate::text_edit::CursorBlink,
     ) -> Option<std::time::Instant> {
         state
-            .and_then(|s| s.downcast_ref::<EditState>())
+            .get::<EditState>()
             .and_then(|s| s.next_blink_at(now, blink))
     }
 
