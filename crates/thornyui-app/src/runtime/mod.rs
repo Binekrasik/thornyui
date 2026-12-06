@@ -30,8 +30,8 @@ use crate::{
     event::{Cursor, Input, Key, KeyEvent, Modifiers, PointerButton},
     scroll::{ScrollAxes, ScrollPolicy},
     settings::{
-        KeyboardInteractivity, Layer, LayerSettings, PopupEdge, PopupPlacement, PopupSettings,
-        ToplevelSettings, WindowId, WindowKind, WindowSettings,
+        KeyboardInteractivity, Layer, LayerSettings, PopupConstraints, PopupEdge, PopupPlacement,
+        PopupSettings, ToplevelSettings, WindowId, WindowKind, WindowSettings,
     },
     text_edit::CursorBlink,
     widgets::scroll_view,
@@ -580,7 +580,7 @@ impl<A: App> State<A> {
             );
             return None;
         };
-        let positioner = self.positioner(&settings.placement)?;
+        let positioner = positioner(&self.globals.xdg, &settings.placement)?;
         let parent_surface = match &parent.role {
             Role::Toplevel(window) => Some(window.xdg_surface()),
             Role::Popup(popup) => Some(popup.xdg_surface()),
@@ -610,65 +610,6 @@ impl<A: App> State<A> {
         }
         popup.wl_surface().commit();
         Some(Role::Popup(popup))
-    }
-
-    fn positioner(&self, placement: &PopupPlacement) -> Option<XdgPositioner> {
-        let positioner = match XdgPositioner::new(&self.globals.xdg) {
-            Ok(positioner) => positioner,
-            Err(error) => {
-                log::warn!("could not place a popup: {error}");
-                return None;
-            }
-        };
-        let (width, height) = logical_size(placement.size);
-        positioner.set_size(to_i32(width).max(1), to_i32(height).max(1));
-        let rect = placement.anchor_rect;
-        positioner.set_anchor_rect(
-            round(rect.x),
-            round(rect.y),
-            round(rect.width).max(1),
-            round(rect.height).max(1),
-        );
-        positioner.set_anchor(anchor(placement.anchor));
-        positioner.set_gravity(gravity(placement.gravity));
-        positioner.set_offset(round(placement.offset.0), round(placement.offset.1));
-        let constraints = placement.constraints;
-        let mut adjustment = xdg_positioner::ConstraintAdjustment::empty();
-        for (on, flag) in [
-            (
-                constraints.slide_x,
-                xdg_positioner::ConstraintAdjustment::SlideX,
-            ),
-            (
-                constraints.slide_y,
-                xdg_positioner::ConstraintAdjustment::SlideY,
-            ),
-            (
-                constraints.flip_x,
-                xdg_positioner::ConstraintAdjustment::FlipX,
-            ),
-            (
-                constraints.flip_y,
-                xdg_positioner::ConstraintAdjustment::FlipY,
-            ),
-            (
-                constraints.resize_x,
-                xdg_positioner::ConstraintAdjustment::ResizeX,
-            ),
-            (
-                constraints.resize_y,
-                xdg_positioner::ConstraintAdjustment::ResizeY,
-            ),
-        ] {
-            if on {
-                adjustment |= flag;
-            }
-        }
-        positioner.set_constraint_adjustment(adjustment);
-        if placement.reactive && positioner.version() >= 3 {
-            positioner.set_reactive();
-        }
-        Some(positioner)
     }
 
     fn open_layer(
@@ -1780,13 +1721,30 @@ fn layer_action(
     true
 }
 
+/// Moves `popup` to `placement`, with the same constraints a new popup would get.
 fn reposition(popup: &Popup, xdg: &XdgShell, placement: &PopupPlacement, token: u64) {
     if popup.xdg_popup().version() < 3 {
         log::warn!("the compositor cannot move popups");
         return;
     }
-    let Ok(positioner) = XdgPositioner::new(xdg) else {
+    let Some(positioner) = positioner(xdg, placement) else {
         return;
+    };
+    popup.reposition(
+        &positioner,
+        u32::try_from(token % u64::from(u32::MAX)).unwrap_or(0),
+    );
+}
+
+/// An `xdg_positioner` for `placement`: its size, anchor, gravity, offset, the adjustments the
+/// compositor may make when it does not fit, and whether it follows its parent.
+fn positioner(xdg: &XdgShell, placement: &PopupPlacement) -> Option<XdgPositioner> {
+    let positioner = match XdgPositioner::new(xdg) {
+        Ok(positioner) => positioner,
+        Err(error) => {
+            log::warn!("could not place a popup: {error}");
+            return None;
+        }
     };
     let (width, height) = logical_size(placement.size);
     positioner.set_size(to_i32(width).max(1), to_i32(height).max(1));
@@ -1800,11 +1758,26 @@ fn reposition(popup: &Popup, xdg: &XdgShell, placement: &PopupPlacement, token: 
     positioner.set_anchor(anchor(placement.anchor));
     positioner.set_gravity(gravity(placement.gravity));
     positioner.set_offset(round(placement.offset.0), round(placement.offset.1));
-    positioner.set_constraint_adjustment(xdg_positioner::ConstraintAdjustment::all());
-    popup.reposition(
-        &positioner,
-        u32::try_from(token % u64::from(u32::MAX)).unwrap_or(0),
-    );
+    positioner.set_constraint_adjustment(constraint_adjustment(placement.constraints));
+    if placement.reactive && positioner.version() >= 3 {
+        positioner.set_reactive();
+    }
+    Some(positioner)
+}
+
+fn constraint_adjustment(constraints: PopupConstraints) -> xdg_positioner::ConstraintAdjustment {
+    use xdg_positioner::ConstraintAdjustment as Adjust;
+    [
+        (constraints.slide_x, Adjust::SlideX),
+        (constraints.slide_y, Adjust::SlideY),
+        (constraints.flip_x, Adjust::FlipX),
+        (constraints.flip_y, Adjust::FlipY),
+        (constraints.resize_x, Adjust::ResizeX),
+        (constraints.resize_y, Adjust::ResizeY),
+    ]
+    .into_iter()
+    .filter(|&(on, _)| on)
+    .fold(Adjust::empty(), |all, (_, flag)| all | flag)
 }
 
 /// Sends the window's scale, and `source`, the physical size of the part of a larger buffer to
