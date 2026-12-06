@@ -149,32 +149,49 @@ const fn cursor_shape(cursor: Cursor) -> Shape {
 }
 
 impl<A: App> State<A> {
-    /// Asks for the seat's tablets once both the seat and the tablet manager are known.
-    pub(super) fn ensure_tablet_seat(&mut self) {
-        if self.seat.tablets.is_some() {
+    /// Asks for the tablets of `seat` once both the seat and the tablet manager are known.
+    pub(super) fn ensure_tablet_seat(&mut self, seat: usize) {
+        let Some(entry) = self.seats.get_mut(seat) else {
+            return;
+        };
+        if entry.tablets.is_some() {
             return;
         }
-        if let (Some(manager), Some(seat)) = (&self.globals.tablet, &self.seat.handle) {
-            self.seat.tablets = Some(manager.get_tablet_seat(seat, &self.qh, ()));
+        if let Some(manager) = &self.globals.tablet {
+            entry.tablets = Some(manager.get_tablet_seat(&entry.handle, &self.qh, ()));
         }
     }
 
-    /// Tells every window a tool is in range of that it left, and forgets the tools.
-    pub(super) fn release_tools(&mut self) {
-        let tools = std::mem::take(&mut self.seat.tools);
+    /// Tells every window a tool of `seat` is in range of that it left, and forgets the tools.
+    pub(super) fn release_tools(&mut self, seat: usize) {
+        let Some(entry) = self.seats.get_mut(seat) else {
+            return;
+        };
+        let tools = std::mem::take(&mut entry.tools);
+        let tablets = entry.tablets.take();
         for tool in tools {
             if let Some(id) = tool.focus {
                 self.input(id, Input::StylusLeft);
             }
             tool.release();
         }
-        if let Some(tablet_seat) = self.seat.tablets.take() {
+        if let Some(tablet_seat) = tablets {
             tablet_seat.destroy();
         }
     }
 
+    /// The seat `proxy` belongs to.
+    fn tool_seat(&self, proxy: &ZwpTabletToolV2) -> Option<usize> {
+        self.seats
+            .iter()
+            .position(|seat| seat.tools.iter().any(|tool| tool.proxy == *proxy))
+    }
+
     fn tool_mut(&mut self, proxy: &ZwpTabletToolV2) -> Option<&mut Tool> {
-        self.seat.tools.iter_mut().find(|tool| tool.proxy == *proxy)
+        self.seats
+            .iter_mut()
+            .flat_map(|seat| seat.tools.iter_mut())
+            .find(|tool| tool.proxy == *proxy)
     }
 
     /// Delivers what `proxy` reported since its last frame.
@@ -265,19 +282,27 @@ impl<A: App> Dispatch<ZwpTabletManagerV2, ()> for State<A> {
 impl<A: App> Dispatch<ZwpTabletSeatV2, ()> for State<A> {
     fn event(
         state: &mut Self,
-        _: &ZwpTabletSeatV2,
+        tablet_seat: &ZwpTabletSeatV2,
         event: zwp_tablet_seat_v2::Event,
         (): &(),
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
         if let zwp_tablet_seat_v2::Event::ToolAdded { id } = event {
+            let Some(seat) = state
+                .seats
+                .iter_mut()
+                .find(|seat| seat.tablets.as_ref() == Some(tablet_seat))
+            else {
+                id.destroy();
+                return;
+            };
             let shape = state
                 .globals
                 .cursor_shape
                 .as_ref()
                 .map(|manager| manager.get_tablet_tool_v2(&id, qh, GlobalData));
-            state.seat.tools.push(Tool {
+            seat.tools.push(Tool {
                 proxy: id,
                 shape,
                 focus: None,
@@ -329,10 +354,14 @@ impl<A: App> Dispatch<ZwpTabletToolV2, ()> for State<A> {
     ) {
         use zwp_tablet_tool_v2::Event;
         if let Event::Removed = event {
-            let Some(index) = state.seat.tools.iter().position(|t| t.proxy == *proxy) else {
+            let Some(seat) = state.tool_seat(proxy) else {
                 return;
             };
-            let tool = state.seat.tools.remove(index);
+            let tools = &mut state.seats[seat].tools;
+            let Some(index) = tools.iter().position(|t| t.proxy == *proxy) else {
+                return;
+            };
+            let tool = tools.remove(index);
             if let Some(id) = tool.focus {
                 state.input(id, Input::StylusLeft);
             }
@@ -353,8 +382,10 @@ impl<A: App> Dispatch<ZwpTabletToolV2, ()> for State<A> {
             state: WEnum::Value(ButtonState::Pressed),
             ..
         } = event
+            && let Some(seat) = state.tool_seat(proxy)
         {
-            state.seat.serial = Some(serial);
+            state.seats[seat].serial = Some(serial);
+            state.active_seat = Some(seat);
         }
         let Some(tool) = state.tool_mut(proxy) else {
             return;

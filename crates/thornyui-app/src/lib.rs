@@ -20,7 +20,7 @@
 //! impl App for Counter {
 //!     type Message = Message;
 //!
-//!     fn update(&mut self, message: Message, _cx: &mut AppContext) {
+//!     fn update(&mut self, message: Message, _cx: &mut AppContext<'_, Message>) {
 //!         match message {
 //!             Message::Increment => self.0 += 1,
 //!             Message::Decrement => self.0 -= 1,
@@ -79,12 +79,16 @@
 //! [`thornyui_widgets`], which works without a window. This crate re-exports them, so an
 //! application needs only `thornyui-app`.
 mod app;
+mod host;
+pub mod output;
 mod runtime;
 pub mod settings;
 pub mod window;
 
-pub use app::{App, AppContext, AppEvent};
-pub use runtime::{Error, run};
+pub use app::{App, AppContext, AppEvent, Cancellation, Dropped};
+pub use host::{AppHost, HostOptions, HostRequest, PROXY_CAPACITY, Proxy, SendError, TimerId};
+pub use output::{Output, OutputEvent, OutputId};
+pub use runtime::{Error, Fonts, Renderer, RunOptions, run, run_with};
 pub use settings::{
     Anchor, Icon, KeyboardInteractivity, Layer, LayerSettings, Margin, PopupConstraints, PopupEdge,
     PopupPlacement, PopupSettings, ToplevelSettings, WindowId, WindowKind, WindowSettings,

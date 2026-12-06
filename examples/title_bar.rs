@@ -55,7 +55,7 @@ enum Message {
 impl App for Gallery {
     type Message = Message;
 
-    fn update(&mut self, message: Message, cx: &mut AppContext) {
+    fn update(&mut self, message: Message, cx: &mut AppContext<'_, Message>) {
         match message {
             Message::Style(style) => self.style = style,
             Message::Query(query) => self.query = query,

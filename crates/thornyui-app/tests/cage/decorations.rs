@@ -27,7 +27,7 @@ pub(super) fn server_decorations(session: &mut Session) -> Result<(), String> {
         .iter()
         .find(|line| line.contains("drawing with"))
     {
-        step(adapter.trim_start_matches("log thornyui_app::runtime "));
+        step(adapter.trim_start_matches("log thornyui_app::runtime::gpu "));
     }
     let mut driver = Driver::connect(&session.socket(), &session.runtime_dir)?;
     let toplevel = driver.toplevel(APP_ID)?;
@@ -330,7 +330,7 @@ pub(super) fn client_decorations(session: &mut Session) -> Result<(), String> {
     driver.type_text("t")?;
     session.expect_line("app key 1 Character(\"t\")")?;
     session.expect_line(&format!(
-        "log thornyui_app::runtime window 1 title {RENAMED:?}"
+        "log thornyui_app::host window 1 title {RENAMED:?}"
     ))?;
     if driver.offers("xdg_toplevel_icon_manager_v1") {
         // Only the patched cage tells other clients about titles that change after mapping.

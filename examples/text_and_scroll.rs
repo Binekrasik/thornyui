@@ -361,7 +361,7 @@ impl Showcase {
 impl App for Showcase {
     type Message = Message;
 
-    fn update(&mut self, message: Message, cx: &mut AppContext) {
+    fn update(&mut self, message: Message, cx: &mut AppContext<'_, Message>) {
         match message {
             Message::Tab(tab) => self.tab = tab,
             Message::SingleChanged(value) => self.single_line = value,

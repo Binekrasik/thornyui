@@ -12,6 +12,7 @@ pollster = "1"
 thornyui = { path = "../thornyui" }
 thornyui-widgets = { path = "../thornyui-widgets" }
 raw-window-handle = "0.6"
+rustix = { version = "1", default-features = false, features = ["fs", "std"] }
 smithay-client-toolkit = { version = "0.20", default-features = false, features = ["calloop", "xkbcommon"] }
 wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }
 wayland-client = "0.31"

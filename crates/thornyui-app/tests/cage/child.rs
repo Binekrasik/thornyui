@@ -147,7 +147,7 @@ fn themed(fill: u32, accent: Option<u32>) -> Theme {
 }
 
 impl Demo {
-    fn main_key(&mut self, character: &str, cx: &mut AppContext) {
+    fn main_key(&mut self, character: &str, cx: &mut AppContext<'_, Message>) {
         match character {
             "c" => self.style = Style::Custom,
             "f" => self.style = Style::Frameless,
@@ -242,7 +242,7 @@ impl Demo {
         }
     }
 
-    fn report_probe(cx: &AppContext) {
+    fn report_probe(cx: &mut AppContext<'_, Message>) {
         for name in [
             "short-item",
             "row-0",
@@ -262,7 +262,7 @@ impl Demo {
         report("probe done");
     }
 
-    fn open_menu(&mut self, cx: &mut AppContext) {
+    fn open_menu(&mut self, cx: &mut AppContext<'_, Message>) {
         let Some(anchor) = cx.bounds(WindowId::MAIN, "menu") else {
             report("error the menu button has no bounds");
             return;
@@ -271,7 +271,7 @@ impl Demo {
         self.menu = Some(cx.open(PopupSettings::new(WindowId::MAIN, placement)));
     }
 
-    fn open_submenu(&mut self, cx: &mut AppContext) {
+    fn open_submenu(&mut self, cx: &mut AppContext<'_, Message>) {
         let Some(menu) = self.menu else {
             return;
         };
@@ -401,7 +401,7 @@ impl App for Demo {
     type Message = Message;
 
     #[expect(clippy::too_many_lines, reason = "one arm per message of a test app")]
-    fn update(&mut self, message: Message, cx: &mut AppContext) {
+    fn update(&mut self, message: Message, cx: &mut AppContext<'_, Message>) {
         match message {
             Message::Increment => {
                 self.count += 1;
@@ -623,6 +623,7 @@ impl App for Demo {
             AppEvent::Key(key) => return Some(Message::Key(window, key.key.clone())),
             AppEvent::Text(text) => format!("{window} unhandled text {text}"),
             AppEvent::Closed => return Some(Message::Closed(window)),
+            other => format!("{window} event {other:?}"),
         };
         Some(Message::Report(line))
     }

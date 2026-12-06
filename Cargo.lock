@@ -1357,6 +1357,7 @@ dependencies = [
  "png 0.18.1",
  "pollster",
  "raw-window-handle",
+ "rustix",
  "smithay-client-toolkit",
  "thornyui",
  "thornyui-widgets",

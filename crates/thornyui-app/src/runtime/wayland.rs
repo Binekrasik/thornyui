@@ -1,12 +1,18 @@
 //! The Wayland event handlers: smithay-client-toolkit's handler traits and the protocols it does
 //! not cover.
-use super::{IconManager, State, TextInput, keyboard, surface::Scale};
+use super::{
+    IconManager, State, keyboard,
+    seat::{Seat, TextInput},
+    surface::Scale,
+    transfer::TEXT_MIMES,
+};
 use crate::{
     app::App,
     event::{Input, PointerButton, ScrollSource, ScrollUnit},
     settings::WindowId,
 };
 use smithay_client_toolkit::{
+    activation::{ActivationHandler, RequestData},
     compositor::CompositorHandler,
     data_device_manager::{
         WritePipe,
@@ -14,10 +20,14 @@ use smithay_client_toolkit::{
         data_offer::{DataOfferHandler, DragOffer},
         data_source::DataSourceHandler,
     },
-    delegate_compositor, delegate_data_device, delegate_keyboard, delegate_layer, delegate_output,
-    delegate_pointer, delegate_registry, delegate_seat, delegate_shm, delegate_touch,
+    delegate_activation, delegate_compositor, delegate_data_device, delegate_keyboard,
+    delegate_layer, delegate_output, delegate_pointer, delegate_primary_selection,
+    delegate_registry, delegate_seat, delegate_session_lock, delegate_shm, delegate_touch,
     delegate_xdg_popup, delegate_xdg_shell, delegate_xdg_window,
     output::{OutputHandler, OutputState},
+    primary_selection::{
+        device::PrimarySelectionDeviceHandler, selection::PrimarySelectionSourceHandler,
+    },
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
     seat::{
@@ -25,6 +35,9 @@ use smithay_client_toolkit::{
         keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers},
         pointer::{AxisScroll, PointerEvent, PointerEventKind, PointerHandler, ThemeSpec},
         touch::TouchHandler,
+    },
+    session_lock::{
+        SessionLock, SessionLockHandler, SessionLockSurface, SessionLockSurfaceConfigure,
     },
     shell::{
         WaylandSurface,
@@ -36,7 +49,6 @@ use smithay_client_toolkit::{
     },
     shm::{Shm, ShmHandler},
 };
-use std::io::Write;
 use wayland_client::{
     Connection, Dispatch, QueueHandle,
     protocol::{
@@ -53,10 +65,18 @@ use wayland_client::{
     },
 };
 use wayland_protocols::{
+    ext::background_effect::v1::client::{
+        ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1,
+        ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1,
+    },
     wp::{
         fractional_scale::v1::client::{
             wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
             wp_fractional_scale_v1::{self, WpFractionalScaleV1},
+        },
+        primary_selection::zv1::client::{
+            zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1,
+            zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1,
         },
         text_input::zv3::client::{
             zwp_text_input_manager_v3::ZwpTextInputManagerV3,
@@ -92,6 +112,96 @@ const fn position((x, y): (f64, f64)) -> Input {
     Input::PointerMoved {
         x: x as f32,
         y: y as f32,
+    }
+}
+
+impl<A: App> State<A> {
+    fn seat_index(&self, seat: &WlSeat) -> Option<usize> {
+        self.seats.iter().position(|entry| entry.handle == *seat)
+    }
+
+    /// The index of `seat`, which is added with its data devices and tablets when it is new.
+    fn add_seat(&mut self, seat: WlSeat) -> usize {
+        if let Some(index) = self.seat_index(&seat) {
+            return index;
+        }
+        let mut entry = Seat::new(seat);
+        if let Some(manager) = &self.globals.data_device_manager {
+            entry.data_device = Some(manager.get_data_device(&self.qh, &entry.handle));
+        }
+        if let Some(manager) = &self.globals.primary_selection {
+            entry.primary_device = Some(manager.get_selection_device(&self.qh, &entry.handle));
+        }
+        self.seats.push(entry);
+        let index = self.seats.len() - 1;
+        self.ensure_tablet_seat(index);
+        log::debug!("seat {index} added");
+        index
+    }
+
+    fn keyboard_seat(&self, keyboard: &WlKeyboard) -> Option<usize> {
+        self.seats
+            .iter()
+            .position(|seat| seat.keyboard.as_ref() == Some(keyboard))
+    }
+
+    fn pointer_seat(&self, pointer: &WlPointer) -> Option<usize> {
+        self.seats.iter().position(|seat| {
+            seat.pointer
+                .as_ref()
+                .is_some_and(|ours| ours.pointer() == pointer)
+        })
+    }
+
+    fn touch_seat(&self, touch: &WlTouch) -> Option<usize> {
+        self.seats
+            .iter()
+            .position(|seat| seat.touch.as_ref() == Some(touch))
+    }
+
+    fn data_device_seat(&self, device: &WlDataDevice) -> Option<usize> {
+        self.seats.iter().position(|seat| {
+            seat.data_device
+                .as_ref()
+                .is_some_and(|ours| ours.inner() == device)
+        })
+    }
+
+    /// Records the serial of a press on `seat`, which becomes the seat that grabs and offers.
+    fn pressed_on(&mut self, seat: usize, serial: u32) {
+        if let Some(entry) = self.seats.get_mut(seat) {
+            entry.serial = Some(serial);
+            self.active_seat = Some(seat);
+        }
+    }
+
+    /// Tells `id` whether any seat's keyboard is on it.
+    fn refocus(&mut self, id: WindowId) {
+        let focused = self
+            .seats
+            .iter()
+            .any(|seat| seat.keyboard_focus == Some(id));
+        self.focus(id, focused);
+    }
+
+    /// The compositor closed `id`, a popup it dismissed or a layer surface it removed.
+    fn closed_by_compositor(&mut self, id: WindowId) {
+        self.host.closed(id);
+        self.apply_requests();
+    }
+
+    /// A key of `seat` went down, repeated or went up in the window it focuses, or in the menu
+    /// open over that window.
+    fn key(&mut self, seat: usize, event: &KeyEvent, pressed: bool, repeat: bool) {
+        let Some(entry) = self.seats.get(seat) else {
+            return;
+        };
+        let Some(focused) = entry.keyboard_focus else {
+            return;
+        };
+        let event = keyboard::key_event(event, pressed, repeat, entry.modifiers);
+        let id = self.key_target(focused);
+        self.input(id, Input::Key(event));
     }
 }
 
@@ -158,11 +268,17 @@ impl<A: App> OutputHandler for State<A> {
         &mut self.globals.outputs
     }
 
-    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlOutput) {}
+    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, output: WlOutput) {
+        self.output_updated(&output);
+    }
 
-    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlOutput) {}
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, output: WlOutput) {
+        self.output_updated(&output);
+    }
 
-    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlOutput) {}
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, output: WlOutput) {
+        self.output_gone(&output);
+    }
 }
 
 impl<A: App> WindowHandler for State<A> {
@@ -203,7 +319,7 @@ impl<A: App> PopupHandler for State<A> {
     fn done(&mut self, _: &Connection, _: &QueueHandle<Self>, popup: &Popup) {
         if let Some(id) = self.window_for(popup.wl_surface()) {
             log::debug!("window {id} dismissed by the compositor");
-            self.close(id);
+            self.closed_by_compositor(id);
         }
     }
 }
@@ -212,7 +328,7 @@ impl<A: App> LayerShellHandler for State<A> {
     fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
         if let Some(id) = self.window_for(layer.wl_surface()) {
             log::debug!("window {id} removed by the compositor");
-            self.close(id);
+            self.closed_by_compositor(id);
         }
     }
 
@@ -231,17 +347,45 @@ impl<A: App> LayerShellHandler for State<A> {
     }
 }
 
+impl<A: App> SessionLockHandler for State<A> {
+    fn locked(&mut self, _: &Connection, _: &QueueHandle<Self>, _: SessionLock) {
+        self.locked();
+    }
+
+    fn finished(&mut self, _: &Connection, _: &QueueHandle<Self>, _: SessionLock) {
+        self.lock_finished();
+    }
+
+    fn configure(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        surface: SessionLockSurface,
+        configure: SessionLockSurfaceConfigure,
+        _: u32,
+    ) {
+        if let Some(id) = self.window_for(surface.wl_surface()) {
+            let (width, height) = configure.new_size;
+            self.configure_lock(id, width, height);
+        }
+    }
+}
+
+impl<A: App> ActivationHandler for State<A> {
+    type RequestData = RequestData;
+
+    fn new_token(&mut self, token: String, data: &RequestData) {
+        self.activation_token(token, data.surface.as_ref());
+    }
+}
+
 impl<A: App> SeatHandler for State<A> {
     fn seat_state(&mut self) -> &mut SeatState {
         &mut self.globals.seats
     }
 
     fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, seat: WlSeat) {
-        if self.seat.handle.is_none() {
-            self.seat.handle = Some(seat);
-            self.ensure_data_device();
-            self.ensure_tablet_seat();
-        }
+        self.add_seat(seat);
     }
 
     fn new_capability(
@@ -252,42 +396,34 @@ impl<A: App> SeatHandler for State<A> {
         capability: Capability,
     ) {
         // Seats that existed when the runtime started never pass through `new_seat`.
-        if self.seat.handle.is_none() {
-            self.seat.handle = Some(seat.clone());
-            self.ensure_data_device();
-            self.ensure_tablet_seat();
-        }
-        if self.seat.handle.as_ref() != Some(&seat) {
+        let index = self.add_seat(seat.clone());
+        let Some(entry) = self.seats.get_mut(index) else {
             return;
-        }
+        };
         match capability {
-            Capability::Keyboard if self.seat.keyboard.is_none() => {
+            Capability::Keyboard if entry.keyboard.is_none() => {
                 let keyboard = self.globals.seats.get_keyboard_with_repeat(
                     qh,
                     &seat,
                     None,
                     self.loop_handle.clone(),
-                    Box::new(|state, _, event| state.key(&event, true, true)),
+                    Box::new(|state, keyboard, event| {
+                        if let Some(seat) = state.keyboard_seat(keyboard) {
+                            state.key(seat, &event, true, true);
+                        }
+                    }),
                 );
                 match keyboard {
-                    Ok(keyboard) => self.seat.keyboard = Some(keyboard),
+                    Ok(keyboard) => entry.keyboard = Some(keyboard),
                     Err(error) => log::warn!("could not use the keyboard: {error}"),
                 }
-                if self.seat.text_input.is_none()
+                if entry.text_input.is_none()
                     && let Some(manager) = &self.globals.text_input
                 {
-                    self.seat.text_input = Some(TextInput {
-                        proxy: manager.get_text_input(&seat, qh, ()),
-                        focus: None,
-                        enabled: false,
-                        multiline: false,
-                        area: None,
-                        preedit: None,
-                        commit: None,
-                    });
+                    entry.text_input = Some(TextInput::new(manager.get_text_input(&seat, qh, ())));
                 }
             }
-            Capability::Pointer if self.seat.pointer.is_none() => {
+            Capability::Pointer if entry.pointer.is_none() => {
                 let surface = self.globals.compositor.create_surface(qh);
                 let pointer = self.globals.seats.get_pointer_with_theme(
                     qh,
@@ -297,13 +433,13 @@ impl<A: App> SeatHandler for State<A> {
                     ThemeSpec::default(),
                 );
                 match pointer {
-                    Ok(pointer) => self.seat.pointer = Some(pointer),
+                    Ok(pointer) => entry.pointer = Some(pointer),
                     Err(error) => log::warn!("could not use the pointer: {error}"),
                 }
             }
-            Capability::Touch if self.seat.touch.is_none() => {
+            Capability::Touch if entry.touch.is_none() => {
                 match self.globals.seats.get_touch(qh, &seat) {
-                    Ok(touch) => self.seat.touch = Some(touch),
+                    Ok(touch) => entry.touch = Some(touch),
                     Err(error) => log::warn!("could not use touch: {error}"),
                 }
             }
@@ -318,34 +454,37 @@ impl<A: App> SeatHandler for State<A> {
         seat: WlSeat,
         capability: Capability,
     ) {
-        if self.seat.handle.as_ref() != Some(&seat) {
+        let Some(index) = self.seat_index(&seat) else {
             return;
-        }
+        };
+        let entry = &mut self.seats[index];
         match capability {
             Capability::Keyboard => {
-                if let Some(keyboard) = self.seat.keyboard.take() {
+                if let Some(keyboard) = entry.keyboard.take() {
                     keyboard.release();
                 }
-                if let Some(text_input) = self.seat.text_input.take() {
+                if let Some(text_input) = entry.text_input.take() {
                     text_input.proxy.destroy();
                 }
-                self.seat.keys_down.clear();
-                if let Some(id) = self.seat.keyboard_focus.take() {
-                    self.focus(id, false);
+                entry.keys_down.clear();
+                if let Some(id) = entry.keyboard_focus.take() {
+                    self.refocus(id);
                 }
             }
             Capability::Pointer => {
-                self.seat.pointer = None;
-                if let Some(id) = self.seat.pointer_focus.take() {
+                entry.pointer = None;
+                if let Some(id) = entry.pointer_focus.take() {
                     self.input(id, Input::PointerLeft);
                 }
             }
             Capability::Touch => {
-                if let Some(touch) = self.seat.touch.take() {
+                if let Some(touch) = entry.touch.take() {
                     touch.release();
                 }
-                let windows: Vec<WindowId> =
-                    self.seat.touch_focus.drain().map(|(_, id)| id).collect();
+                let mut windows: Vec<WindowId> =
+                    entry.touch_focus.drain().map(|(_, id)| id).collect();
+                windows.sort_unstable();
+                windows.dedup();
                 for id in windows {
                     self.input(id, Input::TouchCancel);
                 }
@@ -355,23 +494,23 @@ impl<A: App> SeatHandler for State<A> {
     }
 
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, seat: WlSeat) {
-        if self.seat.handle.as_ref() == Some(&seat) {
-            self.release_tools();
-            self.seat = super::Seat::default();
-        }
-    }
-}
-
-impl<A: App> State<A> {
-    /// A key went down, repeated or went up in the focused window, or in the menu open over
-    /// it.
-    fn key(&mut self, event: &KeyEvent, pressed: bool, repeat: bool) {
-        let Some(focused) = self.seat.keyboard_focus else {
+        let Some(index) = self.seat_index(&seat) else {
             return;
         };
-        let id = self.key_target(focused);
-        let event = keyboard::key_event(event, pressed, repeat, self.seat.modifiers);
-        self.input(id, Input::Key(event));
+        self.release_tools(index);
+        let entry = self.seats.remove(index);
+        self.active_seat = match self.active_seat {
+            Some(active) if active == index => None,
+            Some(active) if active > index => Some(active - 1),
+            other => other,
+        };
+        if let Some(id) = entry.keyboard_focus {
+            self.refocus(id);
+        }
+        if let Some(id) = entry.pointer_focus {
+            self.input(id, Input::PointerLeft);
+        }
+        log::debug!("seat {index} removed");
     }
 }
 
@@ -380,94 +519,115 @@ impl<A: App> KeyboardHandler for State<A> {
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &WlKeyboard,
+        keyboard: &WlKeyboard,
         surface: &WlSurface,
         _: u32,
         keys: &[u32],
         _: &[Keysym],
     ) {
-        let Some(id) = self.window_for(surface) else {
+        let (Some(seat), Some(id)) = (self.keyboard_seat(keyboard), self.window_for(surface))
+        else {
             return;
         };
-        self.seat.keys_down = keys.to_vec();
-        if let Some(previous) = self.seat.keyboard_focus.replace(id)
+        let entry = &mut self.seats[seat];
+        entry.keys_down = keys.to_vec();
+        let previous = entry.keyboard_focus.replace(id);
+        if let Some(previous) = previous
             && previous != id
         {
-            self.focus(previous, false);
+            self.refocus(previous);
         }
-        self.focus(id, true);
+        self.refocus(id);
     }
 
     fn leave(
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &WlKeyboard,
+        keyboard: &WlKeyboard,
         surface: &WlSurface,
         _: u32,
     ) {
-        let Some(id) = self.window_for(surface) else {
+        let (Some(seat), Some(id)) = (self.keyboard_seat(keyboard), self.window_for(surface))
+        else {
             return;
         };
-        if self.seat.keyboard_focus == Some(id) {
-            self.seat.keyboard_focus = None;
-            self.seat.keys_down.clear();
+        let entry = &mut self.seats[seat];
+        if entry.keyboard_focus == Some(id) {
+            entry.keyboard_focus = None;
+            entry.keys_down.clear();
         }
-        self.focus(id, false);
+        self.refocus(id);
     }
 
     fn press_key(
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &WlKeyboard,
+        keyboard: &WlKeyboard,
         serial: u32,
         event: KeyEvent,
     ) {
-        self.seat.serial = Some(serial);
-        let repeat = self.seat.keys_down.contains(&event.raw_code);
+        let Some(seat) = self.keyboard_seat(keyboard) else {
+            return;
+        };
+        self.pressed_on(seat, serial);
+        let entry = &mut self.seats[seat];
+        let repeat = entry.keys_down.contains(&event.raw_code);
         if !repeat {
-            self.seat.keys_down.push(event.raw_code);
+            entry.keys_down.push(event.raw_code);
         }
-        self.key(&event, true, repeat);
+        self.key(seat, &event, true, repeat);
     }
 
     fn repeat_key(
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &WlKeyboard,
+        keyboard: &WlKeyboard,
         _: u32,
         event: KeyEvent,
     ) {
-        self.key(&event, true, true);
+        if let Some(seat) = self.keyboard_seat(keyboard) {
+            self.key(seat, &event, true, true);
+        }
     }
 
     fn release_key(
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &WlKeyboard,
+        keyboard: &WlKeyboard,
         _: u32,
         event: KeyEvent,
     ) {
-        self.seat.keys_down.retain(|code| *code != event.raw_code);
-        self.key(&event, false, false);
+        let Some(seat) = self.keyboard_seat(keyboard) else {
+            return;
+        };
+        self.seats[seat]
+            .keys_down
+            .retain(|code| *code != event.raw_code);
+        self.key(seat, &event, false, false);
     }
 
     fn update_modifiers(
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &WlKeyboard,
+        keyboard: &WlKeyboard,
         _: u32,
         modifiers: Modifiers,
         _: RawModifiers,
         _: u32,
     ) {
-        self.seat.modifiers = keyboard::modifiers(modifiers);
-        if let Some(id) = self.seat.keyboard_focus {
-            self.input(id, Input::Modifiers(self.seat.modifiers));
+        let Some(seat) = self.keyboard_seat(keyboard) else {
+            return;
+        };
+        let entry = &mut self.seats[seat];
+        entry.modifiers = keyboard::modifiers(modifiers);
+        let modifiers = entry.modifiers;
+        if let Some(id) = entry.keyboard_focus {
+            self.input(id, Input::Modifiers(modifiers));
         }
     }
 }
@@ -477,32 +637,39 @@ impl<A: App> PointerHandler for State<A> {
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &WlPointer,
+        pointer: &WlPointer,
         events: &[PointerEvent],
     ) {
+        let Some(seat) = self.pointer_seat(pointer) else {
+            return;
+        };
         for event in events {
             let Some(id) = self.window_for(&event.surface) else {
                 continue;
             };
             match event.kind {
                 PointerEventKind::Enter { .. } => {
-                    self.seat.pointer_focus = Some(id);
-                    self.seat.cursor = None;
+                    if let Some(entry) = self.seats.get_mut(seat) {
+                        entry.pointer_focus = Some(id);
+                        entry.cursor = None;
+                    }
                     self.input(id, position(event.position));
                 }
                 PointerEventKind::Leave { .. } => {
-                    if self.seat.pointer_focus == Some(id) {
-                        self.seat.pointer_focus = None;
+                    if let Some(entry) = self.seats.get_mut(seat)
+                        && entry.pointer_focus == Some(id)
+                    {
+                        entry.pointer_focus = None;
                     }
                     self.input(id, Input::PointerLeft);
                 }
                 PointerEventKind::Motion { .. } => self.input(id, position(event.position)),
                 PointerEventKind::Press { button, serial, .. } => {
-                    self.seat.serial = Some(serial);
-                    self.press(id, pointer_button(button));
+                    self.pressed_on(seat, serial);
+                    self.press(seat, id, pointer_button(button));
                 }
                 PointerEventKind::Release { button, .. } => {
-                    self.release(id, pointer_button(button));
+                    self.release(seat, id, pointer_button(button));
                 }
                 PointerEventKind::Axis {
                     time,
@@ -583,21 +750,26 @@ impl<A: App> TouchHandler for State<A> {
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &WlTouch,
+        touch: &WlTouch,
         serial: u32,
         time: u32,
         surface: WlSurface,
         id: i32,
         position: (f64, f64),
     ) {
-        self.seat.serial = Some(serial);
+        let Some(seat) = self.touch_seat(touch) else {
+            return;
+        };
+        self.pressed_on(seat, serial);
         let Some(window_id) = self.window_for(&surface) else {
             return;
         };
         if self.dismiss_popups_outside(window_id) {
             return;
         }
-        self.seat.touch_focus.insert(id, window_id);
+        if let Some(entry) = self.seats.get_mut(seat) {
+            entry.touch_focus.insert(id, window_id);
+        }
         self.input(
             window_id,
             Input::TouchDown {
@@ -613,12 +785,16 @@ impl<A: App> TouchHandler for State<A> {
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &WlTouch,
+        touch: &WlTouch,
         _: u32,
         time: u32,
         id: i32,
     ) {
-        if let Some(window_id) = self.seat.touch_focus.remove(&id) {
+        let window = self
+            .touch_seat(touch)
+            .and_then(|seat| self.seats.get_mut(seat))
+            .and_then(|entry| entry.touch_focus.remove(&id));
+        if let Some(window_id) = window {
             self.input(window_id, Input::TouchUp { id, time_ms: time });
         }
     }
@@ -631,12 +807,16 @@ impl<A: App> TouchHandler for State<A> {
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &WlTouch,
+        touch: &WlTouch,
         time: u32,
         id: i32,
         position: (f64, f64),
     ) {
-        if let Some(&window_id) = self.seat.touch_focus.get(&id) {
+        let window = self
+            .touch_seat(touch)
+            .and_then(|seat| self.seats.get(seat))
+            .and_then(|entry| entry.touch_focus.get(&id).copied());
+        if let Some(window_id) = window {
             self.input(
                 window_id,
                 Input::TouchMotion {
@@ -662,14 +842,18 @@ impl<A: App> TouchHandler for State<A> {
 
     fn orientation(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlTouch, _: i32, _: f64) {}
 
-    fn cancel(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlTouch) {
-        let mut seen = Vec::new();
-        for (_, window_id) in self.seat.touch_focus.drain() {
-            if !seen.contains(&window_id) {
-                seen.push(window_id);
-            }
-        }
-        for window_id in seen {
+    fn cancel(&mut self, _: &Connection, _: &QueueHandle<Self>, touch: &WlTouch) {
+        let Some(seat) = self.touch_seat(touch) else {
+            return;
+        };
+        let mut windows: Vec<WindowId> = self.seats[seat]
+            .touch_focus
+            .drain()
+            .map(|(_, id)| id)
+            .collect();
+        windows.sort_unstable();
+        windows.dedup();
+        for window_id in windows {
             self.input(window_id, Input::TouchCancel);
         }
     }
@@ -680,20 +864,37 @@ impl<A: App> DataDeviceHandler for State<A> {
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &WlDataDevice,
+        device: &WlDataDevice,
         _: f64,
         _: f64,
-        _: &WlSurface,
+        surface: &WlSurface,
     ) {
+        let offer = self
+            .data_device_seat(device)
+            .and_then(|seat| self.seats.get(seat))
+            .and_then(|entry| entry.data_device.as_ref())
+            .and_then(|device| device.data().drag_offer());
+        if let (Some(id), Some(offer)) = (self.window_for(surface), offer) {
+            self.drag_entered(id, offer);
+        }
     }
 
-    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {}
+    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {
+        self.drag_left();
+    }
 
     fn motion(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice, _: f64, _: f64) {}
 
     fn selection(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {}
 
-    fn drop_performed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {}
+    fn drop_performed(&mut self, _: &Connection, _: &QueueHandle<Self>, device: &WlDataDevice) {
+        let offer = self
+            .data_device_seat(device)
+            .and_then(|seat| self.seats.get(seat))
+            .and_then(|entry| entry.data_device.as_ref())
+            .and_then(|device| device.data().drag_offer());
+        self.dropped(offer);
+    }
 }
 
 impl<A: App> DataOfferHandler for State<A> {
@@ -732,39 +933,30 @@ impl<A: App> DataSourceHandler for State<A> {
         _: &QueueHandle<Self>,
         source: &WlDataSource,
         mime: String,
-        mut fd: WritePipe,
+        pipe: WritePipe,
     ) {
-        let is_ours = self
-            .seat
-            .copy_source
-            .as_ref()
-            .is_some_and(|ours| ours.inner() == source);
-        let text_mime = matches!(
-            mime.as_str(),
-            "text/plain;charset=utf-8" | "UTF8_STRING" | "text/plain"
-        );
-        if is_ours
-            && text_mime
-            && let Some(bytes) = self
-                .seat
-                .clipboard_text
+        let ours = self.seats.iter().any(|seat| {
+            seat.copy_source
                 .as_ref()
-                .map(|s| s.as_bytes().to_vec())
+                .is_some_and(|ours| ours.inner() == source)
+        });
+        if ours
+            && TEXT_MIMES.contains(&mime.as_str())
+            && let Some(bytes) = self.transfers.clipboard.clone()
         {
-            std::thread::spawn(move || {
-                let _ = fd.write_all(&bytes);
-            });
+            self.send(pipe, bytes);
         }
     }
 
     fn cancelled(&mut self, _: &Connection, _: &QueueHandle<Self>, source: &WlDataSource) {
-        if self
-            .seat
-            .copy_source
-            .as_ref()
-            .is_some_and(|ours| ours.inner() == source)
-        {
-            self.seat.copy_source = None;
+        for seat in &mut self.seats {
+            if seat
+                .copy_source
+                .as_ref()
+                .is_some_and(|ours| ours.inner() == source)
+            {
+                seat.copy_source = None;
+            }
         }
     }
 
@@ -773,6 +965,56 @@ impl<A: App> DataSourceHandler for State<A> {
     fn dnd_finished(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource) {}
 
     fn action(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource, _: DndAction) {}
+}
+
+impl<A: App> PrimarySelectionDeviceHandler for State<A> {
+    fn selection(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &ZwpPrimarySelectionDeviceV1,
+    ) {
+    }
+}
+
+impl<A: App> PrimarySelectionSourceHandler for State<A> {
+    fn send_request(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        source: &ZwpPrimarySelectionSourceV1,
+        mime: String,
+        pipe: WritePipe,
+    ) {
+        let ours = self.seats.iter().any(|seat| {
+            seat.primary_source
+                .as_ref()
+                .is_some_and(|ours| ours.inner() == source)
+        });
+        if ours
+            && TEXT_MIMES.contains(&mime.as_str())
+            && let Some(bytes) = self.transfers.primary.clone()
+        {
+            self.send(pipe, bytes);
+        }
+    }
+
+    fn cancelled(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        source: &ZwpPrimarySelectionSourceV1,
+    ) {
+        for seat in &mut self.seats {
+            if seat
+                .primary_source
+                .as_ref()
+                .is_some_and(|ours| ours.inner() == source)
+            {
+                seat.primary_source = None;
+            }
+        }
+    }
 }
 
 impl<A: App> ShmHandler for State<A> {
@@ -797,6 +1039,9 @@ delegate_keyboard!(@<A: App> State<A>);
 delegate_pointer!(@<A: App> State<A>);
 delegate_touch!(@<A: App> State<A>);
 delegate_data_device!(@<A: App> State<A>);
+delegate_primary_selection!(@<A: App> State<A>);
+delegate_session_lock!(@<A: App> State<A>);
+delegate_activation!(@<A: App> State<A>);
 delegate_xdg_shell!(@<A: App> State<A>);
 delegate_xdg_window!(@<A: App> State<A>);
 delegate_xdg_popup!(@<A: App> State<A>);
@@ -920,46 +1165,61 @@ impl<A: App> Dispatch<ZwpTextInputManagerV3, ()> for State<A> {
 impl<A: App> Dispatch<ZwpTextInputV3, ()> for State<A> {
     fn event(
         state: &mut Self,
-        _: &ZwpTextInputV3,
+        proxy: &ZwpTextInputV3,
         event: zwp_text_input_v3::Event,
         (): &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        let Some(seat) = state.seats.iter().position(|seat| {
+            seat.text_input
+                .as_ref()
+                .is_some_and(|text_input| text_input.proxy == *proxy)
+        }) else {
+            return;
+        };
+        let window = match &event {
+            zwp_text_input_v3::Event::Enter { surface } => state.window_for(surface),
+            _ => None,
+        };
+        let Some(text_input) = state.seats[seat].text_input.as_mut() else {
+            return;
+        };
         match event {
-            zwp_text_input_v3::Event::Enter { surface } => {
-                let id = state.window_for(&surface);
-                if let Some(text_input) = &mut state.seat.text_input {
-                    text_input.focus = id;
-                    text_input.enabled = false;
-                    text_input.area = None;
-                }
-            }
+            zwp_text_input_v3::Event::Enter { .. } => text_input.entered(window),
             zwp_text_input_v3::Event::Leave { .. } => {
-                if let Some(text_input) = &mut state.seat.text_input {
-                    let focus = text_input.focus.take();
-                    if text_input.enabled {
-                        text_input.enabled = false;
-                        text_input.proxy.disable();
-                        text_input.proxy.commit();
-                    }
-                    if let Some(id) = focus {
-                        state.input(id, Input::Preedit(String::new()));
-                    }
+                if let Some(id) = text_input.left() {
+                    state.input(id, Input::Preedit(String::new()));
                 }
             }
-            zwp_text_input_v3::Event::PreeditString { text, .. } => {
-                if let Some(text_input) = &mut state.seat.text_input {
-                    text_input.preedit = text;
-                }
-            }
-            zwp_text_input_v3::Event::CommitString { text } => {
-                if let Some(text_input) = &mut state.seat.text_input {
-                    text_input.commit = text;
-                }
-            }
-            zwp_text_input_v3::Event::Done { .. } => state.text_input_done(),
+            zwp_text_input_v3::Event::PreeditString { text, .. } => text_input.preedit = text,
+            zwp_text_input_v3::Event::CommitString { text } => text_input.commit = text,
+            zwp_text_input_v3::Event::Done { .. } => state.text_input_done(seat),
             _ => {}
         }
+    }
+}
+
+impl<A: App> Dispatch<ExtBackgroundEffectManagerV1, ()> for State<A> {
+    fn event(
+        _: &mut Self,
+        _: &ExtBackgroundEffectManagerV1,
+        _: <ExtBackgroundEffectManagerV1 as wayland_client::Proxy>::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl<A: App> Dispatch<ExtBackgroundEffectSurfaceV1, ()> for State<A> {
+    fn event(
+        _: &mut Self,
+        _: &ExtBackgroundEffectSurfaceV1,
+        _: <ExtBackgroundEffectSurfaceV1 as wayland_client::Proxy>::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
     }
 }

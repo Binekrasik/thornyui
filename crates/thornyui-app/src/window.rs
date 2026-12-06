@@ -22,6 +22,7 @@
 pub use thornyui_widgets::window::*;
 
 use crate::settings::{Anchor, KeyboardInteractivity, Layer, Margin, PopupPlacement};
+use thornyui::Bounds;
 use thornyui_widgets::Size;
 
 /// A request to the window system about a window, sent with
@@ -30,7 +31,8 @@ use thornyui_widgets::Size;
 /// The compositor decides whether to honor each one. A kiosk compositor may refuse to move,
 /// minimize or restore a window, for example. Requests that do not apply to a window's kind,
 /// such as maximizing a popup, are ignored with a warning in the log.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq)]
 pub enum WindowAction {
     /// Starts moving the window with the pointer. Send it while a pointer button is held.
     Drag,
@@ -84,6 +86,16 @@ pub enum WindowAction {
     SetKeyboardInteractivity(KeyboardInteractivity),
     /// Moves a popup to a new placement relative to its parent.
     Reposition(PopupPlacement),
+    /// Asks the compositor to raise and focus the window, through `xdg-activation-v1`. The
+    /// compositor grants it when the request follows recent input on one of the application's
+    /// windows, and may only mark the window as wanting attention otherwise.
+    Activate,
+    /// Sets the parts of the window that take pointer and touch input, in logical coordinates,
+    /// or `None` for all of it. An empty list lets every click through.
+    SetInputRegion(Option<Vec<Bounds>>),
+    /// Turns the compositor's blur behind a transparent window on or off; see
+    /// [`LayerSettings::blur`](crate::LayerSettings::blur).
+    SetBlur(bool),
 }
 
 impl From<WindowRequest> for WindowAction {

@@ -19,7 +19,7 @@ fn expect_popup(
     size: (f64, f64),
 ) -> Result<(f64, f64), String> {
     let numbers = session.expect_numbers(&format!(
-        "log thornyui_app::runtime window {window} popup at "
+        "log thornyui_app::runtime::windows window {window} popup at "
     ))?;
     let [x, y, width, height] = numbers[..] else {
         return Err(format!("unreadable popup report {numbers:?}"));
@@ -165,7 +165,7 @@ pub(super) fn windows(session: &mut Session) -> Result<(), String> {
     driver.type_text("t")?;
     session.expect_line(&format!("app key {second} Character(\"t\")"))?;
     session.expect_line(&format!(
-        "log thornyui_app::runtime window {second} title \"Second renamed\""
+        "log thornyui_app::host window {second} title \"Second renamed\""
     ))?;
     if driver.offers("xdg_toplevel_icon_manager_v1") {
         driver.wait_title(SECOND_APP_ID, "Second renamed")?;

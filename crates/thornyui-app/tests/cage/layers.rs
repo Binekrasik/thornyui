@@ -42,7 +42,7 @@ fn run_from_panel(
     driver.click_at(launch.offset((panel.x, panel.y)).center())?;
     let menu = session.expect_open("Popup")?;
     let numbers = session.expect_numbers(&format!(
-        "log thornyui_app::runtime window {menu} popup at "
+        "log thornyui_app::runtime::windows window {menu} popup at "
     ))?;
     let [x, y, width, height] = numbers[..] else {
         return Err(format!("unreadable popup report {numbers:?}"));

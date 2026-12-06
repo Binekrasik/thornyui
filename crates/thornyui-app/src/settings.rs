@@ -6,8 +6,10 @@
 //! - [`ToplevelSettings`]: an ordinary window the compositor manages, with a title, an icon and
 //!   decorations. A toplevel with a [`parent`](ToplevelSettings::parent) is a dialog for it.
 //! - [`PopupSettings`]: a menu, tooltip or dropdown placed next to a rectangle in another window.
-//! - [`LayerSettings`]: a shell surface on the wlr layer shell, such as a panel, dock, wallpaper,
-//!   notification or lock screen, anchored to the edges of an output.
+//! - [`LayerSettings`]: a shell surface on the wlr layer shell, such as a panel, dock, wallpaper
+//!   or notification, anchored to the edges of an output.
+//! - [`LockSettings`]: a lock screen on one output. Opening the first one locks the session
+//!   through `ext-session-lock-v1`; closing the last one unlocks it.
 //!
 //! Every window gets its own [`WindowId`], widget tree, theme, size, scale and frames. The
 //! [`App`](crate::App) builds each window's content and details from its state and the id.
@@ -41,6 +43,7 @@ impl fmt::Display for WindowId {
 }
 
 /// How to open a window; see the [module documentation](self).
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq)]
 pub enum WindowSettings {
     /// An ordinary application window.
@@ -49,6 +52,8 @@ pub enum WindowSettings {
     Popup(PopupSettings),
     /// A layer shell surface.
     Layer(LayerSettings),
+    /// A lock screen surface.
+    Lock(LockSettings),
 }
 
 impl WindowSettings {
@@ -58,6 +63,7 @@ impl WindowSettings {
             Self::Toplevel(_) => WindowKind::Toplevel,
             Self::Popup(_) => WindowKind::Popup,
             Self::Layer(_) => WindowKind::Layer,
+            Self::Lock(_) => WindowKind::Lock,
         }
     }
 
@@ -66,7 +72,7 @@ impl WindowSettings {
     pub const fn owner(&self) -> Option<WindowId> {
         match self {
             Self::Popup(popup) => Some(popup.parent),
-            Self::Toplevel(_) | Self::Layer(_) => None,
+            Self::Toplevel(_) | Self::Layer(_) | Self::Lock(_) => None,
         }
     }
 }
@@ -92,6 +98,34 @@ impl From<PopupSettings> for WindowSettings {
 impl From<LayerSettings> for WindowSettings {
     fn from(settings: LayerSettings) -> Self {
         Self::Layer(settings)
+    }
+}
+
+impl From<LockSettings> for WindowSettings {
+    fn from(settings: LockSettings) -> Self {
+        Self::Lock(settings)
+    }
+}
+
+/// How a lock screen surface opens.
+///
+/// The first lock surface locks the session: the compositor hides every other window, sends
+/// all input to the lock surfaces and keeps the session locked even if the application dies,
+/// until it unlocks. Open one lock surface per output, usually from
+/// [`AppContext::outputs`](crate::AppContext::outputs); outputs without one show nothing.
+/// Closing the last lock surface unlocks the session. A compositor that refuses the lock, for
+/// example because another client holds one, closes the lock surfaces.
+#[non_exhaustive]
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LockSettings {
+    /// The name of the output to cover, such as `"eDP-1"`, or `None` for the first output.
+    pub output: Option<String>,
+}
+
+impl LockSettings {
+    /// A lock surface on the output named `output`, or the first output.
+    pub fn new(output: Option<String>) -> Self {
+        Self { output }
     }
 }
 
@@ -122,6 +156,9 @@ pub struct ToplevelSettings {
     /// Whether the window's background is transparent where the view paints nothing; see
     /// [`LayerSettings::transparent`].
     pub transparent: bool,
+    /// Whether the compositor blurs what is behind a transparent window; see
+    /// [`LayerSettings::blur`].
+    pub blur: bool,
 }
 
 impl Default for ToplevelSettings {
@@ -134,6 +171,7 @@ impl Default for ToplevelSettings {
             resizable: true,
             parent: None,
             transparent: false,
+            blur: false,
         }
     }
 }
@@ -404,6 +442,14 @@ pub struct LayerSettings {
     /// have rounded corners or float over the desktop. The view's widgets still paint their own
     /// fills. Off by default: the window clears to the theme's panel fill.
     pub transparent: bool,
+    /// Whether the compositor blurs what is behind the surface, for frosted panels and docks.
+    /// It needs `transparent` and the `ext-background-effect-v1` protocol; without it the
+    /// surface stays clear.
+    pub blur: bool,
+    /// The parts of the surface that take pointer and touch input, in logical coordinates, or
+    /// `None` for all of it. An empty list lets every click through to what is below, as a
+    /// notification bubble's shadow or an on-screen display should.
+    pub input_region: Option<Vec<Bounds>>,
 }
 
 impl Default for LayerSettings {
@@ -418,6 +464,8 @@ impl Default for LayerSettings {
             namespace: String::from("thornyui"),
             output: None,
             transparent: false,
+            blur: false,
+            input_region: None,
         }
     }
 }

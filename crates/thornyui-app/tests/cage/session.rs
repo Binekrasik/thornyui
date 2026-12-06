@@ -252,7 +252,7 @@ impl Session {
     pub(super) fn expect_open(&mut self, kind: &str) -> Result<u64, String> {
         let suffix = format!(" opening as {kind}");
         let line = self.expect(&format!("a {kind} opening"), |line| {
-            line.starts_with("log thornyui_app::runtime window ") && line.ends_with(&suffix)
+            line.starts_with("log thornyui_app::host window ") && line.ends_with(&suffix)
         })?;
         line.split_whitespace()
             .nth(3)

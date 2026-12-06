@@ -101,7 +101,7 @@ impl Windows {
 impl App for Windows {
     type Message = Message;
 
-    fn update(&mut self, message: Message, cx: &mut AppContext) {
+    fn update(&mut self, message: Message, cx: &mut AppContext<'_, Message>) {
         match message {
             Message::NewDocument => {
                 self.opened += 1;

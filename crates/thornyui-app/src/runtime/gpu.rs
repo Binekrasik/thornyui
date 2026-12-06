@@ -4,16 +4,33 @@
 //! which is the only unsafe code in the crate. The runtime keeps both alive for as long as wgpu
 //! uses them: the connection outlives the instance, and each window drops its [`Target`] before
 //! its `wl_surface`.
+//!
+//! Errors wgpu does not hand back at a call site, such as validation failures inside a frame,
+//! go to the log. When the device is lost, every window drops its surface and the next frame
+//! opens a new device; after [`MAX_RESETS`] losses, or when no device can be opened at all, the
+//! windows draw with the CPU instead.
+//!
+//! Colors always blend as sRGB values: a surface that only offers sRGB formats is drawn through
+//! a non-sRGB view of the same images where the adapter allows it, so blending looks the same
+//! on every target and in the CPU renderer.
 #![expect(
     unsafe_code,
     reason = "wgpu takes Wayland surfaces as raw display and surface pointers"
 )]
-use super::Error;
+use super::GpuError as Error;
 use raw_window_handle::{
     DisplayHandle, HandleError, HasDisplayHandle, RawDisplayHandle, RawWindowHandle,
     WaylandDisplayHandle, WaylandWindowHandle,
 };
-use std::{collections::HashMap, ffi::c_void, ptr::NonNull};
+use std::{
+    collections::HashMap,
+    ffi::c_void,
+    ptr::NonNull,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 use thornyui::{Renderer, Rgba, Scene, wgpu};
 use wayland_client::{Connection, Proxy, protocol::wl_surface::WlSurface};
 
@@ -48,10 +65,19 @@ struct Device {
     logical: wgpu::Device,
     queue: wgpu::Queue,
     adapter: wgpu::Adapter,
+    /// Set by wgpu's callback when the device is lost.
+    lost: Arc<AtomicBool>,
 }
+
+/// How many times the device may be lost before the windows draw with the CPU for good.
+const MAX_RESETS: u32 = 3;
 
 pub(super) struct Gpu {
     device: Option<Device>,
+    /// How many times the device was lost.
+    resets: u32,
+    /// Whether the GPU cannot draw, so the windows draw with the CPU.
+    unusable: bool,
     display: Option<RawDisplayHandle>,
     connection: Connection,
     instance: wgpu::Instance,
@@ -69,6 +95,8 @@ pub(super) enum Presented {
     Retry,
     /// The frame could not be drawn and trying again will not help.
     No,
+    /// The device is gone: drop every target and call [`Gpu::reset`].
+    Lost,
 }
 
 /// How much larger than the window a swapchain grows while the window is resized interactively,
@@ -85,6 +113,8 @@ pub(super) struct Target {
     /// The physical size each frame draws, at the top-left corner of the swapchain's images.
     content: (u32, u32),
     configured: bool,
+    /// The format frames are drawn in: the swapchain's own, or its non-sRGB view.
+    view_format: wgpu::TextureFormat,
 }
 
 impl Target {
@@ -115,6 +145,8 @@ impl Gpu {
         };
         Self {
             device: None,
+            resets: 0,
+            unusable: false,
             display: Display {
                 connection: connection.clone(),
             }
@@ -122,6 +154,28 @@ impl Gpu {
             connection: connection.clone(),
             instance: instance(connection, backends),
             gl_fallback: !chosen,
+        }
+    }
+
+    /// Whether the windows should draw with the CPU, because no device works or the device was
+    /// lost too often.
+    pub(super) const fn is_unusable(&self) -> bool {
+        self.unusable
+    }
+
+    /// Stops using the GPU: the windows draw with the CPU from now on.
+    pub(super) fn give_up(&mut self) {
+        self.unusable = true;
+        self.device = None;
+    }
+
+    /// Drops the lost device, after every target was dropped; the next target opens a new one.
+    pub(super) fn reset(&mut self) {
+        self.device = None;
+        self.resets += 1;
+        if self.resets >= MAX_RESETS {
+            log::error!("the graphics device was lost {MAX_RESETS} times; drawing with the CPU");
+            self.unusable = true;
         }
     }
 
@@ -161,16 +215,27 @@ impl Gpu {
             wgpu::PresentMode::Fifo
         };
         let alpha_mode = alpha_mode(&capabilities.alpha_modes, transparent);
+        let view_formats = device
+            .adapter
+            .get_downlevel_capabilities()
+            .flags
+            .contains(wgpu::DownlevelFlags::SURFACE_VIEW_FORMATS);
+        let view_format = if view_formats {
+            format.remove_srgb_suffix()
+        } else {
+            format
+        };
         let info = device.adapter.get_info();
         log::info!(
-            "drawing with {} ({:?}), {format:?}, {present_mode:?}, {alpha_mode:?}",
+            "drawing with {} ({:?}), {format:?} as {view_format:?}, {present_mode:?}, \
+             {alpha_mode:?}",
             info.name,
             info.backend
         );
         device
             .renderers
-            .entry(format)
-            .or_insert_with(|| Renderer::new(&device.logical, format));
+            .entry(view_format)
+            .or_insert_with(|| Renderer::new(&device.logical, view_format));
         let mut target = Target {
             surface: wgpu_surface,
             window,
@@ -182,11 +247,16 @@ impl Gpu {
                 present_mode,
                 desired_maximum_frame_latency: 2,
                 alpha_mode,
-                view_formats: Vec::new(),
+                view_formats: if view_format == format {
+                    Vec::new()
+                } else {
+                    vec![view_format]
+                },
                 color_space: wgpu::SurfaceColorSpace::Auto,
             },
             content: (width.max(1), height.max(1)),
             configured: false,
+            view_format,
         };
         self.resize(&mut target, (width, height), None);
         Ok(target)
@@ -252,14 +322,21 @@ impl Gpu {
             ..wgpu::DeviceDescriptor::default()
         }))
         .map_err(Error::Device)?;
-        device.set_device_lost_callback(|reason, message| {
+        let lost = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&lost);
+        device.set_device_lost_callback(move |reason, message| {
             log::error!("graphics device lost ({reason:?}): {message}");
+            flag.store(true, Ordering::Relaxed);
         });
+        device.on_uncaptured_error(Arc::new(|error| {
+            log::error!("the graphics device reported an error: {error}");
+        }));
         Ok(Device {
             renderers: HashMap::new(),
             logical: device,
             queue,
             adapter,
+            lost,
         })
     }
 
@@ -318,6 +395,9 @@ impl Gpu {
         let Some(device) = &self.device else {
             return Presented::No;
         };
+        if device.lost.load(Ordering::Relaxed) {
+            return Presented::Lost;
+        }
         let (frame, suboptimal) = match target.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame) => (frame, false),
             wgpu::CurrentSurfaceTexture::Suboptimal(frame) => (frame, true),
@@ -340,12 +420,13 @@ impl Gpu {
         let Some(device) = self.device.as_mut() else {
             return Presented::No;
         };
-        let Some(renderer) = device.renderers.get_mut(&target.config.format) else {
+        let Some(renderer) = device.renderers.get_mut(&target.view_format) else {
             return Presented::No;
         };
-        let view = frame
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
+        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(target.view_format),
+            ..wgpu::TextureViewDescriptor::default()
+        });
         renderer.render(
             &device.logical,
             &device.queue,
@@ -412,7 +493,7 @@ fn swapchain_size(
     Some((grown(width), grown(height)))
 }
 
-/// The format to draw windows in: 8-bit sRGB-encoded color, as the renderer blends.
+/// The format of a window's swapchain: 8-bit sRGB-encoded color, as the renderer blends.
 ///
 /// Surfaces may list float formats first, but wgpu presents `Rgba16Float` as linear extended
 /// sRGB, which would brighten every color on a color-managed compositor.

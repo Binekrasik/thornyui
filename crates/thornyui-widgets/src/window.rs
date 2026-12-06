@@ -36,6 +36,7 @@ pub const DRAG_THRESHOLD: f32 = 4.0;
 pub const RESIZE_BORDER: f32 = 4.0;
 
 /// The kind of surface a window is.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum WindowKind {
     /// An ordinary application window.
@@ -45,6 +46,8 @@ pub enum WindowKind {
     Popup,
     /// A shell surface anchored to the edges of an output, such as a panel or wallpaper.
     Layer,
+    /// A lock screen covering one output while the session is locked.
+    Lock,
 }
 
 /// What the application and its widgets know about their window.

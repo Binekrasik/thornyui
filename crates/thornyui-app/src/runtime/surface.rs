@@ -1,22 +1,27 @@
-//! One open window: its Wayland role object, wgpu surface, widget tree and frame state.
-use super::{gpu::Target, icon::IconBuffers};
+//! One open window's surface: its Wayland role object, the buffers it draws into and its frame
+//! state. Its widgets live in the [`AppHost`](crate::AppHost).
+use super::{gpu::Target, icon::IconBuffers, software::Buffers};
 use crate::{
-    Size, Ui,
-    event::Cursor,
-    settings::{Icon, LayerSettings, PopupPlacement, WindowId, WindowKind},
-    window::{Overflow, WindowState},
+    Size,
+    settings::{Icon, LayerSettings, PopupPlacement, WindowKind},
 };
-use smithay_client_toolkit::shell::{
-    WaylandSurface,
-    wlr_layer::LayerSurface,
-    xdg::{popup::Popup, window::Window as XdgWindow},
+use smithay_client_toolkit::{
+    session_lock::SessionLockSurface,
+    shell::{
+        WaylandSurface,
+        wlr_layer::LayerSurface,
+        xdg::{popup::Popup, window::Window as XdgWindow},
+    },
 };
 use std::{num::NonZeroU32, time::Instant};
 use thornyui::{Bounds, Rgba, Scene};
 use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_protocols::wp::{
-    fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1,
-    viewporter::client::wp_viewport::WpViewport,
+use wayland_protocols::{
+    ext::background_effect::v1::client::ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1,
+    wp::{
+        fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1,
+        viewporter::client::wp_viewport::WpViewport,
+    },
 };
 
 /// The Wayland object that gives a window its role. Dropping it destroys the surface.
@@ -24,6 +29,7 @@ pub(super) enum Role {
     Toplevel(XdgWindow),
     Popup(Popup),
     Layer(LayerSurface),
+    Lock(SessionLockSurface),
 }
 
 impl Role {
@@ -32,6 +38,7 @@ impl Role {
             Self::Toplevel(window) => window.wl_surface(),
             Self::Popup(popup) => popup.wl_surface(),
             Self::Layer(layer) => layer.wl_surface(),
+            Self::Lock(lock) => lock.wl_surface(),
         }
     }
 
@@ -40,6 +47,7 @@ impl Role {
             Self::Toplevel(_) => WindowKind::Toplevel,
             Self::Popup(_) => WindowKind::Popup,
             Self::Layer(_) => WindowKind::Layer,
+            Self::Lock(_) => WindowKind::Lock,
         }
     }
 }
@@ -53,10 +61,9 @@ pub(super) enum Shape {
     },
     Popup {
         placement: PopupPlacement,
-        grab: bool,
-        overflow: Overflow,
     },
     Layer(LayerSettings),
+    Lock,
 }
 
 /// Physical pixels per logical pixel, as the compositor last told the window.
@@ -119,18 +126,18 @@ impl Default for Frames {
     clippy::struct_excessive_bools,
     reason = "independent flags of one window's frame and decoration state"
 )]
-pub(super) struct Window<M> {
+pub(super) struct Window {
     /// The wgpu surface, dropped before the role object destroys the `wl_surface`.
     pub(super) target: Option<Target>,
+    /// The shared memory buffers the window draws into with the CPU.
+    pub(super) software: Option<Buffers>,
     pub(super) viewport: Option<WpViewport>,
     pub(super) fractional: Option<WpFractionalScaleV1>,
+    pub(super) background_effect: Option<ExtBackgroundEffectSurfaceV1>,
     pub(super) icon_buffers: Option<IconBuffers>,
     pub(super) role: Role,
     pub(super) shape: Shape,
-    pub(super) parent: Option<WindowId>,
-    pub(super) ui: Ui<M>,
     pub(super) frames: Frames,
-    pub(super) state: WindowState,
     /// The logical size the window asks for where the compositor lets it choose.
     pub(super) requested: Size,
     /// The size the last toplevel configure set, where the window has to take it. A toplevel
@@ -146,6 +153,10 @@ pub(super) struct Window<M> {
     pub(super) scale: Scale,
     pub(super) applied: Applied,
     pub(super) transparent: bool,
+    /// Whether the compositor should blur what is behind the window.
+    pub(super) blur: bool,
+    /// The parts of the window that take pointer input, or `None` for all of it.
+    pub(super) input_region: Option<Vec<Bounds>>,
     /// Whether the window last asked the compositor to draw its decorations.
     pub(super) compositor_decorated: bool,
     /// The icon last sent to the compositor.
@@ -160,24 +171,15 @@ pub(super) struct Window<M> {
     /// the frame callback, because compositors resizing a window wait for that frame before they
     /// send the next size.
     pub(super) respond: bool,
-    pub(super) cursor: Cursor,
     /// The last named bounds written to the automation log (emitted once animations settle).
     pub(super) logged_named: Vec<(String, Bounds)>,
     /// A popup's position relative to its parent, as last configured.
     pub(super) position: Option<(i32, i32)>,
 }
 
-impl<M> Window<M> {
+impl Window {
     pub(super) fn wl_surface(&self) -> &WlSurface {
         self.role.wl_surface()
-    }
-
-    pub(super) const fn kind(&self) -> WindowKind {
-        self.role.kind()
-    }
-
-    pub(super) const fn grabs(&self) -> bool {
-        matches!(self.shape, Shape::Popup { grab: true, .. })
     }
 
     /// The physical size of the next frame.
@@ -195,9 +197,13 @@ impl<M> Window<M> {
     }
 }
 
-impl<M> Drop for Window<M> {
+impl Drop for Window {
     fn drop(&mut self) {
         self.target = None;
+        self.software = None;
+        if let Some(effect) = self.background_effect.take() {
+            effect.destroy();
+        }
         if let Some(viewport) = self.viewport.take() {
             viewport.destroy();
         }

@@ -1,11 +1,24 @@
 //! Desktop preferences the runtime applies to every window's [`Ui`](thornyui_widgets::Ui).
-use std::{path::PathBuf, process::Command, time::Duration};
+//!
+//! Settings files are read at startup; `gsettings`, which starts a process and may wait on
+//! D-Bus, runs on a thread so a slow or hung session bus cannot delay the first frame.
+use smithay_client_toolkit::reexports::calloop;
+use std::{
+    io::Read,
+    path::PathBuf,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
 use thornyui_widgets::CursorBlink;
 
 /// Sentinel timeout (GTK/GNOME `G_MAXINT`) meaning blink indefinitely.
 const INFINITE_BLINK_TIMEOUT_SECS: u64 = i32::MAX as u64;
 
-/// The text cursor blink rate the desktop environment asks for.
+/// How long `gsettings` may take to answer before it is killed.
+const GSETTINGS_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The text cursor blink rate the desktop environment's settings files ask for, or `None` when
+/// none says.
 ///
 /// Checks in order:
 /// 1. `THORNYUI_CURSOR_BLINK_MS` (and optional `THORNYUI_CURSOR_BLINK_TIMEOUT_SECS`), where
@@ -13,28 +26,73 @@ const INFINITE_BLINK_TIMEOUT_SECS: u64 = i32::MAX as u64;
 /// 2. KDE's `kdeglobals` (`[KDE]` `CursorBlinkRate`) when running on KDE Plasma.
 /// 3. GTK 4 / GTK 3 `settings.ini` (`gtk-cursor-blink`, `gtk-cursor-blink-time`,
 ///    `gtk-cursor-blink-timeout`).
-/// 4. GNOME / dconf `gsettings` (`org.gnome.desktop.interface` `cursor-blink*`).
-/// 5. KDE `kdeglobals` fallback on non-KDE desktops.
-/// 6. [`CursorBlink::default`].
-pub(super) fn cursor_blink() -> CursorBlink {
+/// 4. KDE `kdeglobals` on other desktops.
+///
+/// Without an answer, [`spawn_gsettings_probe`] asks GNOME's settings.
+pub(super) fn cursor_blink_from_files() -> Option<CursorBlink> {
     if let Some(env_blink) = blink_from_env() {
-        return env_blink;
+        return Some(env_blink);
     }
     let is_kde = std::env::var("XDG_CURRENT_DESKTOP")
         .is_ok_and(|desktop| desktop.to_ascii_lowercase().contains("kde"));
     if is_kde && let Some(kde) = blink_from_kde() {
-        return kde;
+        return Some(kde);
     }
     if let Some(gtk) = blink_from_gtk_ini() {
-        return gtk;
+        return Some(gtk);
     }
-    if let Some(gnome) = blink_from_gsettings() {
-        return gnome;
+    blink_from_kde()
+}
+
+/// Asks GNOME / dconf (`org.gnome.desktop.interface` `cursor-blink*`) through `gsettings` on a
+/// thread and sends the answer, if any, to `sender`. Each `gsettings` call that takes longer
+/// than [`GSETTINGS_TIMEOUT`] is killed. Returns the thread to join, or `None` when it could not
+/// start.
+pub(super) fn spawn_gsettings_probe(
+    sender: calloop::channel::Sender<CursorBlink>,
+) -> Option<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("thornyui gsettings".to_owned())
+        .spawn(move || {
+            if let Some(blink) = blink_from_gsettings() {
+                // The event loop is gone when the application already quit.
+                let _ = sender.send(blink);
+            }
+        })
+        .map_err(|error| log::debug!("could not start the gsettings probe: {error}"))
+        .ok()
+}
+
+/// Runs `gsettings get org.gnome.desktop.interface key` and returns its output, or `None` when
+/// it fails or takes longer than [`GSETTINGS_TIMEOUT`].
+fn gsettings(key: &str) -> Option<String> {
+    let mut child = Command::new("gsettings")
+        .args(["get", "org.gnome.desktop.interface", key])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut output = String::new();
+                child.stdout.take()?.read_to_string(&mut output).ok()?;
+                return status.success().then(|| output.trim().to_owned());
+            }
+            Ok(None) if started.elapsed() < GSETTINGS_TIMEOUT => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                // Killing a child that already exited fails harmlessly.
+                let _ = child.kill();
+                let _ = child.wait();
+                log::debug!("gsettings did not answer for {key}");
+                return None;
+            }
+        }
     }
-    if !is_kde && let Some(kde) = blink_from_kde() {
-        return kde;
-    }
-    CursorBlink::default()
 }
 
 fn config_dir() -> Option<PathBuf> {
@@ -80,15 +138,7 @@ fn blink_from_gtk_ini() -> Option<CursorBlink> {
 }
 
 fn blink_from_gsettings() -> Option<CursorBlink> {
-    let read = |key: &str| -> Option<String> {
-        let out = Command::new("gsettings")
-            .args(["get", "org.gnome.desktop.interface", key])
-            .output()
-            .ok()?;
-        out.status
-            .success()
-            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
-    };
+    let read = gsettings;
     let enabled = read("cursor-blink")?;
     if enabled == "false" {
         return Some(CursorBlink::disabled());
