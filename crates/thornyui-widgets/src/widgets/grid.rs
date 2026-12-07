@@ -40,7 +40,11 @@ impl<M> Widget<M> for ZStack<M> {
         }
     }
 
-    fn paint(&self, _: &mut PaintCx<'_>) {}
+    fn paint(&self, cx: &mut PaintCx<'_>) {
+        for child in &self.children {
+            child.paint(cx);
+        }
+    }
 
     fn flex(&self, axis: Axis) -> f32 {
         self.children
@@ -146,7 +150,11 @@ impl<M> Widget<M> for Grid<M> {
         }
     }
 
-    fn paint(&self, _: &mut PaintCx<'_>) {}
+    fn paint(&self, cx: &mut PaintCx<'_>) {
+        for child in &self.children {
+            child.paint(cx);
+        }
+    }
 
     fn flex(&self, axis: Axis) -> f32 {
         if axis == Axis::Horizontal { 1.0 } else { 0.0 }

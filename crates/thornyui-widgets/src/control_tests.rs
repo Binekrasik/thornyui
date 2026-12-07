@@ -154,6 +154,25 @@ fn grids_fill_rows_of_equal_columns_and_zstacks_overlap() {
 }
 
 #[test]
+fn grids_and_zstacks_paint_their_children() {
+    let swatch = || -> Element<()> {
+        canvas(10.0, 10.0, |scene: &mut Scene, bounds, _| {
+            scene.fill(bounds, rgba(0xff00_00ff));
+        })
+        .into()
+    };
+    for root in [
+        Element::from(grid(2, [swatch(), swatch(), swatch()])),
+        Element::from(zstack([swatch(), swatch()])),
+    ] {
+        let (mut ui, mut text) = ui(root);
+        let mut scene = Scene::new(1.0);
+        ui.paint(&mut scene, &mut text);
+        assert!(scene.len() >= 2, "{} primitives", scene.len());
+    }
+}
+
+#[test]
 fn pictures_and_busy_indicators_draw() {
     let picture = Arc::new(Image::from_rgba(2, 2, vec![255; 16]).expect("a valid image"));
     let root: Element<()> = vstack![
