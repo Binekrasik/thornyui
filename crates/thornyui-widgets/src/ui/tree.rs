@@ -137,7 +137,7 @@ pub(crate) fn hit(node: &Node, x: f32, y: f32, states: &States) -> Option<Widget
     if !node.reach.contains(x, y) {
         return None;
     }
-    let inside = node.bounds.contains(x, y);
+    let inside = node.widget.hit_bounds(node.bounds).contains(x, y);
     if inside
         && node
             .widget
@@ -156,7 +156,7 @@ pub(crate) fn hit_path(node: &Node, x: f32, y: f32, path: &mut Vec<WidgetId>) ->
         return false;
     }
     path.push(node.id);
-    let mut found = node.bounds.contains(x, y);
+    let mut found = node.widget.hit_bounds(node.bounds).contains(x, y);
     for child in live_children_rev(node) {
         if hit_path(child, x, y, path) {
             found = true;

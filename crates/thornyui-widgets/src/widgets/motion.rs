@@ -726,6 +726,16 @@ impl<M: 'static> Widget<M> for Motion<M> {
         self.collapse
     }
 
+    fn hit_bounds(&self, bounds: Bounds) -> Bounds {
+        // The content shows where its offset, drag and animations put it, not in the slot.
+        let shown = self.child[0].bounds();
+        if self.collapse {
+            shown.intersect(bounds)
+        } else {
+            shown
+        }
+    }
+
     fn inert_children(&self) -> usize {
         usize::from(self.hidden)
     }
@@ -1030,6 +1040,43 @@ mod tests {
             "home, grown"
         );
         assert!(!rig.ui.is_animating());
+    }
+
+    #[test]
+    fn the_pointer_grabs_the_element_where_it_shows() {
+        let placed = || -> Element<Message> {
+            below(
+                0.0,
+                motion(
+                    container(text("Note"))
+                        .width(60.0)
+                        .height(30.0)
+                        .name("note"),
+                )
+                .offset(200.0, 100.0)
+                .draggable()
+                .on_drag(|update| Message::Drag(update.phase))
+                .into(),
+            )
+        };
+        let mut rig = Rig::new(placed(), 1.0);
+        let note = rig.bounds("note");
+        // Where layout put the note before its offset, nothing shows and nothing grabs.
+        rig.input(Input::PointerMoved {
+            x: note.x - 200.0 + 5.0,
+            y: note.y - 100.0 + 5.0,
+        });
+        assert_eq!(rig.ui.cursor(), crate::Cursor::Default);
+        rig.input(Input::PointerMoved {
+            x: note.x + 5.0,
+            y: note.y + 5.0,
+        });
+        assert_eq!(rig.ui.cursor(), crate::Cursor::Grab);
+        rig.input(Input::PointerButton {
+            button: PointerButton::Left,
+            pressed: true,
+        });
+        assert_eq!(rig.ui.take_messages(), [Message::Drag(DragPhase::Start)]);
     }
 
     fn rows(hidden: bool) -> Element<Message> {

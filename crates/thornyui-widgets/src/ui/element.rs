@@ -172,6 +172,13 @@ pub trait Widget<M> {
         false
     }
 
+    /// Where the widget takes the pointer, given `bounds`, where layout put it. Widgets that
+    /// draw somewhere else, such as a [`Motion`](crate::widgets::Motion) moving its content,
+    /// return where they show; the area must lie within the widget's children or `bounds`.
+    fn hit_bounds(&self, bounds: Bounds) -> Bounds {
+        bounds
+    }
+
     /// Next scheduled repaint instant for low-frequency timers such as text cursor blinking.
     fn next_wake(&self, state: StateView<'_>, now: Instant, blink: CursorBlink) -> Option<Instant> {
         let _ = (state, now, blink);
@@ -214,6 +221,7 @@ pub(crate) trait AnyWidget {
     fn inert_children(&self) -> usize;
     fn is_flinging(&self, state: StateView<'_>) -> bool;
     fn captures_pointer_at(&self, bounds: Bounds, x: f32, y: f32, state: StateView<'_>) -> bool;
+    fn hit_bounds(&self, bounds: Bounds) -> Bounds;
     fn next_wake(&self, state: StateView<'_>, now: Instant, blink: CursorBlink) -> Option<Instant>;
     fn cursor(&self) -> Cursor;
     fn kind(&self) -> &'static str;
@@ -319,6 +327,10 @@ impl<W: Widget<M>, M: 'static> AnyWidget for Typed<W, M> {
 
     fn captures_pointer_at(&self, bounds: Bounds, x: f32, y: f32, state: StateView<'_>) -> bool {
         self.widget.captures_pointer_at(bounds, x, y, state)
+    }
+
+    fn hit_bounds(&self, bounds: Bounds) -> Bounds {
+        self.widget.hit_bounds(bounds)
     }
 
     fn next_wake(&self, state: StateView<'_>, now: Instant, blink: CursorBlink) -> Option<Instant> {
