@@ -168,6 +168,14 @@ impl<M: 'static> AppContext<'_, M> {
             .insert(window);
     }
 
+    /// Skips rebuilding any window's view after this update, when the message changed nothing a
+    /// view shows.
+    ///
+    /// Calling [`AppContext::rebuild`] in the same update still rebuilds the named window.
+    pub fn skip_rebuild(&mut self) {
+        self.rebuild.get_or_insert_with(BTreeSet::new);
+    }
+
     /// Moves keyboard focus in `window` to the element named `name`, as if Tab had reached it,
     /// once this update's views are built. Scroll containers around it scroll it into view.
     pub fn focus(&mut self, window: WindowId, name: impl Into<String>) {

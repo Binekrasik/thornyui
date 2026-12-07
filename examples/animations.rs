@@ -616,16 +616,17 @@ impl App for Tour {
             Message::Tick => {
                 if self.gallery.autoplay && self.page == Page::Curves {
                     self.gallery.at_end = !self.gallery.at_end;
-                }
-                if self.note.auto_resize && self.page == Page::Drag {
+                } else if self.note.auto_resize && self.page == Page::Drag {
                     self.note.wide = !self.note.wide;
+                } else {
+                    cx.skip_rebuild();
                 }
             }
             Message::Play => self.gallery.at_end = !self.gallery.at_end,
             Message::Autoplay(on) => self.gallery.autoplay = on,
             Message::Drag(update) => match update.phase {
                 DragPhase::Start => self.note.lifted = true,
-                DragPhase::Move => {}
+                DragPhase::Move => cx.skip_rebuild(),
                 DragPhase::End => {
                     self.note.lifted = false;
                     if self.note.drop == Drop::StayPut {

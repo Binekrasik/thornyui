@@ -742,11 +742,29 @@ impl<M: 'static> Ui<M> {
         text: &mut TextSystem,
     ) -> Option<Unhandled> {
         self.last_now = now;
-        self.layout(text);
+        if self.needs_layout || !self.relayout.is_empty() || !self.defers_arrange(&input) {
+            self.layout(text);
+        }
         let unhandled = self.route_input(input, now, text);
         self.apply_focus_requests(now, text);
         self.scheduled_wake = self.next_blink_at(now);
         unhandled
+    }
+
+    /// Whether `input` is a continuous drag or latched scroll step whose target is already known,
+    /// so pending `request_arrange` updates can wait for the next frame instead of re-arranging
+    /// the subtree on every motion event.
+    fn defers_arrange(&self, input: &Input) -> bool {
+        match input {
+            Input::PointerMoved { .. } => {
+                self.interaction.pressed.is_some() && self.press_kind == PointerKind::Mouse
+            }
+            Input::TouchMotion { .. } | Input::StylusMoved { .. } => {
+                self.gesture.is_some() || self.interaction.pressed.is_some()
+            }
+            Input::Scroll { .. } => self.scroll_latch.is_some(),
+            _ => false,
+        }
     }
 
     fn route_input(

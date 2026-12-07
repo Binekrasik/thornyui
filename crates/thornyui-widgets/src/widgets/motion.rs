@@ -1136,4 +1136,72 @@ mod tests {
         assert_eq!(calm.painted_opacity("hello"), 1.0);
         assert!(!calm.ui.is_animating());
     }
+
+    #[test]
+    fn drag_motion_defers_arrange_until_layout() {
+        use std::{cell::Cell, rc::Rc};
+
+        struct Probe {
+            arranges: Rc<Cell<u32>>,
+        }
+
+        impl Widget<Message> for Probe {
+            fn measure(&mut self, _: &mut LayoutCx<'_>, _: Size) -> Size {
+                Size::new(60.0, 30.0)
+            }
+
+            fn arrange(&mut self, _: &mut LayoutCx<'_>, _: Bounds) {
+                self.arranges.set(self.arranges.get() + 1);
+            }
+
+            fn paint(&self, _: &mut PaintCx<'_>) {}
+        }
+
+        let arranges = Rc::new(Cell::new(0));
+        let root = below(
+            0.0,
+            motion(
+                Element::new(Probe {
+                    arranges: Rc::clone(&arranges),
+                })
+                .name("card"),
+            )
+            .draggable()
+            .into(),
+        );
+        let mut rig = Rig::new(root, 1.0);
+        let start = rig.bounds("card");
+        rig.input(Input::PointerMoved {
+            x: start.x + 10.0,
+            y: start.y + 10.0,
+        });
+        rig.input(Input::PointerButton {
+            button: PointerButton::Left,
+            pressed: true,
+        });
+        rig.ui.layout(&mut rig.text);
+        let before = arranges.get();
+
+        // Several PointerMoved events during a drag queue arrange without running it each time.
+        for step in 1_u16..=10 {
+            rig.ui.input_at(
+                Input::PointerMoved {
+                    x: start.x + 10.0 + f32::from(step) * 5.0,
+                    y: start.y + 10.0,
+                },
+                rig.now,
+                &mut rig.text,
+            );
+        }
+        assert_eq!(
+            arranges.get(),
+            before,
+            "drag motion should wait for the frame's layout pass"
+        );
+
+        // One layout applies the latest drag offset.
+        rig.ui.layout(&mut rig.text);
+        assert_eq!(arranges.get(), before + 1);
+        assert!((rig.bounds("card").x - (start.x + 50.0)).abs() < 0.01);
+    }
 }

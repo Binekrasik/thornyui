@@ -7,6 +7,9 @@ edition = "2024"
 rust-version = "1.99"
 license = "MIT"
 
+[profile.dev.package."*"]
+opt-level = 3
+
 [workspace.lints.rust]
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"

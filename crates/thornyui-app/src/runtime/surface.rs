@@ -13,7 +13,19 @@ use smithay_client_toolkit::{
         xdg::{popup::Popup, window::Window as XdgWindow},
     },
 };
-use std::{num::NonZeroU32, time::Instant};
+use std::{
+    num::NonZeroU32,
+    time::{Duration, Instant},
+};
+
+/// How long an outstanding frame callback may go unanswered before animations advance on their
+/// own (for hidden or minimized windows whose compositor stops sending callbacks).
+const STALLED_FRAME: Duration = Duration::from_millis(50);
+
+/// Minimum spacing between input-driven `Mailbox` buffer replacements while a frame callback is
+/// already pending. Keeps cursor-tracking latency within a few milliseconds without rendering at
+/// mouse-polling rates.
+pub(super) const MAILBOX_REFRESH_INTERVAL: Duration = Duration::from_millis(4);
 use thornyui::{Bounds, Rgba, Scene};
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_protocols::{
@@ -165,6 +177,10 @@ pub(super) struct Window {
     pub(super) frame_pending: bool,
     /// When the current frame callback was requested, for stalled-callback animation fallback.
     pub(super) frame_requested_at: Option<Instant>,
+    /// When the window last presented a frame, for throttling `Mailbox` input refreshes.
+    pub(super) last_present: Option<Instant>,
+    /// Whether pointer, touch, stylus or scroll input arrived since the last draw.
+    pub(super) input_dirty: bool,
     /// Whether the window should draw a frame as soon as it may.
     pub(super) dirty: bool,
     /// Whether the next frame answers a configure or a new scale. It draws without waiting for
@@ -180,6 +196,58 @@ pub(super) struct Window {
 impl Window {
     pub(super) fn wl_surface(&self) -> &WlSurface {
         self.role.wl_surface()
+    }
+
+    /// Whether the outstanding frame callback has gone unanswered long enough to assume the
+    /// compositor is withholding callbacks (for example while the window is hidden).
+    pub(super) fn stalled(&self, now: Instant) -> bool {
+        self.frame_requested_at
+            .is_some_and(|at| now.saturating_duration_since(at) >= STALLED_FRAME)
+    }
+
+    /// Whether a `Mailbox` swapchain may replace its pending buffer now with fresher input.
+    pub(super) fn mailbox_refresh_ready(&self, now: Instant) -> bool {
+        self.frame_pending
+            && self.input_dirty
+            && !self.stalled(now)
+            && self.target.as_ref().is_some_and(Target::is_mailbox)
+            && self
+                .last_present
+                .is_none_or(|at| now.saturating_duration_since(at) >= MAILBOX_REFRESH_INTERVAL)
+    }
+
+    /// How long to wait before the next `Mailbox` input refresh may run, if one is due.
+    pub(super) fn mailbox_refresh_wait(&self, now: Instant) -> Option<Duration> {
+        if !self.frame_pending
+            || !self.input_dirty
+            || self.stalled(now)
+            || !self.target.as_ref().is_some_and(Target::is_mailbox)
+        {
+            return None;
+        }
+        Some(self.last_present.map_or(Duration::from_millis(1), |at| {
+            (at + MAILBOX_REFRESH_INTERVAL)
+                .saturating_duration_since(now)
+                .max(Duration::from_millis(1))
+        }))
+    }
+
+    /// Whether this window may run a layout and draw pass now.
+    pub(super) fn can_draw(&self, now: Instant) -> bool {
+        !self.frame_pending || self.respond || self.mailbox_refresh_ready(now)
+    }
+
+    /// Updates frame pacing flags after a frame cleared to `clear` was presented at `at`.
+    pub(super) fn mark_presented(&mut self, clear: Rgba, at: Instant) {
+        if !self.frame_pending {
+            self.frame_pending = true;
+            self.frame_requested_at = Some(at);
+        }
+        self.last_present = Some(at);
+        self.dirty = false;
+        self.input_dirty = false;
+        self.respond = false;
+        self.frames.presented = Some(clear);
     }
 
     /// The physical size of the next frame.

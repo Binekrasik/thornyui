@@ -123,6 +123,11 @@ impl Target {
     pub(super) const fn cropped(&self) -> bool {
         self.content.0 != self.config.width || self.content.1 != self.config.height
     }
+
+    /// Whether the swapchain replaces a not-yet-scanned-out frame without blocking.
+    pub(super) const fn is_mailbox(&self) -> bool {
+        matches!(self.config.present_mode, wgpu::PresentMode::Mailbox)
+    }
 }
 
 impl Gpu {

@@ -663,7 +663,13 @@ impl<A: App> PointerHandler for State<A> {
                     }
                     self.input(id, Input::PointerLeft);
                 }
-                PointerEventKind::Motion { .. } => self.input(id, position(event.position)),
+                PointerEventKind::Motion { .. } => {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "surface coordinates are small logical positions"
+                    )]
+                    self.queue_pointer_motion(id, event.position.0 as f32, event.position.1 as f32);
+                }
                 PointerEventKind::Press { button, serial, .. } => {
                     self.pressed_on(seat, serial);
                     self.press(seat, id, pointer_button(button));
@@ -817,15 +823,7 @@ impl<A: App> TouchHandler for State<A> {
             .and_then(|seat| self.seats.get(seat))
             .and_then(|entry| entry.touch_focus.get(&id).copied());
         if let Some(window_id) = window {
-            self.input(
-                window_id,
-                Input::TouchMotion {
-                    id,
-                    x: position.0 as f32,
-                    y: position.1 as f32,
-                    time_ms: time,
-                },
-            );
+            self.queue_touch_motion(window_id, id, position.0 as f32, position.1 as f32, time);
         }
     }
 

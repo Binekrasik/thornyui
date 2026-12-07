@@ -136,6 +136,8 @@ impl<A: App> State<A> {
             frame_pending: false,
             respond: false,
             frame_requested_at: None,
+            last_present: None,
+            input_dirty: false,
             dirty: true,
             logged_named: Vec::new(),
             position: None,
@@ -295,6 +297,7 @@ impl<A: App> State<A> {
             return;
         };
         self.surfaces.remove(&window.wl_surface().id());
+        self.drop_pending_motion(id);
         if let (Some(icons), Role::Toplevel(toplevel)) = (&self.globals.icons, &window.role)
             && window.icon.is_some()
         {

@@ -641,9 +641,17 @@ impl<A: App> AppHost<A> {
             return;
         }
         let mut cx = context!(self, source);
+        let mut all = false;
+        let mut scoped = BTreeSet::new();
         for message in messages {
+            cx.rebuild = None;
             self.app.update(message, &mut cx);
+            match cx.rebuild.take() {
+                Some(windows) => scoped.extend(windows),
+                None => all = true,
+            }
         }
+        cx.rebuild = (!all).then_some(scoped);
         let (exit, commands, next_id, scope) = finish(cx);
         self.after_update(exit, commands, next_id, scope);
     }
@@ -803,6 +811,12 @@ impl<A: App> AppHost<A> {
     /// [`App::event`] and applies their messages and requests. An unhandled Escape closes a
     /// grabbing popup.
     pub fn input(&mut self, window: WindowId, input: Input) {
+        self.input_at(window, input, Instant::now());
+    }
+
+    /// [`AppHost::input`] for input that arrived at `now`, keeping click timing and velocity
+    /// estimates accurate when the platform coalesces motion events before delivering them.
+    pub fn input_at(&mut self, window: WindowId, input: Input, now: Instant) {
         let Some(host_window) = self.windows.get_mut(&window) else {
             return;
         };
@@ -816,7 +830,7 @@ impl<A: App> AppHost<A> {
                 ..
             })
         );
-        let unhandled = host_window.ui.input(input, &mut self.text);
+        let unhandled = host_window.ui.input_at(input, now, &mut self.text);
         let grabs = host_window.grab;
         if let Some(unhandled) = unhandled {
             let event = match unhandled {
@@ -1058,4 +1072,72 @@ impl<A: App> Drop for AppHost<A> {
 /// window id and the windows to rebuild.
 fn finish<M>(cx: AppContext<'_, M>) -> (bool, Vec<Command>, u64, Option<BTreeSet<WindowId>>) {
     (cx.exit, cx.commands, cx.next_id, cx.rebuild)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AppHost, HostOptions};
+    use crate::{App, AppContext, Element, Size, ToplevelSettings, WindowId, widgets::text};
+    use std::{cell::Cell, time::Instant};
+    use thornyui::TextSystem;
+
+    enum Message {
+        Noop,
+        Change,
+        OnlyMain,
+    }
+
+    struct CounterApp {
+        views: Cell<u32>,
+    }
+
+    impl App for CounterApp {
+        type Message = Message;
+
+        fn update(&mut self, message: Message, cx: &mut AppContext<'_, Message>) {
+            match message {
+                Message::Noop => cx.skip_rebuild(),
+                Message::Change => {}
+                Message::OnlyMain => {
+                    cx.skip_rebuild();
+                    cx.rebuild(WindowId::MAIN);
+                }
+            }
+        }
+
+        fn view(&self, _window: WindowId) -> Element<Message> {
+            self.views.set(self.views.get() + 1);
+            text("ok").into()
+        }
+    }
+
+    #[test]
+    fn skip_rebuild_avoids_view_and_preserves_batch_rebuilds() {
+        let mut host = AppHost::new(
+            CounterApp {
+                views: Cell::new(0),
+            },
+            HostOptions::new(TextSystem::bundled_only()),
+        );
+        let main = host.start(ToplevelSettings::default());
+        host.resized(main, Size::new(200.0, 100.0), 1.0);
+        let baseline = host.app().views.get();
+        let proxy = host.proxy();
+
+        // A single no-op message skips rebuilding.
+        assert!(proxy.send(Message::Noop).is_ok());
+        host.tick(Instant::now());
+        assert_eq!(host.app().views.get(), baseline);
+
+        // A mixed batch where one message updates state still rebuilds.
+        assert!(proxy.send(Message::Change).is_ok());
+        assert!(proxy.send(Message::Noop).is_ok());
+        host.tick(Instant::now());
+        assert_eq!(host.app().views.get(), baseline + 1);
+
+        // Calling rebuild(window) after skip_rebuild still rebuilds that window.
+        assert!(proxy.send(Message::OnlyMain).is_ok());
+        host.tick(Instant::now());
+        assert_eq!(host.app().views.get(), baseline + 2);
+    }
 }

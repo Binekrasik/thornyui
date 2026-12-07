@@ -11,10 +11,13 @@
 //! Frames are drawn on demand. Input or a state change marks a window dirty, and the window draws
 //! once its previous frame callback has fired, so a hidden window draws nothing. A configure or a
 //! new scale is answered at once instead, because a compositor resizing a window waits for that
-//! frame before it sends the next size. A frame that would show what the window already shows is
-//! not presented. Animations draw once per frame callback while something on screen moves. A
-//! widget that shows nothing new for a while, such as a scrollbar holding still before it fades,
-//! asks for a frame at a later time, and the event loop sleeps until then.
+//! frame before it sends the next size. On a `Mailbox` GPU swapchain, fresh pointer, touch, stylus
+//! or scroll input may also replace a pending buffer at a throttled rate before scanout, cutting
+//! cursor-tracking lag while consecutive motion events between draws coalesce into one. A frame
+//! that would show what the window already shows is not presented. Animations draw once per frame
+//! callback while something on screen moves. A widget that shows nothing new for a while, such as
+//! a scrollbar holding still before it fades, asks for a frame at a later time, and the event loop
+//! sleeps until then.
 //!
 //! While the compositor resizes a toplevel interactively, the window's swapchain or shared memory
 //! buffers keep room to grow and its viewport crops them to the window, so most sizes skip
@@ -330,6 +333,44 @@ struct IconManager {
     pending: Vec<i32>,
 }
 
+/// A coalesced pointer motion waiting to be delivered before the next frame or non-motion event.
+#[derive(Clone, Copy)]
+struct PendingMotion {
+    window: WindowId,
+    x: f32,
+    y: f32,
+    at: Instant,
+}
+
+/// A coalesced touch motion for one finger waiting to be delivered.
+#[derive(Clone, Copy)]
+struct PendingTouch {
+    window: WindowId,
+    id: i32,
+    x: f32,
+    y: f32,
+    time_ms: u32,
+    at: Instant,
+}
+
+/// Whether `input` comes from a pointing, touch, stylus or scroll device that benefits from
+/// low-latency `Mailbox` buffer replacement while a frame callback is already pending.
+const fn is_interactive_input(input: &Input) -> bool {
+    matches!(
+        input,
+        Input::PointerMoved { .. }
+            | Input::PointerButton { .. }
+            | Input::Scroll { .. }
+            | Input::TouchDown { .. }
+            | Input::TouchMotion { .. }
+            | Input::TouchUp { .. }
+            | Input::StylusMoved { .. }
+            | Input::StylusDown { .. }
+            | Input::StylusUp { .. }
+            | Input::StylusButton { .. }
+    )
+}
+
 pub(crate) struct State<A: App> {
     host: AppHost<A>,
     windows: BTreeMap<WindowId, Window>,
@@ -350,6 +391,10 @@ pub(crate) struct State<A: App> {
     probe: Option<JoinHandle<()>>,
     /// The session lock, while the application holds one.
     lock: Option<windows::Lock>,
+    /// Latest coalesced pointer motion not yet delivered to the host.
+    pending_motion: Option<PendingMotion>,
+    /// Latest coalesced touch motions per active finger not yet delivered to the host.
+    pending_touch: Vec<PendingTouch>,
     /// Whether every window draws with the CPU.
     software: bool,
     exit: bool,
@@ -358,58 +403,52 @@ pub(crate) struct State<A: App> {
     error: Option<Error>,
 }
 
-impl<A: App> State<A> {
-    fn new(
-        host: AppHost<A>,
-        connection: &Connection,
+impl Globals {
+    fn bind<A: App>(
         globals: &wayland_client::globals::GlobalList,
-        qh: QueueHandle<Self>,
-        loop_handle: LoopHandle<'static, Self>,
-        renderer: Renderer,
+        qh: &QueueHandle<State<A>>,
     ) -> Result<Self, Error> {
         let missing = |what: &str, error: &dyn fmt::Display| {
             Error::Protocol(format!("{what} is missing: {error}"))
         };
-        let compositor = CompositorState::bind(globals, &qh)
-            .map_err(|error| missing("wl_compositor", &error))?;
-        let xdg = XdgShell::bind(globals, &qh).map_err(|error| missing("xdg_wm_base", &error))?;
-        let shm = Shm::bind(globals, &qh).map_err(|error| missing("wl_shm", &error))?;
-        let layer_shell = LayerShell::bind(globals, &qh).ok();
+        let compositor =
+            CompositorState::bind(globals, qh).map_err(|error| missing("wl_compositor", &error))?;
+        let xdg = XdgShell::bind(globals, qh).map_err(|error| missing("xdg_wm_base", &error))?;
+        let shm = Shm::bind(globals, qh).map_err(|error| missing("wl_shm", &error))?;
+        let layer_shell = LayerShell::bind(globals, qh).ok();
         let session_lock = globals
             .contents()
             .with_list(|list| {
                 list.iter()
                     .any(|global| global.interface == "ext_session_lock_manager_v1")
             })
-            .then(|| SessionLockState::new(globals, &qh));
-        let data_device_manager = DataDeviceManagerState::bind(globals, &qh).ok();
-        let primary_selection = PrimarySelectionManagerState::bind(globals, &qh).ok();
-        let activation = ActivationState::bind(globals, &qh).ok();
+            .then(|| SessionLockState::new(globals, qh));
+        let data_device_manager = DataDeviceManagerState::bind(globals, qh).ok();
+        let primary_selection = PrimarySelectionManagerState::bind(globals, qh).ok();
+        let activation = ActivationState::bind(globals, qh).ok();
         let icons = globals
-            .bind::<XdgToplevelIconManagerV1, _, _>(&qh, 1..=1, ())
+            .bind::<XdgToplevelIconManagerV1, _, _>(qh, 1..=1, ())
             .ok()
             .map(|proxy| IconManager {
                 proxy,
                 sizes: Vec::new(),
                 pending: Vec::new(),
             });
-        let viewporter = globals.bind::<WpViewporter, _, _>(&qh, 1..=1, ()).ok();
+        let viewporter = globals.bind::<WpViewporter, _, _>(qh, 1..=1, ()).ok();
         let fractional = viewporter.as_ref().and_then(|_| {
             globals
-                .bind::<WpFractionalScaleManagerV1, _, _>(&qh, 1..=1, ())
+                .bind::<WpFractionalScaleManagerV1, _, _>(qh, 1..=1, ())
                 .ok()
         });
         let text_input = globals
-            .bind::<ZwpTextInputManagerV3, _, _>(&qh, 1..=1, ())
+            .bind::<ZwpTextInputManagerV3, _, _>(qh, 1..=1, ())
             .ok();
-        let tablet = globals
-            .bind::<ZwpTabletManagerV2, _, _>(&qh, 1..=1, ())
-            .ok();
+        let tablet = globals.bind::<ZwpTabletManagerV2, _, _>(qh, 1..=1, ()).ok();
         let cursor_shape = globals
-            .bind::<WpCursorShapeManagerV1, _, _>(&qh, 1..=1, GlobalData)
+            .bind::<WpCursorShapeManagerV1, _, _>(qh, 1..=1, GlobalData)
             .ok();
         let background_effect = globals
-            .bind::<ExtBackgroundEffectManagerV1, _, _>(&qh, 1..=1, ())
+            .bind::<ExtBackgroundEffectManagerV1, _, _>(qh, 1..=1, ())
             .ok();
         log::debug!(
             "protocols: layer shell {}, session lock {}, toplevel icons {}, fractional scale {}, \
@@ -428,31 +467,45 @@ impl<A: App> State<A> {
             background_effect.is_some(),
         );
         Ok(Self {
+            registry: RegistryState::new(globals),
+            outputs: OutputState::new(globals, qh),
+            seats: SeatState::new(globals, qh),
+            compositor,
+            xdg,
+            layer_shell,
+            session_lock,
+            shm,
+            data_device_manager,
+            primary_selection,
+            activation,
+            icons,
+            fractional,
+            viewporter,
+            text_input,
+            tablet,
+            cursor_shape,
+            background_effect,
+        })
+    }
+}
+
+impl<A: App> State<A> {
+    fn new(
+        host: AppHost<A>,
+        connection: &Connection,
+        globals: &wayland_client::globals::GlobalList,
+        qh: QueueHandle<Self>,
+        loop_handle: LoopHandle<'static, Self>,
+        renderer: Renderer,
+    ) -> Result<Self, Error> {
+        let globals = Globals::bind(globals, &qh)?;
+        Ok(Self {
             host,
             windows: BTreeMap::new(),
             gpu: None,
             seats: Vec::new(),
             active_seat: None,
-            globals: Globals {
-                registry: RegistryState::new(globals),
-                outputs: OutputState::new(globals, &qh),
-                seats: SeatState::new(globals, &qh),
-                compositor,
-                xdg,
-                layer_shell,
-                session_lock,
-                shm,
-                data_device_manager,
-                primary_selection,
-                activation,
-                icons,
-                fractional,
-                viewporter,
-                text_input,
-                tablet,
-                cursor_shape,
-                background_effect,
-            },
+            globals,
             surfaces: HashMap::new(),
             qh,
             connection: connection.clone(),
@@ -461,6 +514,8 @@ impl<A: App> State<A> {
             outputs: outputs::Outputs::default(),
             probe: None,
             lock: None,
+            pending_motion: None,
+            pending_touch: Vec::new(),
             software: renderer == Renderer::Software,
             exit: false,
             retry: false,
@@ -554,20 +609,153 @@ impl<A: App> State<A> {
 
     // Input.
 
+    /// Buffers a pointer motion event so consecutive motions between frames coalesce into one.
+    fn queue_pointer_motion(&mut self, id: WindowId, x: f32, y: f32) {
+        if self
+            .pending_motion
+            .is_some_and(|pending| pending.window != id)
+        {
+            self.flush_pending_motion();
+        }
+        self.pending_motion = Some(PendingMotion {
+            window: id,
+            x,
+            y,
+            at: Instant::now(),
+        });
+        if let Some(window) = self.windows.get_mut(&id) {
+            window.input_dirty = true;
+        }
+    }
+
+    /// Buffers a touch motion event so consecutive samples for the same finger coalesce.
+    fn queue_touch_motion(&mut self, window: WindowId, id: i32, x: f32, y: f32, time_ms: u32) {
+        let next = PendingTouch {
+            window,
+            id,
+            x,
+            y,
+            time_ms,
+            at: Instant::now(),
+        };
+        if let Some(existing) = self
+            .pending_touch
+            .iter_mut()
+            .find(|entry| entry.window == window && entry.id == id)
+        {
+            *existing = next;
+        } else {
+            self.pending_touch.push(next);
+        }
+        if let Some(window) = self.windows.get_mut(&window) {
+            window.input_dirty = true;
+        }
+    }
+
+    /// Drops buffered motion for `id` when its surface closes.
+    pub(super) fn drop_pending_motion(&mut self, id: WindowId) {
+        if self
+            .pending_motion
+            .is_some_and(|pending| pending.window == id)
+        {
+            self.pending_motion = None;
+        }
+        self.pending_touch.retain(|entry| entry.window != id);
+    }
+
+    /// Delivers all buffered pointer and touch motions in order before any non-motion event.
+    fn flush_pending_motion(&mut self) {
+        if let Some(motion) = self.pending_motion.take() {
+            self.host.input_at(
+                motion.window,
+                Input::PointerMoved {
+                    x: motion.x,
+                    y: motion.y,
+                },
+                motion.at,
+            );
+            self.apply_requests();
+        }
+        if !self.pending_touch.is_empty() {
+            let touches = std::mem::take(&mut self.pending_touch);
+            for touch in touches {
+                self.host.input_at(
+                    touch.window,
+                    Input::TouchMotion {
+                        id: touch.id,
+                        x: touch.x,
+                        y: touch.y,
+                        time_ms: touch.time_ms,
+                    },
+                    touch.at,
+                );
+                self.apply_requests();
+            }
+        }
+    }
+
+    /// Delivers buffered pointer and touch motions belonging to `id` right before it lays out
+    /// and draws.
+    fn flush_motion_for(&mut self, id: WindowId) {
+        if self
+            .pending_motion
+            .is_some_and(|pending| pending.window == id)
+            && let Some(motion) = self.pending_motion.take()
+        {
+            self.host.input_at(
+                motion.window,
+                Input::PointerMoved {
+                    x: motion.x,
+                    y: motion.y,
+                },
+                motion.at,
+            );
+            self.apply_requests();
+        }
+        if self.pending_touch.iter().any(|entry| entry.window == id) {
+            let (for_window, rest): (Vec<_>, Vec<_>) = self
+                .pending_touch
+                .drain(..)
+                .partition(|entry| entry.window == id);
+            self.pending_touch = rest;
+            for touch in for_window {
+                self.host.input_at(
+                    touch.window,
+                    Input::TouchMotion {
+                        id: touch.id,
+                        x: touch.x,
+                        y: touch.y,
+                        time_ms: touch.time_ms,
+                    },
+                    touch.at,
+                );
+                self.apply_requests();
+            }
+        }
+    }
+
     /// Routes `input` to the widgets of `id` and carries out what they asked for.
     fn input(&mut self, id: WindowId, input: Input) {
+        self.flush_pending_motion();
+        if is_interactive_input(&input)
+            && let Some(window) = self.windows.get_mut(&id)
+        {
+            window.input_dirty = true;
+        }
         self.host.input(id, input);
         self.apply_requests();
     }
 
     /// Keyboard focus entered or left `id`.
     fn focus(&mut self, id: WindowId, focused: bool) {
+        self.flush_pending_motion();
         self.host.focus(id, focused);
         self.apply_requests();
     }
 
     /// The compositor or user asked to close `id`.
     fn request_close(&mut self, id: WindowId) {
+        self.flush_pending_motion();
         self.host.close_requested(id);
         self.apply_requests();
     }
@@ -586,6 +774,7 @@ impl<A: App> State<A> {
 
     /// Dismisses grabbing popups outside `id`; returns whether any popup was dismissed.
     fn dismiss_popups_outside(&mut self, id: WindowId) -> bool {
+        self.flush_pending_motion();
         let dismissed: Vec<WindowId> = self
             .windows
             .keys()
@@ -658,6 +847,9 @@ impl<A: App> State<A> {
                 };
                 timeout = Some(timeout.map_or(want, |current| current.min(want)));
             }
+            if let Some(want) = window.mailbox_refresh_wait(now) {
+                timeout = Some(timeout.map_or(want, |current| current.min(want)));
+            }
         }
         timeout
     }
@@ -668,17 +860,29 @@ impl<A: App> State<A> {
         let now = Instant::now();
         let ids: Vec<WindowId> = self.windows.keys().copied().collect();
         for &id in &ids {
+            let (can_draw, stalled) = self.windows.get(&id).map_or((false, false), |window| {
+                (window.can_draw(now), window.stalled(now))
+            });
+            if can_draw || stalled {
+                self.flush_motion_for(id);
+            }
             // Widgets whose timed animation frame is due animate in this pass.
             let woke = self.host.wake(id, now);
-            if self.host.is_animating(id)
-                && let Some(window) = self.windows.get(&id)
-            {
-                let stalled = window.frame_requested_at.is_some_and(|at| {
-                    now.saturating_duration_since(at) >= Duration::from_millis(50)
-                });
-                if !window.frame_pending || stalled {
-                    self.host.animate(id, now);
+            if !can_draw && !stalled {
+                if (woke || self.host.needs_paint(id))
+                    && let Some(window) = self.windows.get_mut(&id)
+                {
+                    window.dirty = true;
                 }
+                continue;
+            }
+            if self.host.is_animating(id)
+                && self
+                    .windows
+                    .get(&id)
+                    .is_some_and(|window| !window.frame_pending || stalled)
+            {
+                self.host.animate(id, now);
             }
             self.host.layout(id);
             let animating = self.host.is_animating(id);
@@ -692,6 +896,9 @@ impl<A: App> State<A> {
             }
             if woke || needs_paint || (animating && !window.frame_pending) {
                 window.dirty = true;
+            } else if !window.dirty {
+                // Input arrived but changed nothing paintable, so no Mailbox refresh is needed.
+                window.input_dirty = false;
             }
         }
         self.apply_requests();
@@ -699,7 +906,7 @@ impl<A: App> State<A> {
         self.sync_text_input();
         let mut presented = false;
         for id in ids {
-            if self.draw(id) {
+            if self.draw(id, now) {
                 presented = true;
             }
         }
@@ -708,11 +915,12 @@ impl<A: App> State<A> {
         }
     }
 
-    fn draw(&mut self, id: WindowId) -> bool {
+    fn draw(&mut self, id: WindowId, now: Instant) -> bool {
         let Some(window) = self.windows.get_mut(&id) else {
             return false;
         };
-        if !window.dirty || (window.frame_pending && !window.respond) {
+        let mailbox_refresh = window.mailbox_refresh_ready(now);
+        if !window.dirty || (window.frame_pending && !window.respond && !mailbox_refresh) {
             return false;
         }
         let Some(physical) = window.physical_size() else {
@@ -759,32 +967,32 @@ impl<A: App> State<A> {
         let source = target.cropped().then_some(physical);
         let rescaled = windows::apply_scale(window, source);
         // A frame that shows what the window already shows is not drawn, unless it answers a
-        // configure or keeps an animation's frame callbacks coming.
+        // configure or keeps an animation's frame callbacks coming. A Mailbox input refresh
+        // already has a frame callback pending, so unchanged scenes skip presenting.
         if !window.respond
             && !resized
             && !rescaled
-            && !animating
+            && (!animating || mailbox_refresh)
             && window.frames.presented == Some(clear)
             && window.frames.spare == window.frames.scene
         {
             window.dirty = false;
+            window.input_dirty = false;
             log::trace!("window {id} is unchanged");
             return false;
         }
         std::mem::swap(&mut window.frames.scene, &mut window.frames.spare);
-        let surface = window.wl_surface().clone();
-        surface.frame(&self.qh, surface.clone());
+        if !window.frame_pending {
+            let surface = window.wl_surface().clone();
+            surface.frame(&self.qh, surface.clone());
+        }
         let Some(target) = window.target.as_mut() else {
             return false;
         };
         match gpu.present(target, &window.frames.scene, clear) {
             Presented::Yes => {
-                window.frame_pending = true;
-                window.frame_requested_at = Some(Instant::now());
-                window.dirty = false;
-                window.respond = false;
-                window.frames.presented = Some(clear);
                 let (width, height) = target.size();
+                window.mark_presented(clear, Instant::now());
                 log::debug!("window {id} presented {width}x{height} at scale {scale}");
                 true
             }
@@ -847,11 +1055,14 @@ impl<A: App> State<A> {
             && window.frames.spare == window.frames.scene
         {
             window.dirty = false;
+            window.input_dirty = false;
             return false;
         }
         std::mem::swap(&mut window.frames.scene, &mut window.frames.spare);
         let surface = window.wl_surface().clone();
-        surface.frame(&self.qh, surface.clone());
+        if !window.frame_pending {
+            surface.frame(&self.qh, surface.clone());
+        }
         let previous = (window.frames.presented == Some(clear)).then_some(&window.frames.spare);
         let presented = window.software.as_mut().is_some_and(|buffers| {
             software::present(buffers, &surface, &window.frames.scene, previous, clear)
@@ -861,11 +1072,7 @@ impl<A: App> State<A> {
             self.retry = true;
             return false;
         }
-        window.frame_pending = true;
-        window.frame_requested_at = Some(Instant::now());
-        window.dirty = false;
-        window.respond = false;
-        window.frames.presented = Some(clear);
+        window.mark_presented(clear, Instant::now());
         let scale = window.scale.factor();
         log::debug!(
             "window {id} presented {}x{} at scale {scale}",
@@ -951,6 +1158,7 @@ impl<A: App> State<A> {
     /// Applies a configured logical size to `id`, marks it to answer the configure and tells the
     /// host.
     fn resize(&mut self, id: WindowId, size: (u32, u32)) {
+        self.flush_pending_motion();
         let Some(window) = self.windows.get_mut(&id) else {
             return;
         };
@@ -969,6 +1177,7 @@ impl<A: App> State<A> {
     }
 
     fn set_scale(&mut self, id: WindowId, scale: Scale) {
+        self.flush_pending_motion();
         let Some(window) = self.windows.get_mut(&id) else {
             return;
         };
