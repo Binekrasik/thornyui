@@ -609,6 +609,10 @@ pub enum Event {
     /// the rest of it comes only as `Touch` events, and it presses nothing and scrolls nothing.
     /// Pinch and rotate gestures take their fingers this way.
     Touch(TouchEvent),
+    /// The application asked this scroll container to scroll: to offsets, or to show a
+    /// descendant. A scroll container moves with the request's transition and returns
+    /// [`Status::Handled`](crate::Status::Handled) if anything moves.
+    ScrollTo(crate::scroll::ScrollRequest),
     /// Tab moved keyboard focus to a descendant that occupies `bounds`, in window coordinates as
     /// last laid out. A scroll container jumps without animation just far enough to show as much
     /// of it as fits and returns [`Status::Handled`](crate::Status::Handled) if it moved. The

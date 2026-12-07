@@ -1,8 +1,8 @@
 //! What widgets may use while laying out, painting and handling events.
 use super::{
-    ClipboardRequest, WidgetId,
+    ClipboardRequest, Element, WidgetId,
     element::AnyMessage,
-    state::{StateView, States},
+    state::{Animations, StateView, States},
 };
 use crate::{
     event::{Modifiers, PointerKind, Stylus},
@@ -14,16 +14,39 @@ use std::{
     marker::PhantomData,
     time::Instant,
 };
-use thornyui::{Bounds, Glyphs, Scene, TextSystem, Theme, controls::ControlState};
+use thornyui::{
+    Bounds, Glyphs, Scene, TextSystem, Theme,
+    anim::{Animatable, Transition},
+    controls::ControlState,
+};
+
+/// Where an element's ancestors moved it for show rather than for layout: scrolling and
+/// layout animations. Layout animations leave it out when they compare an element's positions,
+/// so scrolling or a moving ancestor does not count as the element moving.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Frame {
+    /// How far scrolling and ancestors' animations moved the element from where layout put it.
+    pub(crate) shift: (f32, f32),
+    /// Whether an ancestor's animation changes its size, so the element's layout follows it
+    /// every frame instead of changing by itself.
+    pub(crate) resizing: bool,
+    /// The viewport of the nearest scroll container, in window coordinates.
+    pub(crate) viewport: Option<Bounds>,
+}
 
 /// What layout code may use.
 pub struct LayoutCx<'a> {
     pub(crate) text: &'a mut TextSystem,
     pub(crate) theme: &'a Theme,
     pub(crate) window: &'a WindowState,
-    pub(crate) states: &'a States,
+    pub(crate) states: &'a mut States,
+    pub(crate) anims: &'a mut Animations,
+    pub(crate) fx: &'a mut Effects,
     pub(crate) id: WidgetId,
     pub(crate) scale: f32,
+    pub(crate) now: Instant,
+    pub(crate) reduce_motion: bool,
+    pub(crate) frame: Frame,
 }
 
 impl<'a> LayoutCx<'a> {
@@ -52,9 +75,112 @@ impl<'a> LayoutCx<'a> {
         self.id
     }
 
+    /// The frame's timestamp, which animations evaluate at.
+    pub const fn now(&self) -> Instant {
+        self.now
+    }
+
+    /// Whether animations should settle immediately.
+    pub const fn reduce_motion(&self) -> bool {
+        self.reduce_motion
+    }
+
     /// The element's retained state of type `T`, if it has stored one.
-    pub fn state<T: 'static>(&self) -> Option<&'a T> {
+    pub fn state<T: 'static>(&self) -> Option<&T> {
         self.states.get(self.id)
+    }
+
+    /// The element's retained state of type `T`, created with its default on first use, for
+    /// layout results that painting and event handling read back.
+    pub fn state_mut<T: Default + 'static>(&mut self) -> &mut T {
+        self.states.get_or_default(self.id)
+    }
+
+    /// Asks to receive an [`Event::AnimationFrame`](crate::Event::AnimationFrame) on the next
+    /// display frame, for an animation that layout started.
+    pub fn request_animation_frame(&mut self) {
+        self.fx.animating.insert(self.id);
+    }
+
+    /// Lays the window out again on the next display frame, measuring this element and its
+    /// ancestors again, for an animation that changes the element's size.
+    pub fn request_relayout(&mut self) {
+        self.fx.relayout.insert(self.id);
+    }
+
+    /// The value in this element's `slot` moving toward `target` with `transition`, at this
+    /// frame. A value that lays something out animates here: while it moves, the window lays
+    /// out again every frame, re-measuring this element and its ancestors. A slot's first value
+    /// is `target` itself; see [`LayoutCx::animate_from`].
+    ///
+    /// Each slot keeps its own value per type, as long as the element lives.
+    pub fn animate<T: Animatable + 'static>(
+        &mut self,
+        slot: &'static str,
+        target: T,
+        transition: &Transition,
+    ) -> T {
+        self.animate_slot(slot, None, target, transition)
+    }
+
+    /// [`LayoutCx::animate`] whose slot starts at `from` the first time, for an entrance.
+    pub fn animate_from<T: Animatable + 'static>(
+        &mut self,
+        slot: &'static str,
+        from: T,
+        target: T,
+        transition: &Transition,
+    ) -> T {
+        self.animate_slot(slot, Some(from), target, transition)
+    }
+
+    fn animate_slot<T: Animatable + 'static>(
+        &mut self,
+        slot: &'static str,
+        from: Option<T>,
+        target: T,
+        transition: &Transition,
+    ) -> T {
+        let (value, moving) = self.anims.animate(
+            self.id,
+            slot,
+            from,
+            target,
+            transition,
+            self.now,
+            self.reduce_motion,
+        );
+        if moving {
+            self.fx.relayout.insert(self.id);
+        }
+        value
+    }
+
+    /// Arranges `child`, a scroll container's content, at `bounds`, which scrolling moved by
+    /// `offset` within `viewport`. Layout animations inside then see scrolling for what it is,
+    /// and scroll-driven effects find their viewport.
+    pub fn arrange_scrolled<M>(
+        &mut self,
+        child: &mut Element<M>,
+        bounds: Bounds,
+        viewport: Bounds,
+        offset: (f32, f32),
+    ) {
+        let outer = self.frame;
+        self.frame = Frame {
+            shift: (outer.shift.0 - offset.0, outer.shift.1 - offset.1),
+            resizing: outer.resizing,
+            viewport: Some(viewport),
+        };
+        child.arrange(self, bounds);
+        self.frame = outer;
+    }
+
+    /// Arranges `child` at `bounds` inside `frame`.
+    pub(crate) fn arrange_in<M>(&mut self, child: &mut Element<M>, bounds: Bounds, frame: Frame) {
+        let outer = std::mem::replace(&mut self.frame, frame);
+        child.arrange(self, bounds);
+        self.frame = outer;
     }
 
     pub(crate) const fn enter(&mut self, id: WidgetId) -> WidgetId {
@@ -88,11 +214,15 @@ pub struct PaintCx<'a> {
     pub(crate) window: &'a WindowState,
     pub(crate) interaction: Interaction,
     pub(crate) states: &'a States,
+    pub(crate) anims: &'a mut Animations,
     pub(crate) id: WidgetId,
     pub(crate) bounds: Bounds,
     pub(crate) now: Instant,
+    pub(crate) reduce_motion: bool,
     pub(crate) cursor_blink: CursorBlink,
     pub(crate) repaint_at: Option<Instant>,
+    /// Whether a value painted with [`PaintCx::animate`] is still moving.
+    pub(crate) animating: bool,
 }
 
 impl<'a> PaintCx<'a> {
@@ -101,6 +231,82 @@ impl<'a> PaintCx<'a> {
     /// keep moving.
     pub fn request_repaint_at(&mut self, at: Instant) {
         self.repaint_at = Some(self.repaint_at.map_or(at, |current| current.min(at)));
+    }
+
+    /// The value in this element's `slot` moving toward `target` with `transition`, at this
+    /// frame: CSS `transition` for anything a widget paints, such as a hover color or a knob's
+    /// position. While it moves, the window paints again every frame. A slot's first value is
+    /// `target` itself, so nothing animates when the element first shows; see
+    /// [`PaintCx::animate_from`].
+    ///
+    /// Each slot keeps its own value per type, as long as the element lives.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use thornyui::{Quad, anim::Transition};
+    /// use thornyui_widgets::{LayoutCx, PaintCx, Size, Widget};
+    ///
+    /// struct Lamp {
+    ///     on: bool,
+    /// }
+    ///
+    /// impl<M> Widget<M> for Lamp {
+    ///     fn measure(&mut self, _: &mut LayoutCx<'_>, _: Size) -> Size {
+    ///         Size::new(24.0, 24.0)
+    ///     }
+    ///
+    ///     fn paint(&self, cx: &mut PaintCx<'_>) {
+    ///         let theme = cx.theme();
+    ///         let target = if self.on { theme.accent } else { theme.control_fill };
+    ///         let fill = cx.animate("fill", target, &Transition::millis(150));
+    ///         let bounds = cx.bounds();
+    ///         cx.scene().quad(Quad::filled(bounds, fill).rounded(12.0));
+    ///     }
+    /// }
+    /// ```
+    pub fn animate<T: Animatable + 'static>(
+        &mut self,
+        slot: &'static str,
+        target: T,
+        transition: &Transition,
+    ) -> T {
+        self.animate_slot(slot, None, target, transition)
+    }
+
+    /// [`PaintCx::animate`] whose slot starts at `from` the first time, for an entrance.
+    pub fn animate_from<T: Animatable + 'static>(
+        &mut self,
+        slot: &'static str,
+        from: T,
+        target: T,
+        transition: &Transition,
+    ) -> T {
+        self.animate_slot(slot, Some(from), target, transition)
+    }
+
+    fn animate_slot<T: Animatable + 'static>(
+        &mut self,
+        slot: &'static str,
+        from: Option<T>,
+        target: T,
+        transition: &Transition,
+    ) -> T {
+        let (value, moving) = self.anims.animate(
+            self.id,
+            slot,
+            from,
+            target,
+            transition,
+            self.now,
+            self.reduce_motion,
+        );
+        self.animating |= moving;
+        value
+    }
+
+    /// Whether animations should settle immediately.
+    pub const fn reduce_motion(&self) -> bool {
+        self.reduce_motion
     }
 
     /// The display list.
@@ -218,10 +424,14 @@ pub(crate) struct Effects {
     pub(crate) local_clipboard: Option<String>,
     pub(crate) ime_cursors: HashMap<WidgetId, Bounds>,
     pub(crate) arrange: HashSet<WidgetId>,
+    /// Widgets whose layout animations are still moving, to lay out again next frame.
+    pub(crate) relayout: HashSet<WidgetId>,
     pub(crate) animating: HashSet<WidgetId>,
     pub(crate) wakes: HashMap<WidgetId, Instant>,
     pub(crate) focus: Vec<FocusRequest>,
     pub(crate) repaint: bool,
+    /// Whether a value painted with [`PaintCx::animate`] was still moving at the last paint.
+    pub(crate) paint_animating: bool,
 }
 
 /// The facts about one event delivery that do not change while the handler runs.

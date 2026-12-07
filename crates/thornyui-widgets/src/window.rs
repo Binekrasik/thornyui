@@ -192,7 +192,7 @@ pub enum Overflow {
 
 enum Kind<M> {
     Compositor,
-    Client(Option<Element<M>>),
+    Client(Option<Box<Element<M>>>),
 }
 
 /// How a window is decorated; see the [module documentation](self).
@@ -223,7 +223,7 @@ impl<M: 'static> Decorations<M> {
     /// The frame names the title bar `title-bar` for automation unless it already has a name.
     pub fn client(title_bar: impl Into<Element<M>>) -> Self {
         Self {
-            kind: Kind::Client(Some(title_bar.into())),
+            kind: Kind::Client(Some(Box::new(title_bar.into()))),
             resize_border: RESIZE_BORDER,
             outline: true,
             overflow: Overflow::Clip,
@@ -309,7 +309,8 @@ pub fn decorate<M: 'static>(
     let mut children = Vec::new();
     let mut title_bar = false;
     let client = matches!(decorations.kind, Kind::Client(_));
-    if let Kind::Client(Some(mut bar)) = decorations.kind {
+    if let Kind::Client(Some(bar)) = decorations.kind {
+        let mut bar = *bar;
         if !bar.has_name() {
             bar = bar.name("title-bar");
         }

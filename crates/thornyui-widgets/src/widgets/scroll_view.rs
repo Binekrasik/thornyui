@@ -2,7 +2,8 @@ use crate::ui::StateView;
 use crate::{
     event::{Event, PointerButton, PointerKind},
     scroll::{
-        ScrollAxes, ScrollPolicy, ScrollState, ScrollTick, ScrollbarVisibility, wheel_line_height,
+        ScrollAxes, ScrollPolicy, ScrollState, ScrollTarget, ScrollTick, ScrollbarVisibility,
+        wheel_line_height,
     },
     ui::{Axis, Element, EventCx, LayoutCx, PaintCx, Size, Status, Widget},
 };
@@ -204,9 +205,11 @@ impl<M> Widget<M> for ScrollView<M> {
             (ox, oy)
         });
 
-        self.child[0].arrange(
-            cx,
+        cx.arrange_scrolled(
+            &mut self.child[0],
             Bounds::new(bounds.x - ox, bounds.y - oy, child_w, child_h),
+            bounds,
+            (ox, oy),
         );
     }
 
@@ -408,6 +411,23 @@ pub(crate) fn handle_scroll_widget_event<M>(
             }
             request_frames(cx, tick);
             Status::Handled
+        }
+        Event::ScrollTo(ref request) => {
+            let viewport = cx.bounds();
+            let state = cx.state_mut::<ScrollState>();
+            sync(state);
+            let offsets = match request.target {
+                ScrollTarget::Offset { x, y } => (
+                    x.filter(|_| axes.horizontal()),
+                    y.filter(|_| axes.vertical()),
+                ),
+                ScrollTarget::Show { bounds, align } => {
+                    state.offsets_showing(viewport, bounds, align, axes, scale)
+                }
+            };
+            let moved = state.scroll_to(offsets, &request.transition, now, reduce_motion);
+            let anim = state.is_animating(scrollbars);
+            finish_scroll(cx, moved, anim)
         }
         Event::Reveal(target) => {
             let viewport = cx.bounds();

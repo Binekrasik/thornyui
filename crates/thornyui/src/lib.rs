@@ -4,7 +4,8 @@
 //! into any render target, such as a window surface, and [`renderer::Headless`] draws into CPU
 //! images with no window at all, and [`software`] draws them with the CPU when there is no
 //! graphics device. Applications own their state, layout, windows and input, and hit
-//! test with [`Rect::contains`].
+//! test with [`Rect::contains`]. [`anim`] provides the easing curves, springs and animated
+//! values to move things with.
 //!
 //! Geometry is in logical pixels unless a parameter name says `physical`; a scene's scale maps
 //! one to the other. Colors are straight-alpha sRGB. Call the blocking icon decoders in [`images`]

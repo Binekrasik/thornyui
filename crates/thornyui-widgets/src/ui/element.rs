@@ -7,7 +7,7 @@
 //! [`Element::map`] put a subtree with its own message type inside another.
 use super::{
     Axis, Size, Status, WidgetId,
-    context::{EventCx, LayoutCx, PaintCx},
+    context::{EventCx, Frame, LayoutCx, PaintCx},
     state::StateView,
 };
 use crate::{event::Cursor, event::Event, text_edit::CursorBlink};
@@ -366,6 +366,23 @@ impl MeasureCache {
     }
 }
 
+/// The smallest bounds holding both; an empty one adds nothing.
+fn union(a: Bounds, b: Bounds) -> Bounds {
+    if b.is_empty() {
+        return a;
+    }
+    if a.is_empty() {
+        return b;
+    }
+    let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+    Bounds::new(
+        x,
+        y,
+        a.right().max(b.right()) - x,
+        a.bottom().max(b.bottom()) - y,
+    )
+}
+
 /// Whether two proposals are the same, treating equal infinities as equal.
 fn same_proposal(a: Size, b: Size) -> bool {
     a.width.to_bits() == b.width.to_bits() && a.height.to_bits() == b.height.to_bits()
@@ -378,6 +395,12 @@ pub(crate) struct Node {
     pub(crate) key: Option<u64>,
     pub(crate) id: WidgetId,
     pub(crate) bounds: Bounds,
+    /// What the element's ancestors last arranged it inside, so arranging it again by itself
+    /// gives it the same frame.
+    pub(crate) frame: Frame,
+    /// Its bounds together with every descendant that is not clipped away, which can stick out
+    /// of an element while an animation moves it. Hit testing looks for the pointer here.
+    pub(crate) reach: Bounds,
     pub(crate) measured: MeasureCache,
     /// Turns messages from this element and its descendants into its parent's message type.
     pub(crate) mapper: Option<Mapper>,
@@ -401,9 +424,22 @@ impl Node {
 
     pub(crate) fn arrange(&mut self, cx: &mut LayoutCx<'_>, bounds: Bounds) {
         self.bounds = bounds;
+        self.frame = cx.frame;
         let saved = cx.enter(self.id);
         self.widget.arrange(cx, bounds);
         cx.leave(saved);
+        self.refresh_reach();
+    }
+
+    /// Recomputes [`Node::reach`] from the bounds and the children's reach.
+    pub(crate) fn refresh_reach(&mut self) {
+        let mut reach = self.bounds;
+        if !self.widget.clips_children() {
+            for child in self.children() {
+                reach = union(reach, child.reach);
+            }
+        }
+        self.reach = reach;
     }
 
     pub(crate) fn paint(&self, cx: &mut PaintCx<'_>) {
@@ -432,6 +468,8 @@ impl<M: 'static> Element<M> {
                 key: None,
                 id: WidgetId::default(),
                 bounds: Bounds::default(),
+                frame: Frame::default(),
+                reach: Bounds::default(),
                 measured: MeasureCache::default(),
                 mapper: None,
             },

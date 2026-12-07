@@ -11,7 +11,11 @@ use std::{
     f64::consts::PI,
     time::{Duration, Instant},
 };
-use thornyui::{Bounds, Quad, Rgba, Scene, Theme, theme::TEXT_CONTROL};
+use thornyui::{
+    Bounds, Quad, Rgba, Scene, Theme,
+    anim::{Animated, Transition},
+    theme::TEXT_CONTROL,
+};
 
 /// Deceleration rate per millisecond during kinetic coasting.
 const DECEL_RATE: f64 = 0.996;
@@ -263,6 +267,8 @@ enum AxisMode {
         x0: f32,
         v0: f32,
     },
+    /// A move the application asked for, following [`AxisPhysics::script`].
+    Scripted,
     /// Cubic ease-out from `from` to a mouse wheel `target` over [`WHEEL_DURATION_S`]. Both ends
     /// lie in `[0, max_scroll]`, so it never overscrolls.
     WheelSmooth {
@@ -285,6 +291,9 @@ pub struct AxisPhysics {
     pub viewport: f32,
     mode: AxisMode,
     tracker: VelocityTracker,
+    /// The offset of a move the application asked for, while the mode is
+    /// [`AxisMode::Scripted`].
+    script: Animated<f32>,
 }
 
 impl AxisPhysics {
@@ -300,6 +309,13 @@ impl AxisPhysics {
             AxisMode::WheelSmooth { from, target, .. } => {
                 *from = from.clamp(0.0, self.max_scroll);
                 *target = target.clamp(0.0, self.max_scroll);
+                self.offset = self.offset.clamp(0.0, self.max_scroll);
+            }
+            AxisMode::Scripted => {
+                let target = self.script.target();
+                if target > self.max_scroll {
+                    self.script.jump_target(self.max_scroll);
+                }
                 self.offset = self.offset.clamp(0.0, self.max_scroll);
             }
             AxisMode::Dragging { .. } | AxisMode::Coasting { .. } | AxisMode::Spring { .. } => {}
@@ -320,7 +336,10 @@ impl AxisPhysics {
     pub const fn is_animating(&self) -> bool {
         matches!(
             self.mode,
-            AxisMode::Coasting { .. } | AxisMode::Spring { .. } | AxisMode::WheelSmooth { .. }
+            AxisMode::Coasting { .. }
+                | AxisMode::Spring { .. }
+                | AxisMode::WheelSmooth { .. }
+                | AxisMode::Scripted
         )
     }
 
@@ -520,6 +539,45 @@ impl AxisPhysics {
         };
     }
 
+    /// Moves to `target`, clamped to the scroll range, with `transition`: from where the view is
+    /// and, on a spring, with the velocity it has, so a scroll the application asks for while a
+    /// fling coasts carries the fling's momentum. Any input from the user takes over.
+    pub fn animate_to(
+        &mut self,
+        target: f32,
+        transition: &Transition,
+        now: Instant,
+        reduce_motion: bool,
+    ) {
+        let target = target.clamp(0.0, self.max_scroll);
+        if reduce_motion || transition.is_instant() {
+            self.set_offset_clamped(target);
+            return;
+        }
+        if !matches!(self.mode, AxisMode::Scripted) {
+            self.script = Animated::new(self.offset);
+            if let Transition::Spring { spring, delay } = transition
+                && delay.is_zero()
+            {
+                self.script.spring_to(target, *spring, self.velocity, now);
+                self.mode = AxisMode::Scripted;
+                self.tracker.reset();
+                return;
+            }
+        }
+        self.script.animate_to(target, transition, now);
+        self.mode = AxisMode::Scripted;
+        self.tracker.reset();
+    }
+
+    /// Where the view is heading: the end of a move the application asked for, or the offset.
+    pub fn target(&self) -> f32 {
+        match self.mode {
+            AxisMode::Scripted => self.script.target(),
+            _ => self.offset,
+        }
+    }
+
     /// Applies a direct pixel offset (e.g. continuous trackpoint or scrollbar drag), clamped.
     pub fn set_offset_clamped(&mut self, offset: f32) {
         self.offset = offset.clamp(0.0, self.max_scroll);
@@ -533,6 +591,18 @@ impl AxisPhysics {
         let eps = 0.25 / scale.max(1.0);
         match self.mode {
             AxisMode::Idle | AxisMode::Dragging { .. } => false,
+            AxisMode::Scripted => {
+                self.offset = self.script.value(now);
+                self.velocity = self.script.velocity(now);
+                if self.script.settle(now) {
+                    true
+                } else {
+                    self.offset = self.script.target();
+                    self.velocity = 0.0;
+                    self.mode = AxisMode::Idle;
+                    false
+                }
+            }
             AxisMode::WheelSmooth {
                 start_at,
                 from,
@@ -742,6 +812,49 @@ fn advance_cross_drift(mut drift: f32, d_cross: f32, d_primary: f32) -> f32 {
     }
 }
 
+/// Where a scroll request puts an element inside the viewport, as CSS `scrollIntoView`'s
+/// `block` and `inline` options.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ScrollAlign {
+    /// Moves as little as shows the element, and not at all when it already shows.
+    #[default]
+    Nearest,
+    /// Lines the element's start up with the viewport's.
+    Start,
+    /// Centers the element.
+    Center,
+    /// Lines the element's end up with the viewport's.
+    End,
+}
+
+/// What a scroll container scrolls to when the application asks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ScrollTarget {
+    /// These offsets from the start of the content, along the axes given.
+    Offset {
+        /// The horizontal offset, or `None` to leave it.
+        x: Option<f32>,
+        /// The vertical offset, or `None` to leave it.
+        y: Option<f32>,
+    },
+    /// Wherever shows `bounds`, in window coordinates as last laid out, as `align` asks.
+    Show {
+        /// The rectangle to show.
+        bounds: Bounds,
+        /// Where it lands.
+        align: ScrollAlign,
+    },
+}
+
+/// A scroll the application asked for: where to, and how to get there.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScrollRequest {
+    /// Where to scroll.
+    pub target: ScrollTarget,
+    /// How the view moves there.
+    pub transition: Transition,
+}
+
 /// Retained state for a 2D scrollable container, including scrollbar fade and drag state.
 #[derive(Clone, Debug, Default)]
 pub struct ScrollState {
@@ -829,6 +942,78 @@ impl ScrollState {
             moved |= (phys.offset - before).abs() >= 0.01;
         }
         moved
+    }
+
+    /// Moves to the offsets given, along the axes given, with `transition`; see
+    /// [`AxisPhysics::animate_to`]. Returns whether anything moves.
+    pub fn scroll_to(
+        &mut self,
+        (x, y): (Option<f32>, Option<f32>),
+        transition: &Transition,
+        now: Instant,
+        reduce_motion: bool,
+    ) -> bool {
+        let mut moved = false;
+        for (phys, target) in [(&mut self.x, x), (&mut self.y, y)] {
+            let Some(target) = target else {
+                continue;
+            };
+            let before = phys.target();
+            phys.animate_to(target, transition, now, reduce_motion);
+            moved |= (phys.target() - before).abs() >= 0.01 || phys.is_animating();
+        }
+        if moved {
+            self.poke_scrollbar(now);
+        }
+        moved
+    }
+
+    /// The offsets that show `target`, a rectangle in window coordinates as last laid out,
+    /// inside `viewport` as `align` asks, along the `axes` that overflow; `None` for an axis
+    /// that need not move. The layout used the offset snapped at `scale`.
+    pub fn offsets_showing(
+        &self,
+        viewport: Bounds,
+        target: Bounds,
+        align: ScrollAlign,
+        axes: ScrollAxes,
+        scale: f32,
+    ) -> (Option<f32>, Option<f32>) {
+        let (laid_x, laid_y) = self.snapped_offset(scale);
+        let offset_along =
+            |allowed: bool, phys: &AxisPhysics, laid: f32, view: (f32, f32), span: (f32, f32)| {
+                if !allowed || !phys.overflows() {
+                    return None;
+                }
+                let shift = match align {
+                    ScrollAlign::Nearest => reveal_shift(view, span),
+                    ScrollAlign::Start => span.0 - view.0,
+                    ScrollAlign::Center => (span.0 + span.1 / 2.0) - (view.0 + view.1 / 2.0),
+                    ScrollAlign::End => (span.0 + span.1) - (view.0 + view.1),
+                };
+                (shift.abs() >= 0.01).then(|| (laid + shift).clamp(0.0, phys.max_scroll))
+            };
+        (
+            offset_along(
+                axes.horizontal(),
+                &self.x,
+                laid_x,
+                (viewport.x, viewport.width),
+                (target.x, target.width),
+            ),
+            offset_along(
+                axes.vertical(),
+                &self.y,
+                laid_y,
+                (viewport.y, viewport.height),
+                (target.y, target.height),
+            ),
+        )
+    }
+
+    /// Where the view is heading along both axes; see [`AxisPhysics::target`].
+    pub fn target(&self) -> (f32, f32) {
+        (self.x.target(), self.y.target())
     }
 
     /// Whether either axis is actively flinging.

@@ -10,10 +10,12 @@ use std::{
     sync::OnceLock,
     time::{Duration, Instant},
 };
-use thornyui::{Bounds, Quad, geometry::coordinate};
+use thornyui::{Bounds, Quad, anim::Transition, geometry::coordinate};
 
 /// The thickness of a slider's or progress bar's track.
 const TRACK: f32 = 4.0;
+/// How a progress bar's fill moves to each new value.
+const PROGRESS_MOTION: Transition = Transition::millis(300);
 /// The diameter of a slider's thumb.
 const THUMB: f32 = 18.0;
 /// How long an indeterminate progress bar or a spinner takes for one cycle.
@@ -292,7 +294,10 @@ impl<M> Widget<M> for ProgressBar {
         cx.scene()
             .quad(Quad::filled(track, theme.control_fill).rounded(TRACK / 2.0));
         let (start, length) = if let Some(value) = self.value {
-            (0.0, value)
+            (
+                0.0,
+                cx.animate("value", value, &PROGRESS_MOTION).clamp(0.0, 1.0),
+            )
         } else {
             cx.request_repaint_at(cx.now() + FRAME);
             // A third of the track sweeping from beyond the start to beyond the end.

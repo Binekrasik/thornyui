@@ -16,6 +16,10 @@ name = "headless"
 path = "headless.rs"
 
 [[example]]
+name = "animations"
+path = "animations.rs"
+
+[[example]]
 name = "counter"
 path = "counter.rs"
 

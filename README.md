@@ -5,13 +5,34 @@ controls, panel materials, typography, glyphs, icon decoding, and analytic drop 
 
 Controls paint into a `Scene`, a display list of boxes (per-corner radii,
 borders and linear gradients), soft shadows, images, icons and text, clipped
-to rounded rectangles. `Renderer` draws a scene into any wgpu texture, such as
+to rounded rectangles and faded in opacity groups, which blend what they hold
+as one picture, as CSS `opacity` does. `Renderer` draws a scene into any wgpu texture, such as
 a window surface's current frame. `Headless` owns its own device and returns
 frames as images, so it works with no window or display. `software::render`
 draws the same scene with the CPU, for machines without a working graphics
 device. Both blend colors as sRGB values and agree to within a few levels.
 `software::damage` finds the pixels two scenes draw differently, and
 `software::render_region` redraws only those.
+
+`thornyui::anim` holds what animations are made of, evaluated in closed form
+from their start so motion is the same at any frame rate:
+
+- `Easing`: the CSS curves (`cubic-bezier()`, `steps()`, `linear()` stops and
+  the named `ease` curves) and the in, out and in-out families from sine to
+  elastic and bounce.
+- `Spring`: a damped spring, described by its physical constants or by
+  response and damping ratio. It keeps the velocity it is handed.
+- `Transition`: instant, timed with an easing, or on a spring, after an
+  optional delay.
+- `Animated<T>`: a value moving toward its target. A new target never makes it
+  jump: timed motion blends additively and springs keep their velocity, and
+  motion in flight carries on while something else, such as a finger, moves
+  the target directly. Numbers, points, `Bounds`, `Corners` and `Rgba`
+  (blended premultiplied) animate, and so does any type that implements
+  `Animatable`.
+- `Keyframes<T>`: a timeline through several values with iterations and
+  directions, as CSS `@keyframes`, sampled by time or by a progress such as a
+  scroll position.
 
 wgpu draws with Vulkan or OpenGL ES by default; the `metal` and `dx12`
 features add the other backends.
@@ -85,6 +106,35 @@ it by default; `Overflow::Auto` instead scrolls the whole view once it
 overflows. `list_view`, `virtual_list` and `carousel` enable smooth kinetic
 scrolling and trackpad / touch / stylus overscroll bounce by default.
 
+### Animation
+
+`motion` wraps any element and animates it:
+
+- Layout changes: when a rebuild or a resize puts the element somewhere else
+  or gives it another size, it moves and resizes there on a spring or curve,
+  laying out its content at every step, so text rewraps instead of stretching.
+  Scrolling and animated ancestors do not count as moving. Give elements a key
+  where siblings come and go, and lists reorder, grow and shrink smoothly.
+- Poses on top of layout: an entrance, an exit that can collapse the element's
+  space, keyframes that play when a trigger changes, and scroll-driven
+  effects that follow the element's place in the viewport, like CSS
+  `animation-timeline: view()`.
+- Dragging: the element follows a mouse, finger or stylus exactly, even while
+  its layout animates, and when let go it springs back to its place with the
+  speed it was thrown at.
+
+A moving element's offset snaps to whole physical pixels, so every frame draws
+the same pixels as at rest, shifted. Fading goes through opacity groups.
+
+Any widget can animate what it paints or lays out with `PaintCx::animate` and
+`LayoutCx::animate`, CSS `transition` for a single value. The built-in buttons
+fade their hover and press overlays, toggles spring between on and off, and
+progress bars glide to each new value. `Ui::scroll_to` and
+`Ui::scroll_into_view` scroll a container with any transition, carrying the
+momentum of a fling in progress; input from the user takes over at any moment.
+A `Ui` set to reduce motion settles every animation at once. Windows draw
+frames only while something moves.
+
 ### Pointing devices
 
 A `Ui` keeps a mouse or trackpad, a touchscreen and a stylus apart, and widgets
@@ -124,7 +174,8 @@ fonts, the system's fonts are scanned only once text needs a character the
 bundled font lacks.
 
 `AppContext` also runs timers (`after`, `every`), background tasks (`spawn`),
-and hands out a `Proxy` that other threads use to send messages. The
+scrolls with `scroll_to` and `scroll_into_view`, and hands out a `Proxy` that
+other threads use to send messages. The
 application and its windows live in an `AppHost`, which knows nothing about
 Wayland: `run` is its Wayland platform, and other platforms, such as a
 compositor showing ThornyUI windows in its own process, can drive an `AppHost`
@@ -144,10 +195,13 @@ come and go through `App::output_event`, and windows draw with the CPU into
 shared memory when the graphics device is missing or lost, redrawing only
 what changed since the frame each buffer holds.
 
-`cargo run --example counter` opens a small example window, and
+`cargo run --example counter` opens a small example window,
 `cargo run --example text_and_scroll` showcases multi-line labels, input
 boxes, physics scrolling, overscroll bounce, scrollbars, and surface overflow
-behavior.
+behavior, and `cargo run --example animations` tours easing curves and
+springs, a card to drag while it resizes and floats on its own, a list that
+animates insertions, removals and reordering, scroll-driven effects with
+animated scrolling, and the controls' transitions.
 
 ### Windows
 

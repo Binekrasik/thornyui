@@ -75,6 +75,8 @@ pub(super) fn server_decorations(session: &mut Session) -> Result<(), String> {
     let (x, y) = reset.center();
     driver.move_to(x, y)?;
     session.expect_frame(1, 1280, 720, 1.0)?;
+    // Buttons fade their hover overlay in; sample it once the fade is over.
+    std::thread::sleep(std::time::Duration::from_millis(250));
     if let (Some(idle), Some(hovered)) = (&idle, session.screenshot("hovered")?) {
         let sample = (reset.x + 3.0, reset.y + 3.0);
         let (before, after) = (
@@ -143,6 +145,9 @@ pub(super) fn server_decorations(session: &mut Session) -> Result<(), String> {
     session.expect_line("app 1 scale 2")?;
     session.expect_line("app 1 resized 640 360")?;
     session.expect_frame(1, 1280, 720, 2.0)?;
+    // The pointer stays put on the output while the layout halves, so a button can be hovered
+    // for a moment; let its hover overlay fade out.
+    std::thread::sleep(std::time::Duration::from_millis(250));
     if let Some(shot) = session.screenshot("scaled")? {
         shot.expect(
             "at scale 2 the primary button",

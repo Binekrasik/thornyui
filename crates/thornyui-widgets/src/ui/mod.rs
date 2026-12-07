@@ -18,6 +18,7 @@ mod element;
 pub(crate) mod state;
 pub(crate) mod tree;
 
+pub(crate) use context::Frame;
 pub use context::{EventCx, LayoutCx, PaintCx};
 pub use element::{Element, Widget, WidgetExt};
 pub use state::StateView;
@@ -27,18 +28,19 @@ use crate::{
         Cursor, Event, Input, Key, KeyEvent, Modifiers, PointerButton, PointerKind, ScrollEvent,
         ScrollSource, Stylus, TouchEvent, TouchPhase,
     },
+    scroll::{ScrollAlign, ScrollRequest, ScrollState, ScrollTarget},
     text_edit::CursorBlink,
     window::{WindowRequest, WindowState},
 };
 use context::{Effects, EventInfo, FocusRequest, Interaction};
 use element::{AnyMessage, Erased, Node, map_messages};
-use state::States;
+use state::{Animations, States};
 use std::{
     collections::HashMap,
     marker::PhantomData,
     time::{Duration, Instant},
 };
-use thornyui::{Bounds, Glyphs, Scene, TextSystem, Theme};
+use thornyui::{Bounds, Glyphs, Scene, TextSystem, Theme, anim::Transition};
 
 /// The longest gap between two presses that still counts them as one multiple click.
 pub const MULTI_CLICK_INTERVAL: Duration = Duration::from_millis(500);
@@ -291,8 +293,11 @@ pub struct Ui<M> {
     stylus: Option<StylusPointer>,
     modifiers: Modifiers,
     states: States,
+    anims: Animations,
     fx: Effects,
     needs_layout: bool,
+    /// Widgets whose layout animations this frame's layout advances.
+    relayout: std::collections::HashSet<WidgetId>,
     /// Whether focus may sit in a subtree a modal layer now covers, to check after layout.
     check_focus: bool,
     reduce_motion: bool,
@@ -325,11 +330,13 @@ impl<M: 'static> Ui<M> {
             stylus: None,
             modifiers: Modifiers::default(),
             states: States::default(),
+            anims: Animations::default(),
             fx: Effects {
                 repaint: true,
                 ..Effects::default()
             },
             needs_layout: true,
+            relayout: std::collections::HashSet::new(),
             check_focus: false,
             reduce_motion: false,
             cursor_blink: CursorBlink::default(),
@@ -340,7 +347,8 @@ impl<M: 'static> Ui<M> {
         }
     }
 
-    /// Configures whether scroll and bounce animations settle immediately.
+    /// Configures whether animations settle immediately: scrolling, bounces, layout animations
+    /// and the values widgets animate.
     pub const fn set_reduce_motion(&mut self, reduce: bool) {
         self.reduce_motion = reduce;
     }
@@ -359,9 +367,10 @@ impl<M: 'static> Ui<M> {
         self.cursor_blink
     }
 
-    /// Whether any widget has requested an animation frame.
+    /// Whether any widget has requested an animation frame or has an animated value that is
+    /// still moving.
     pub fn is_animating(&self) -> bool {
-        !self.fx.animating.is_empty()
+        !self.fx.animating.is_empty() || !self.fx.relayout.is_empty() || self.fx.paint_animating
     }
 
     /// The next low-frequency deadline: the next text cursor blink flip, or the earliest
@@ -488,6 +497,8 @@ impl<M: 'static> Ui<M> {
         }
         let seen = &mounted.seen;
         self.states.retain(seen);
+        self.anims.retain(seen);
+        self.fx.relayout.retain(|id| seen.contains(id));
         self.fx.ime_cursors.retain(|id, _| seen.contains(id));
         self.fx.arrange.retain(|id| seen.contains(id));
         self.fx.animating.retain(|id| seen.contains(id));
@@ -529,21 +540,34 @@ impl<M: 'static> Ui<M> {
 
     /// Lays the tree out to the window's size if anything changed since the last layout.
     pub fn layout(&mut self, text: &mut TextSystem) {
-        if self.needs_layout {
-            self.needs_layout = false;
+        if self.needs_layout || !self.relayout.is_empty() {
+            let full = std::mem::take(&mut self.needs_layout);
+            let relayout = std::mem::take(&mut self.relayout);
             self.fx.arrange.clear();
             self.fx.repaint = true;
             let Some(root) = self.root.as_mut() else {
                 return;
             };
-            tree::forget_measurements(root);
+            if full {
+                tree::forget_measurements(root);
+            } else {
+                // Only the animating widgets and their ancestors measure again.
+                for id in relayout {
+                    tree::forget_path(root, id);
+                }
+            }
             let mut cx = LayoutCx {
                 text,
                 theme: &self.theme,
                 window: &self.window,
-                states: &self.states,
+                states: &mut self.states,
+                anims: &mut self.anims,
+                fx: &mut self.fx,
                 id: root.id,
                 scale: self.scale,
+                now: self.last_now,
+                reduce_motion: self.reduce_motion,
+                frame: Frame::default(),
             };
             root.measure(&mut cx, self.size);
             root.arrange(
@@ -559,15 +583,24 @@ impl<M: 'static> Ui<M> {
                     text,
                     theme: &self.theme,
                     window: &self.window,
-                    states: &self.states,
+                    states: &mut self.states,
+                    anims: &mut self.anims,
+                    fx: &mut self.fx,
                     id: root.id,
                     scale: self.scale,
+                    now: self.last_now,
+                    reduce_motion: self.reduce_motion,
+                    frame: Frame::default(),
                 };
-                for id in ids {
+                for &id in &ids {
                     if let Some(node) = tree::find_mut(root, id) {
                         let bounds = node.bounds;
+                        cx.frame = node.frame;
                         node.arrange(&mut cx, bounds);
                     }
+                }
+                for id in ids {
+                    tree::refresh_reach(root, id);
                 }
             }
             self.refresh_hover(text);
@@ -637,9 +670,14 @@ impl<M: 'static> Ui<M> {
     /// Returns whether any widget requested a paint or arrangement.
     pub fn animate_at(&mut self, now: Instant, text: &mut TextSystem) -> bool {
         self.last_now = now;
-        if self.fx.animating.is_empty() {
+        if !self.is_animating() {
             return false;
         }
+        if std::mem::take(&mut self.fx.paint_animating) {
+            self.fx.repaint = true;
+        }
+        // Layout animations that were moving at the last layout advance in this one.
+        self.relayout.extend(self.fx.relayout.drain());
         self.layout(text);
         let ids: Vec<WidgetId> = self.fx.animating.drain().collect();
         for id in ids {
@@ -673,14 +711,18 @@ impl<M: 'static> Ui<M> {
             window: &self.window,
             interaction: self.interaction,
             states: &self.states,
+            anims: &mut self.anims,
             id: root.id,
             bounds: root.bounds,
             now: self.last_now,
+            reduce_motion: self.reduce_motion,
             cursor_blink: self.cursor_blink,
             repaint_at: None,
+            animating: false,
         };
         root.paint(&mut cx);
         self.paint_wake = cx.repaint_at;
+        self.fx.paint_animating = cx.animating;
     }
 
     /// Routes `input` to widgets and returns what none of them handled.
@@ -1584,6 +1626,90 @@ impl<M: 'static> Ui<M> {
         let now = self.last_now;
         self.reveal(id, now, text);
         true
+    }
+
+    /// Scrolls the scroll container named `name` to `x` and `y`, offsets from the start of its
+    /// content, with `transition`; `None` leaves an axis where it is. Returns whether the
+    /// container exists and moves.
+    pub fn scroll_to(
+        &mut self,
+        name: &str,
+        (x, y): (Option<f32>, Option<f32>),
+        transition: &Transition,
+        text: &mut TextSystem,
+    ) -> bool {
+        self.layout(text);
+        let Some(id) = self.find_named(name).map(|(id, _)| id) else {
+            return false;
+        };
+        let request = ScrollRequest {
+            target: ScrollTarget::Offset { x, y },
+            transition: transition.clone(),
+        };
+        let now = self.last_now;
+        let status = self.dispatch_at(id, &Event::ScrollTo(request), now, PointerKind::Mouse, text);
+        self.layout(text);
+        status == Status::Handled
+    }
+
+    /// Scrolls every scroll container around the element named `name`, innermost first, so the
+    /// element shows where `align` asks, with `transition`, like CSS `scrollIntoView`. Returns
+    /// whether the element exists.
+    ///
+    /// Each container aims for where the element will be once the containers inside it arrive,
+    /// so nested containers move at the same time.
+    pub fn scroll_into_view(
+        &mut self,
+        name: &str,
+        align: ScrollAlign,
+        transition: &Transition,
+        text: &mut TextSystem,
+    ) -> bool {
+        self.layout(text);
+        let Some(id) = self.find_named(name).map(|(id, _)| id) else {
+            return false;
+        };
+        let now = self.last_now;
+        let mut path = self.path_to(id);
+        path.pop();
+        // How far the containers already asked will move the element once they arrive.
+        let mut pending = (0.0, 0.0);
+        for container in path.into_iter().rev() {
+            let Some(bounds) = self.find(id).map(|node| node.bounds) else {
+                break;
+            };
+            let before = self.scroll_target(container);
+            let request = ScrollRequest {
+                target: ScrollTarget::Show {
+                    bounds: Bounds::new(
+                        bounds.x - pending.0,
+                        bounds.y - pending.1,
+                        bounds.width,
+                        bounds.height,
+                    ),
+                    align,
+                },
+                transition: transition.clone(),
+            };
+            self.dispatch_at(
+                container,
+                &Event::ScrollTo(request),
+                now,
+                PointerKind::Mouse,
+                text,
+            );
+            if let (Some(before), Some(after)) = (before, self.scroll_target(container)) {
+                pending.0 += after.0 - before.0;
+                pending.1 += after.1 - before.1;
+            }
+        }
+        self.layout(text);
+        true
+    }
+
+    /// Where the scroll container `id` is heading, if it keeps a [`ScrollState`].
+    fn scroll_target(&self, id: WidgetId) -> Option<(f32, f32)> {
+        self.states.get::<ScrollState>(id).map(ScrollState::target)
     }
 
     // Delivery.

@@ -1,5 +1,6 @@
 //! Retained widgets for ThornyUI: a widget tree with layout, input routing, keyboard focus,
-//! physics scrolling, text editing and window decorations, independent of any window system.
+//! physics scrolling, animation, text editing and window decorations, independent of any window
+//! system.
 //!
 //! An application builds a tree of [`Element`]s from its state whenever the state changes. A
 //! [`Ui`] gives each element an identity from its place in the tree, so hover, press, focus and
@@ -10,6 +11,10 @@
 //! The [`widgets`] module holds the built-in widgets: text labels, buttons, text fields, stacks,
 //! scroll views, lists, carousels and the pieces of a title bar. Any type that implements
 //! [`Widget`] works next to them.
+//!
+//! [`widgets::motion`] animates any element's layout changes, entrance, exit and drags, and
+//! [`PaintCx::animate`] and [`LayoutCx::animate`] let a widget animate any value it paints or
+//! lays out; see [`thornyui::anim`] for the curves and springs.
 //!
 //! # Hosting a `Ui`
 //!
@@ -68,7 +73,9 @@ pub use event::{
     Cursor, Event, Input, Key, KeyCode, KeyEvent, Modifiers, PointerButton, PointerKind,
     ScrollEvent, ScrollSource, ScrollUnit, Stylus, StylusTool, TouchEvent, TouchPhase,
 };
-pub use scroll::{ScrollAxes, ScrollPolicy, ScrollbarVisibility};
+pub use scroll::{
+    ScrollAlign, ScrollAxes, ScrollPolicy, ScrollRequest, ScrollTarget, ScrollbarVisibility,
+};
 pub use text_edit::CursorBlink;
 pub use thornyui;
 pub use ui::{

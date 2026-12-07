@@ -84,6 +84,42 @@ pub(crate) fn forget_measurements(node: &mut Node) {
     }
 }
 
+/// Clears the remembered measurements of `id` and its ancestors under `node`, so the next
+/// layout measures them again while the rest of the tree keeps its measurements. Returns
+/// whether `id` is under `node`.
+pub(crate) fn forget_path(node: &mut Node, id: WidgetId) -> bool {
+    if node.id == id {
+        node.measured.clear();
+        return true;
+    }
+    for index in 0..node.widget.child_count() {
+        if let Some(child) = node.widget.child_mut(index)
+            && forget_path(child, id)
+        {
+            node.measured.clear();
+            return true;
+        }
+    }
+    false
+}
+
+/// Recomputes the reach of `id`'s ancestors under `node` after `id` was arranged again by
+/// itself. Returns whether `id` is under `node`.
+pub(crate) fn refresh_reach(node: &mut Node, id: WidgetId) -> bool {
+    if node.id == id {
+        return true;
+    }
+    for index in 0..node.widget.child_count() {
+        if let Some(child) = node.widget.child_mut(index)
+            && refresh_reach(child, id)
+        {
+            node.refresh_reach();
+            return true;
+        }
+    }
+    false
+}
+
 /// The live children of `node`, topmost first: inert children under a modal layer are left
 /// out.
 fn live_children_rev(node: &Node) -> impl Iterator<Item = &Node> {
@@ -94,33 +130,43 @@ fn live_children_rev(node: &Node) -> impl Iterator<Item = &Node> {
 }
 
 /// The interactive widget at `(x, y)`, topmost first.
+///
+/// A descendant that an animation moved out of its parent's bounds still takes the pointer
+/// where it shows, unless an ancestor clips it.
 pub(crate) fn hit(node: &Node, x: f32, y: f32, states: &States) -> Option<WidgetId> {
-    if !node.bounds.contains(x, y) {
+    if !node.reach.contains(x, y) {
         return None;
     }
-    if node
-        .widget
-        .captures_pointer_at(node.bounds, x, y, StateView::new(states, node.id))
+    let inside = node.bounds.contains(x, y);
+    if inside
+        && node
+            .widget
+            .captures_pointer_at(node.bounds, x, y, StateView::new(states, node.id))
     {
         return Some(node.id);
     }
     live_children_rev(node)
         .find_map(|child| hit(child, x, y, states))
-        .or_else(|| node.widget.interactive().then_some(node.id))
+        .or_else(|| (inside && node.widget.interactive()).then_some(node.id))
 }
 
 /// Pushes the identities of the elements at `(x, y)`, from `node` down to the topmost leaf.
 pub(crate) fn hit_path(node: &Node, x: f32, y: f32, path: &mut Vec<WidgetId>) -> bool {
-    if !node.bounds.contains(x, y) {
+    if !node.reach.contains(x, y) {
         return false;
     }
     path.push(node.id);
+    let mut found = node.bounds.contains(x, y);
     for child in live_children_rev(node) {
         if hit_path(child, x, y, path) {
+            found = true;
             break;
         }
     }
-    true
+    if !found {
+        path.pop();
+    }
+    found
 }
 
 pub(crate) fn find(node: &Node, id: WidgetId) -> Option<&Node> {

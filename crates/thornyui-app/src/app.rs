@@ -1,6 +1,6 @@
 //! The application model: state, messages, and per-window views and details.
 use crate::{
-    Element, Size,
+    Element, ScrollAlign, Size,
     event::KeyEvent,
     host::{HostWindow, Inbox, Proxy, Tasks, TimerId, Timers},
     output::{Output, OutputEvent},
@@ -13,7 +13,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use thornyui::{Bounds, TextSystem, Theme, ThemeOptions, Transparency};
+use thornyui::{Bounds, TextSystem, Theme, ThemeOptions, Transparency, anim::Transition};
 
 pub use crate::host::Cancellation;
 
@@ -112,6 +112,8 @@ pub(crate) enum Command {
     Focus(WindowId, String),
     ClearFocus(WindowId),
     Reveal(WindowId, String),
+    ScrollTo(WindowId, String, (Option<f32>, Option<f32>), Transition),
+    ScrollIntoView(WindowId, String, ScrollAlign, Transition),
 }
 
 /// What [`App::start`] and [`App::update`] can ask of the runtime, and what they can learn from
@@ -181,6 +183,38 @@ impl<M: 'static> AppContext<'_, M> {
     /// once this update's views are built.
     pub fn reveal(&mut self, window: WindowId, name: impl Into<String>) {
         self.commands.push(Command::Reveal(window, name.into()));
+    }
+
+    /// Scrolls the scroll container named `name` in `window` to the offsets `x` and `y` from the
+    /// start of its content with `transition`, once this update's views are built; `None`
+    /// leaves an axis where it is. Scrolling by the user takes over from it.
+    pub fn scroll_to(
+        &mut self,
+        window: WindowId,
+        name: impl Into<String>,
+        (x, y): (Option<f32>, Option<f32>),
+        transition: Transition,
+    ) {
+        self.commands
+            .push(Command::ScrollTo(window, name.into(), (x, y), transition));
+    }
+
+    /// Scrolls every scroll container around the element named `name` in `window` so it shows
+    /// where `align` asks, with `transition`, like CSS `scrollIntoView`, once this update's
+    /// views are built.
+    pub fn scroll_into_view(
+        &mut self,
+        window: WindowId,
+        name: impl Into<String>,
+        align: ScrollAlign,
+        transition: Transition,
+    ) {
+        self.commands.push(Command::ScrollIntoView(
+            window,
+            name.into(),
+            align,
+            transition,
+        ));
     }
 
     /// The window whose widget or event produced the message being applied, or `None` in

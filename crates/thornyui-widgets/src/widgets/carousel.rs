@@ -198,7 +198,12 @@ impl<M> Widget<M> for Carousel<M> {
                 };
                 (h, oy)
             };
-            item.arrange(cx, Bounds::new(x, y_start + offset_y, measured.width, h));
+            cx.arrange_scrolled(
+                item,
+                Bounds::new(x, y_start + offset_y, measured.width, h),
+                bounds,
+                (ox, 0.0),
+            );
             x += measured.width + self.spacing;
         }
     }

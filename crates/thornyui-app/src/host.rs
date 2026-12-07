@@ -682,6 +682,20 @@ impl<A: App> AppHost<A> {
                 Command::Reveal(id, name) => self.with_ui(id, |ui, text| {
                     ui.reveal_named(&name, text);
                 }),
+                Command::ScrollTo(id, name, offsets, transition) => {
+                    self.with_ui(id, |ui, text| {
+                        if !ui.scroll_to(&name, offsets, &transition, text) {
+                            log::debug!("window {id} has no scroll container {name:?} to move");
+                        }
+                    });
+                }
+                Command::ScrollIntoView(id, name, align, transition) => {
+                    self.with_ui(id, |ui, text| {
+                        if !ui.scroll_into_view(&name, align, &transition, text) {
+                            log::warn!("window {id} has no element named {name:?} to show");
+                        }
+                    });
+                }
             }
         }
     }

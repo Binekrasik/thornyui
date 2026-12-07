@@ -7,6 +7,7 @@ mod grid;
 mod layers;
 mod list_view;
 mod media;
+mod motion;
 mod range;
 mod scroll_view;
 mod stack;
@@ -26,6 +27,7 @@ pub use grid::{Grid, ZStack, grid, zstack};
 pub use layers::{Layer, Layers, Placement, Side, layers};
 pub use list_view::{ListView, list_view};
 pub use media::{Canvas, Fit, IconView, ImageView, Painter, canvas, icon, image};
+pub use motion::{DragPhase, DragUpdate, Enter, Motion, Pose, motion};
 pub use range::{ProgressBar, Slider, Spinner, progress_bar, slider, spinner};
 pub use scroll_view::{ScrollView, scroll_view};
 pub use stack::{Align, Spacer, Stack, hstack, spacer, vstack};
@@ -39,8 +41,41 @@ pub use window_button::{WindowButton, WindowControl, window_button};
 
 use crate::ui::{Element, PaintCx};
 use thornyui::{
-    Bounds, FontWeight, Rgba, TextAlign as LayoutAlign, TextStyle, TextWrap, theme::LINE_HEIGHT,
+    Bounds, FontWeight, Rgba, TextAlign as LayoutAlign, TextStyle, TextWrap,
+    anim::{Spring, Transition},
+    controls::focus_ring,
+    theme::LINE_HEIGHT,
 };
+
+/// How the built-in controls' hover and press overlays fade in and out.
+pub(crate) const HOVER_FADE: Transition = Transition::millis(120);
+
+/// How the built-in toggles move between on and off.
+pub(crate) const TOGGLE_MOTION: Transition = Transition::spring(Spring::SNAPPY);
+
+/// `color` with its alpha scaled by `level`, from 0 to 1.
+pub(crate) fn faded(mut color: Rgba, level: f32) -> Rgba {
+    color.alpha *= level.clamp(0.0, 1.0);
+    color
+}
+
+/// What [`thornyui::controls::flat_control`] draws over a control, with the selection and hover
+/// overlays fading in and out.
+pub(crate) fn control_overlays(cx: &mut PaintCx<'_>, bounds: Bounds, hover: Rgba) {
+    let state = cx.control_state();
+    let theme = cx.theme();
+    let pressed = cx.animate("press", f32::from(u8::from(state.selected)), &HOVER_FADE);
+    let hovered = cx.animate("hover", f32::from(u8::from(state.hovered)), &HOVER_FADE);
+    if pressed > 0.0 {
+        cx.scene().fill(bounds, faded(theme.selected, pressed));
+    }
+    if hovered > 0.0 {
+        cx.scene().fill(bounds, faded(hover, hovered));
+    }
+    if state.focused {
+        focus_ring(cx.scene(), bounds, theme);
+    }
+}
 
 macro_rules! into_element {
     ($($widget:ident $(<$message:ident>)? $(where $bound:path)?),* $(,)?) => {$(
@@ -81,6 +116,7 @@ into_element!(
     IconView,
     ImageView,
     Canvas,
+    Motion<M>,
 );
 
 /// Where a line of text sits horizontally in its bounds.

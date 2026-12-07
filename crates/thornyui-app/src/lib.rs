@@ -98,9 +98,9 @@ pub use thornyui_widgets;
 pub use thornyui_widgets::{
     Axis, ClipboardRequest, Cursor, CursorBlink, Element, Event, EventCx, Input, Key, KeyEvent,
     LayoutCx, MULTI_CLICK_DISTANCE, MULTI_CLICK_INTERVAL, Modifiers, PaintCx, PointerButton,
-    PointerKind, ScrollAxes, ScrollEvent, ScrollPolicy, ScrollSource, ScrollUnit,
-    ScrollbarVisibility, Size, Status, Stylus, StylusTool, Ui, Unhandled, Widget, WidgetExt,
-    WidgetId, event, hstack, scroll, text_edit, vstack, widgets,
+    PointerKind, ScrollAlign, ScrollAxes, ScrollEvent, ScrollPolicy, ScrollRequest, ScrollSource,
+    ScrollTarget, ScrollUnit, ScrollbarVisibility, Size, Status, Stylus, StylusTool, Ui, Unhandled,
+    Widget, WidgetExt, WidgetId, event, hstack, scroll, text_edit, vstack, widgets,
 };
 pub use window::{
     Decorations, Overflow, ResizeEdge, WindowAction, WindowRequest, WindowState, decorate,

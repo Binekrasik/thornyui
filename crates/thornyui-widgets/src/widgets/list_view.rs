@@ -183,7 +183,12 @@ impl<M> Widget<M> for ListView<M> {
                 };
                 (w, ox)
             };
-            item.arrange(cx, Bounds::new(x_start + offset_x, y, w, measured.height));
+            cx.arrange_scrolled(
+                item,
+                Bounds::new(x_start + offset_x, y, w, measured.height),
+                bounds,
+                (0.0, oy),
+            );
             y += measured.height + self.spacing;
         }
     }

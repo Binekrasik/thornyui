@@ -1,11 +1,9 @@
-use super::{TextAlign, draw_line};
+use super::{TextAlign, control_overlays, draw_line};
 use crate::{
     event::{Event, Key, PointerButton},
     ui::{EventCx, LayoutCx, PaintCx, Size, Status, Widget},
 };
-use thornyui::{
-    Rgba, controls::flat_control, geometry::coordinate, rgba, text::FontWeight, theme::TEXT_CONTROL,
-};
+use thornyui::{Rgba, geometry::coordinate, rgba, text::FontWeight, theme::TEXT_CONTROL};
 
 const PADDING: f32 = 12.0;
 const MIN_WIDTH: f32 = 64.0;
@@ -78,8 +76,7 @@ impl<M: Clone + 'static> Widget<M> for Button<M> {
         }
         cx.scene().fill(bounds, fill);
         if self.enabled() {
-            let state = cx.control_state();
-            flat_control(cx.scene(), bounds, theme, state);
+            control_overlays(cx, bounds, theme.hover);
         }
         draw_line(
             cx,

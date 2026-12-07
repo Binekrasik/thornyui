@@ -248,14 +248,16 @@ impl<M> Widget<M> for VirtualList<M> {
             )]
             let top = (index * f64::from(pitch)) as f32;
             row.measure(cx, proposal);
-            row.arrange(
-                cx,
+            cx.arrange_scrolled(
+                row,
                 Bounds::new(
                     bounds.x,
                     bounds.y + top - offset,
                     bounds.width,
                     self.row_height,
                 ),
+                bounds,
+                (0.0, offset),
             );
         }
     }

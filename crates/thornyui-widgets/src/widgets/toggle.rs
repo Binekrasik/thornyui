@@ -2,14 +2,14 @@
 //!
 //! Each activates on a primary click released over it and on Space or Enter while focused, and
 //! is disabled until it has a message to send.
-use super::{TextAlign, draw_line};
+use super::{HOVER_FADE, TOGGLE_MOTION, TextAlign, draw_line, faded};
 use crate::{
     event::{Event, Key, PointerButton},
     ui::{EventCx, LayoutCx, PaintCx, Size, Status, Widget},
 };
 use std::rc::Rc;
 use thornyui::{
-    Bounds, Glyph, Quad, Rgba, controls, geometry::coordinate, text::FontWeight,
+    Bounds, Glyph, Quad, Rgba, anim::lerp, controls, geometry::coordinate, text::FontWeight,
     theme::TEXT_CONTROL,
 };
 
@@ -113,21 +113,20 @@ fn paint_label(cx: &mut PaintCx<'_>, bounds: Bounds, label: &str, enabled: bool)
     );
 }
 
-/// The hover and focus overlay over a mark.
+/// The hover and focus overlay over a mark, the overlay fading in and out.
 fn paint_state(cx: &mut PaintCx<'_>, mark: Bounds, radius: f32, enabled: bool) {
     if !enabled {
         return;
     }
     let theme = cx.theme();
     let state = cx.control_state();
-    if state.hovered || state.selected {
-        let overlay = if state.selected {
-            theme.selected
-        } else {
-            theme.hover
-        };
+    let shown = state.hovered || state.selected;
+    let overlay = cx.animate("hover", f32::from(u8::from(shown)), &HOVER_FADE);
+    let pressed = cx.animate("press", f32::from(u8::from(state.selected)), &HOVER_FADE);
+    if overlay > 0.0 {
+        let color = faded(lerp(theme.hover, theme.selected, pressed), overlay);
         cx.scene()
-            .quad(Quad::filled(mark.inset(-4.0, -4.0), overlay).rounded(radius + 4.0));
+            .quad(Quad::filled(mark.inset(-4.0, -4.0), color).rounded(radius + 4.0));
     }
     if state.focused {
         cx.scene().quad(
@@ -136,6 +135,22 @@ fn paint_state(cx: &mut PaintCx<'_>, mark: Bounds, radius: f32, enabled: bool) {
                 .border(2.0, theme.focus),
         );
     }
+}
+
+/// How far a toggle is between off (0) and on (1), springing to each new state.
+fn toggle_level(cx: &mut PaintCx<'_>, on: bool) -> f32 {
+    cx.animate("on", f32::from(u8::from(on)), &TOGGLE_MOTION)
+}
+
+/// An unchecked mark: the control fill with an outline.
+fn empty_mark(cx: &mut PaintCx<'_>, mark: Bounds, radius: f32, alpha: f32, level: f32) {
+    let theme = cx.theme();
+    let border = faded(theme.text_secondary, alpha * (1.0 - level));
+    cx.scene().quad(
+        Quad::filled(mark, faded(theme.control_fill, 1.0 - level))
+            .rounded(radius)
+            .border(1.5, border),
+    );
 }
 
 /// A box that is checked or not, with a label.
@@ -175,22 +190,16 @@ impl<M: 'static> Widget<M> for Checkbox<M> {
         let theme = cx.theme();
         paint_state(cx, mark, 4.0, enabled);
         let alpha = if enabled { 1.0 } else { 0.5 };
-        if self.checked {
-            let mut fill = theme.accent;
-            fill.alpha *= alpha;
+        let level = toggle_level(cx, self.checked).clamp(0.0, 1.0);
+        if level < 1.0 {
+            empty_mark(cx, mark, 4.0, alpha, level);
+        }
+        if level > 0.0 {
+            let fill = faded(theme.accent, alpha * level);
             cx.scene().quad(Quad::filled(mark, fill).rounded(4.0));
-            let mut tick = theme.on_accent;
-            tick.alpha *= alpha;
+            let tick = faded(theme.on_accent, alpha * level);
             let (scene, glyphs) = cx.scene_and_glyphs();
             controls::glyph(scene, glyphs, Glyph::Check, mark, 14, tick);
-        } else {
-            let mut border = theme.text_secondary;
-            border.alpha *= alpha;
-            cx.scene().quad(
-                Quad::filled(mark, theme.control_fill)
-                    .rounded(4.0)
-                    .border(1.5, border),
-            );
         }
         paint_label(cx, label, &self.label, enabled);
     }
@@ -262,23 +271,20 @@ impl<M: Clone + 'static> Widget<M> for Radio<M> {
         let theme = cx.theme();
         paint_state(cx, mark, MARK / 2.0, enabled);
         let alpha = if enabled { 1.0 } else { 0.5 };
-        if self.selected {
-            let mut fill = theme.accent;
-            fill.alpha *= alpha;
+        let level = toggle_level(cx, self.selected);
+        let shown = level.clamp(0.0, 1.0);
+        if shown < 1.0 {
+            empty_mark(cx, mark, MARK / 2.0, alpha, shown);
+        }
+        if shown > 0.0 {
+            let fill = faded(theme.accent, alpha * shown);
             cx.scene()
                 .quad(Quad::filled(mark, fill).rounded(MARK / 2.0));
-            let mut dot = theme.on_accent;
-            dot.alpha *= alpha;
+            // The dot grows into place, overshooting a little on the spring.
+            let inset = 9.0 - 4.0 * level;
+            let dot = faded(theme.on_accent, alpha * shown);
             cx.scene()
-                .quad(Quad::filled(mark.inset(5.0, 5.0), dot).rounded(MARK / 2.0));
-        } else {
-            let mut border = theme.text_secondary;
-            border.alpha *= alpha;
-            cx.scene().quad(
-                Quad::filled(mark, theme.control_fill)
-                    .rounded(MARK / 2.0)
-                    .border(1.5, border),
-            );
+                .quad(Quad::filled(mark.inset(inset, inset), dot).rounded(MARK / 2.0));
         }
         paint_label(cx, label, &self.label, enabled);
     }
@@ -352,24 +358,21 @@ impl<M: 'static> Widget<M> for Switch<M> {
         paint_state(cx, track, TRACK.height / 2.0, enabled);
         let alpha = if enabled { 1.0 } else { 0.5 };
         let inset = (TRACK.height - KNOB) / 2.0;
+        let level = toggle_level(cx, self.on);
+        let shown = level.clamp(0.0, 1.0);
         // The knob sits at the end edge when on, which is the left in right-to-left text.
-        let at_end = self.on != theme.direction.is_rtl();
-        let knob_x = if at_end {
-            track.right() - inset - KNOB
+        let travel = TRACK.width - 2.0 * inset - KNOB;
+        let knob_x = if theme.direction.is_rtl() {
+            track.right() - inset - KNOB - travel * level
         } else {
-            track.x + inset
+            track.x + inset + travel * level
         };
         let knob = Bounds::new(knob_x, track.y + inset, KNOB, KNOB);
-        let (mut fill, mut knob_color) = if self.on {
-            (theme.accent, theme.on_accent)
-        } else {
-            (theme.control_fill, theme.text_secondary)
-        };
-        fill.alpha *= alpha;
-        knob_color.alpha *= alpha;
+        let fill = faded(lerp(theme.control_fill, theme.accent, shown), alpha);
+        let knob_color = faded(lerp(theme.text_secondary, theme.on_accent, shown), alpha);
         let mut quad = Quad::filled(track, fill).rounded(TRACK.height / 2.0);
-        if !self.on {
-            quad = quad.border(1.5, knob_color);
+        if shown < 1.0 {
+            quad = quad.border(1.5, faded(knob_color, 1.0 - shown));
         }
         cx.scene().quad(quad);
         cx.scene()
