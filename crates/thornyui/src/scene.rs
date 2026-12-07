@@ -187,6 +187,82 @@ pub(crate) enum Primitive {
         shadow: Shadow,
         clip: Clip,
     },
+    /// Starts an opacity group: the primitives up to the matching [`Primitive::EndGroup`] draw
+    /// together into transparent pixels over `bounds`, which then blend over what lies below
+    /// at `opacity`. `bounds` covers every pixel the group draws and lies on whole physical
+    /// pixels.
+    BeginGroup {
+        bounds: Bounds,
+        opacity: f32,
+    },
+    /// Ends the innermost opacity group, repeating its bounds and opacity.
+    EndGroup {
+        bounds: Bounds,
+        opacity: f32,
+    },
+}
+
+impl Primitive {
+    /// The logical area the primitive draws in at `scale`, cut by its clip.
+    pub(crate) fn drawn_area(&self, scale: f32) -> Bounds {
+        match self {
+            Self::Quad { quad, clip } => quad.bounds.intersect(clip.bounds),
+            Self::Shadow { shadow, clip } => shadow
+                .bounds
+                .inset(-shadow.blur, -shadow.blur)
+                .intersect(clip.bounds),
+            Self::Image { bounds, clip, .. } | Self::Mask { bounds, clip, .. } => {
+                snapped(*bounds, scale).intersect(clip.bounds)
+            }
+            Self::BeginGroup { bounds, .. } | Self::EndGroup { bounds, .. } => *bounds,
+        }
+    }
+}
+
+/// `bounds` with its corners moved to whole physical pixels, as the renderers place images.
+pub(crate) fn snapped(bounds: Bounds, scale: f32) -> Bounds {
+    let (left, top) = ((bounds.x * scale).round(), (bounds.y * scale).round());
+    let (right, bottom) = (
+        (bounds.right() * scale).round(),
+        (bounds.bottom() * scale).round(),
+    );
+    Bounds::new(
+        left / scale,
+        top / scale,
+        (right - left) / scale,
+        (bottom - top) / scale,
+    )
+}
+
+/// The smallest bounds on whole physical pixels at `scale` that contain `bounds`.
+fn covering_pixels(bounds: Bounds, scale: f32) -> Bounds {
+    let (left, top) = ((bounds.x * scale).floor(), (bounds.y * scale).floor());
+    let (right, bottom) = (
+        (bounds.right() * scale).ceil(),
+        (bounds.bottom() * scale).ceil(),
+    );
+    Bounds::new(
+        left / scale,
+        top / scale,
+        (right - left) / scale,
+        (bottom - top) / scale,
+    )
+}
+
+/// The smallest bounds containing both, ignoring empty ones.
+fn union(a: Option<Bounds>, b: Bounds) -> Option<Bounds> {
+    if b.is_empty() {
+        return a;
+    }
+    Some(a.map_or(b, |a| {
+        let (left, top) = (a.x.min(b.x), a.y.min(b.y));
+        Bounds::new(
+            left,
+            top,
+            a.right().max(b.right()) - left,
+            a.bottom().max(b.bottom()) - top,
+        )
+    }))
 }
 
 impl PartialEq for Primitive {
@@ -233,6 +309,26 @@ impl PartialEq for Primitive {
                     clip: cb,
                 },
             ) => a == b && ca == cb,
+            (
+                Self::BeginGroup {
+                    bounds: a,
+                    opacity: oa,
+                },
+                Self::BeginGroup {
+                    bounds: b,
+                    opacity: ob,
+                },
+            )
+            | (
+                Self::EndGroup {
+                    bounds: a,
+                    opacity: oa,
+                },
+                Self::EndGroup {
+                    bounds: b,
+                    opacity: ob,
+                },
+            ) => a == b && oa == ob,
             _ => false,
         }
     }
@@ -248,6 +344,9 @@ pub struct Scene {
     scale: f32,
     primitives: Vec<Primitive>,
     clips: Vec<Clip>,
+    /// Open opacity groups, innermost last: the index of each one's
+    /// [`Primitive::BeginGroup`], or `None` for a fully opaque group that needs none.
+    groups: Vec<Option<usize>>,
 }
 
 impl PartialEq for Scene {
@@ -269,6 +368,7 @@ impl Scene {
             },
             primitives: Vec::new(),
             clips: Vec::new(),
+            groups: Vec::new(),
         }
     }
 
@@ -281,6 +381,7 @@ impl Scene {
     pub fn clear(&mut self) {
         self.primitives.clear();
         self.clips.clear();
+        self.groups.clear();
     }
 
     /// The number of primitives added.
@@ -320,6 +421,54 @@ impl Scene {
     /// Restores the clip in force before the matching [`Scene::push_clip`].
     pub fn pop_clip(&mut self) {
         self.clips.pop();
+    }
+
+    /// Starts an opacity group: what is drawn until the matching [`Scene::pop_opacity`] draws as
+    /// one picture that then blends over what lies below at `opacity`, from 0 to 1. Unlike
+    /// fading each primitive, overlapping primitives in the group do not show through each
+    /// other, as CSS `opacity` behaves. Groups nest, and their opacities multiply.
+    ///
+    /// A fully opaque group costs nothing, and a fully transparent one drops what is drawn in
+    /// it.
+    pub fn push_opacity(&mut self, opacity: f32) {
+        let opacity = if opacity.is_nan() {
+            1.0
+        } else {
+            opacity.clamp(0.0, 1.0)
+        };
+        if opacity >= 1.0 {
+            self.groups.push(None);
+            return;
+        }
+        self.groups.push(Some(self.primitives.len()));
+        self.primitives.push(Primitive::BeginGroup {
+            bounds: Bounds::default(),
+            opacity,
+        });
+    }
+
+    /// Ends the group the matching [`Scene::push_opacity`] started.
+    pub fn pop_opacity(&mut self) {
+        let Some(Some(begin)) = self.groups.pop() else {
+            return;
+        };
+        let Some(&Primitive::BeginGroup { opacity, .. }) = self.primitives.get(begin) else {
+            return;
+        };
+        let scale = self.scale;
+        let area = self.primitives[begin + 1..]
+            .iter()
+            .fold(None, |area, primitive| {
+                union(area, primitive.drawn_area(scale))
+            });
+        let Some(area) = area.filter(|_| opacity > 0.0) else {
+            self.primitives.truncate(begin);
+            return;
+        };
+        let bounds = covering_pixels(area, scale);
+        self.primitives[begin] = Primitive::BeginGroup { bounds, opacity };
+        self.primitives
+            .push(Primitive::EndGroup { bounds, opacity });
     }
 
     /// The clip rectangle in force.

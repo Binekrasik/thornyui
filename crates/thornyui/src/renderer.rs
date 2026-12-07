@@ -37,10 +37,68 @@ pub struct Renderer {
     globals: wgpu::Buffer,
     globals_group: wgpu::BindGroup,
     page_layout: wgpu::BindGroupLayout,
+    /// The layout of the globals, kept for the opacity group pipeline.
+    globals_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     instances: wgpu::Buffer,
     atlas: Atlas,
     frame: u64,
+    /// What opacity groups draw with, made when a scene first has one.
+    groups: Option<GroupTargets>,
+}
+
+/// The offscreen textures opacity groups draw into, one per nesting level, and the pipeline
+/// that draws into them. They hold blended sRGB values in `Rgba8Unorm`, like atlas images, so a
+/// finished group composites onto its parent like an image.
+struct GroupTargets {
+    pipeline: wgpu::RenderPipeline,
+    globals: wgpu::Buffer,
+    globals_group: wgpu::BindGroup,
+    levels: Vec<GroupTarget>,
+}
+
+struct GroupTarget {
+    view: wgpu::TextureView,
+    group: wgpu::BindGroup,
+    width: u32,
+    height: u32,
+}
+
+/// Which texture a render pass draws into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PassTarget {
+    /// The caller's target.
+    Frame,
+    /// The opacity group texture of this nesting level.
+    Group(usize),
+}
+
+/// A render pass: its target, whether it starts by clearing, and the instances it draws.
+struct Pass {
+    target: PassTarget,
+    clear: bool,
+    batches: Vec<Batch>,
+}
+
+impl Pass {
+    /// Adds the instance at `index`, which samples `source` if anything. Boxes join any run;
+    /// images join a run on their texture or one that samples nothing yet.
+    fn push(&mut self, index: u32, source: Option<Source>) {
+        match (self.batches.last_mut(), source) {
+            (Some(batch), None) => batch.end = index + 1,
+            (Some(batch), Some(source)) if batch.source == source || !batch.textured => {
+                batch.source = source;
+                batch.textured = true;
+                batch.end = index + 1;
+            }
+            (_, source) => self.batches.push(Batch {
+                source: source.unwrap_or(Source::Page(0)),
+                textured: source.is_some(),
+                start: index,
+                end: index + 1,
+            }),
+        }
+    }
 }
 
 impl Renderer {
@@ -111,10 +169,12 @@ impl Renderer {
             globals,
             globals_group,
             page_layout,
+            globals_layout,
             sampler,
             instances,
             atlas: Atlas::default(),
             frame: 0,
+            groups: None,
         };
         renderer.add_page(device, MIN_PAGE_SIZE, false);
         renderer
@@ -146,7 +206,11 @@ impl Renderer {
         clear: Option<Rgba>,
     ) -> wgpu::SubmissionIndex {
         self.frame += 1;
-        let (data, batches) = self.prepare(device, queue, scene);
+        let depth = group_depth(scene);
+        if depth > 0 {
+            self.prepare_groups(device, depth, width.max(1), height.max(1));
+        }
+        let (data, passes) = self.prepare(device, queue, scene);
         let needed = data.len() / INSTANCE_FLOATS;
         if needed as u64 * INSTANCE_BYTES > self.instances.size() {
             self.instances = instance_buffer(device, needed.next_power_of_two());
@@ -155,44 +219,81 @@ impl Renderer {
             queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(&data));
         }
         let srgb = if self.format.is_srgb() { 1.0 } else { 0.0 };
-        let globals = [
+        let viewport = [
             crate::geometry::coordinate(width.max(1)),
             crate::geometry::coordinate(height.max(1)),
-            srgb,
-            0.0,
         ];
-        queue.write_buffer(&self.globals, 0, bytemuck::cast_slice(&globals));
+        queue.write_buffer(
+            &self.globals,
+            0,
+            bytemuck::cast_slice(&[viewport[0], viewport[1], srgb, 0.0]),
+        );
+        if let Some(groups) = &self.groups {
+            queue.write_buffer(
+                &groups.globals,
+                0,
+                bytemuck::cast_slice(&[viewport[0], viewport[1], 0.0, 0.0]),
+            );
+        }
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("thornyui frame"),
         });
-        {
-            let load = clear.map_or(wgpu::LoadOp::Load, |color| {
-                let [red, green, blue, alpha] = color.to_array().map(f64::from);
-                let mut clear = wgpu::Color {
-                    r: red * alpha,
-                    g: green * alpha,
-                    b: blue * alpha,
-                    a: alpha,
-                };
-                if self.format.is_srgb() {
-                    let linear = |c: f64| {
-                        if c <= 0.04045 {
-                            c / 12.92
-                        } else {
-                            ((c + 0.055) / 1.055).powf(2.4)
-                        }
+        self.encode(&mut encoder, &passes, target, clear, viewport);
+        let index = queue.submit([encoder.finish()]);
+        self.atlas.purge_dropped();
+        self.atlas.reclaim_empty_pages();
+        index
+    }
+
+    /// Records `passes` into `encoder`: the frame passes into `target`, cleared to `clear` by
+    /// the first, and the opacity group passes into their textures.
+    fn encode(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        passes: &[Pass],
+        target: &wgpu::TextureView,
+        clear: Option<Rgba>,
+        viewport: [f32; 2],
+    ) {
+        let mut frame_cleared = false;
+        for pass in passes {
+            let (view, pipeline, globals, load) = match pass.target {
+                PassTarget::Frame => {
+                    let load = if frame_cleared {
+                        wgpu::LoadOp::Load
+                    } else {
+                        frame_cleared = true;
+                        clear.map_or(wgpu::LoadOp::Load, |color| {
+                            wgpu::LoadOp::Clear(clear_color(color, self.format.is_srgb()))
+                        })
                     };
-                    clear.r = linear(red) * alpha;
-                    clear.g = linear(green) * alpha;
-                    clear.b = linear(blue) * alpha;
+                    if pass.batches.is_empty() && matches!(load, wgpu::LoadOp::Load) {
+                        continue;
+                    }
+                    (target, &self.pipeline, &self.globals_group, load)
                 }
-                wgpu::LoadOp::Clear(clear)
-            });
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                PassTarget::Group(level) => {
+                    let Some(groups) = &self.groups else {
+                        continue;
+                    };
+                    let Some(level) = groups.levels.get(level) else {
+                        continue;
+                    };
+                    let load = if pass.clear {
+                        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+                    } else if pass.batches.is_empty() {
+                        continue;
+                    } else {
+                        wgpu::LoadOp::Load
+                    };
+                    (&level.view, &groups.pipeline, &groups.globals_group, load)
+                }
+            };
+            let mut render = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("thornyui pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target,
+                    view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -205,33 +306,31 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "texture sizes are far below 2^24"
-            )]
-            pass.set_viewport(
-                0.0,
-                0.0,
-                width.max(1) as f32,
-                height.max(1) as f32,
-                0.0,
-                1.0,
-            );
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.globals_group, &[]);
-            pass.set_vertex_buffer(0, self.instances.slice(..));
-            for batch in &batches {
-                let Some(page) = self.atlas.pages.get(batch.page).and_then(Option::as_ref) else {
+            render.set_viewport(0.0, 0.0, viewport[0], viewport[1], 0.0, 1.0);
+            render.set_pipeline(pipeline);
+            render.set_bind_group(0, globals, &[]);
+            render.set_vertex_buffer(0, self.instances.slice(..));
+            for batch in &pass.batches {
+                let group = match batch.source {
+                    Source::Page(page) => self
+                        .atlas
+                        .pages
+                        .get(page)
+                        .and_then(Option::as_ref)
+                        .map(|page| &page.group),
+                    Source::Group(level) => self
+                        .groups
+                        .as_ref()
+                        .and_then(|groups| groups.levels.get(level))
+                        .map(|level| &level.group),
+                };
+                let Some(group) = group else {
                     continue;
                 };
-                pass.set_bind_group(1, &page.group, &[]);
-                pass.draw(0..4, batch.start..batch.end);
+                render.set_bind_group(1, group, &[]);
+                render.draw(0..4, batch.start..batch.end);
             }
         }
-        let index = queue.submit([encoder.finish()]);
-        self.atlas.purge_dropped();
-        self.atlas.reclaim_empty_pages();
-        index
     }
 
     /// Converts the scene into instance data and draw batches, uploading new images.
@@ -240,36 +339,47 @@ impl Renderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         scene: &Scene,
-    ) -> (Vec<f32>, Vec<Batch>) {
+    ) -> (Vec<f32>, Vec<Pass>) {
         let scale = scene.scale();
         let max_side = device.limits().max_texture_dimension_2d;
         let mut data = Vec::with_capacity(scene.len() * INSTANCE_FLOATS);
-        let mut batches: Vec<Batch> = Vec::new();
+        let mut passes = vec![Pass {
+            target: PassTarget::Frame,
+            clear: true,
+            batches: Vec::new(),
+        }];
+        // The open groups' nesting levels, innermost last.
+        let mut open: Vec<usize> = Vec::new();
         for primitive in scene.primitives() {
-            let (instance, page) = match primitive {
-                Primitive::Quad { quad, clip } => {
-                    let gradient = quad.gradient;
-                    (
-                        Instance {
-                            bounds: physical(quad.bounds, scale),
-                            clip: clip.bounds,
-                            clip_radius: clip.radius * scale,
-                            color: quad.fill,
-                            border_color: quad.border_color,
-                            uv: [0.0; 4],
-                            border_width: quad.border_width * scale,
-                            kind: KIND_BOX,
-                            margin: 0.0,
-                            radii: quad.corner_radii.scaled(scale),
-                            end_color: gradient.map_or(Rgba::TRANSPARENT, |g| g.end),
-                            extra: gradient.map_or([0.0; 4], |g| {
-                                let [x, y] = g.direction();
-                                [x, y, 1.0, 0.0]
-                            }),
-                        },
-                        None,
-                    )
+            let (instance, source) = match primitive {
+                Primitive::BeginGroup { .. } => {
+                    let level = open.len();
+                    open.push(level);
+                    passes.push(Pass {
+                        target: PassTarget::Group(level),
+                        clear: true,
+                        batches: Vec::new(),
+                    });
+                    continue;
                 }
+                Primitive::EndGroup { bounds, opacity } => {
+                    let Some(level) = open.pop() else {
+                        continue;
+                    };
+                    passes.push(Pass {
+                        target: open
+                            .last()
+                            .map_or(PassTarget::Frame, |&l| PassTarget::Group(l)),
+                        clear: false,
+                        batches: Vec::new(),
+                    });
+                    let Some(instance) = self.group_composite(level, *bounds, *opacity, scale)
+                    else {
+                        continue;
+                    };
+                    (instance, Some(Source::Group(level)))
+                }
+                Primitive::Quad { quad, clip } => (box_instance(quad, clip, scale), None),
                 Primitive::Shadow { shadow, clip } => (shadow_instance(shadow, clip, scale), None),
                 Primitive::Image {
                     bounds,
@@ -287,7 +397,7 @@ impl Renderer {
                     };
                     (
                         textured(*bounds, clip, color, uv, KIND_IMAGE, scale),
-                        Some(page),
+                        Some(Source::Page(page)),
                     )
                 }
                 Primitive::Mask {
@@ -301,29 +411,130 @@ impl Renderer {
                     };
                     (
                         textured(*bounds, clip, *color, uv, KIND_MASK, scale),
-                        Some(page),
+                        Some(Source::Page(page)),
                     )
                 }
             };
             instance.write(&mut data, scale);
             let index = u32::try_from(data.len() / INSTANCE_FLOATS - 1).unwrap_or(u32::MAX);
-            // Boxes join any run; images join a run on their page or one that samples nothing yet.
-            match (batches.last_mut(), page) {
-                (Some(batch), None) => batch.end = index + 1,
-                (Some(batch), Some(page)) if batch.page == page || !batch.textured => {
-                    batch.page = page;
-                    batch.textured = true;
-                    batch.end = index + 1;
-                }
-                (_, page) => batches.push(Batch {
-                    page: page.unwrap_or(0),
-                    textured: page.is_some(),
-                    start: index,
-                    end: index + 1,
-                }),
+            if let Some(pass) = passes.last_mut() {
+                pass.push(index, source);
             }
         }
-        (data, batches)
+        (data, passes)
+    }
+
+    /// The instance that blends the finished opacity group of nesting `level` over `bounds` at
+    /// `opacity` onto what lies below it.
+    fn group_composite(
+        &self,
+        level: usize,
+        bounds: Bounds,
+        opacity: f32,
+        scale: f32,
+    ) -> Option<Instance> {
+        let target = self.groups.as_ref()?.levels.get(level)?;
+        let (width, height) = (
+            crate::geometry::coordinate(target.width),
+            crate::geometry::coordinate(target.height),
+        );
+        let area = physical(bounds, scale);
+        let uv = [
+            area.x.round() / width,
+            area.y.round() / height,
+            area.right().round() / width,
+            area.bottom().round() / height,
+        ];
+        let color = Rgba {
+            alpha: opacity,
+            ..Rgba::TRANSPARENT
+        };
+        let everything = crate::scene::Clip {
+            bounds: Bounds::EVERYTHING,
+            radius: 0.0,
+        };
+        Some(textured(bounds, &everything, color, uv, KIND_IMAGE, scale))
+    }
+
+    /// Makes sure `depth` levels of opacity group textures of at least `width` × `height`
+    /// exist, with the pipeline that draws into them.
+    fn prepare_groups(&mut self, device: &wgpu::Device, depth: usize, width: u32, height: u32) {
+        let globals_layout = &self.globals_layout;
+        let groups = self.groups.get_or_insert_with(|| {
+            let pipeline = pipeline(
+                device,
+                wgpu::TextureFormat::Rgba8Unorm,
+                &[globals_layout, &self.page_layout],
+            );
+            let globals = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("thornyui group globals"),
+                size: 16,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let globals_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("thornyui group globals"),
+                layout: globals_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: globals.as_entire_binding(),
+                }],
+            });
+            GroupTargets {
+                pipeline,
+                globals,
+                globals_group,
+                levels: Vec::new(),
+            }
+        });
+        let fits = |level: &GroupTarget| level.width >= width && level.height >= height;
+        if groups.levels.len() >= depth && groups.levels.iter().all(fits) {
+            return;
+        }
+        let (width, height) = groups.levels.iter().fold((width, height), |(w, h), level| {
+            (w.max(level.width), h.max(level.height))
+        });
+        let levels = depth.max(groups.levels.len());
+        groups.levels = (0..levels)
+            .map(|_| {
+                let texture = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("thornyui opacity group"),
+                    size: wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                });
+                let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("thornyui opacity group"),
+                    layout: &self.page_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&self.sampler),
+                        },
+                    ],
+                });
+                GroupTarget {
+                    view,
+                    group,
+                    width,
+                    height,
+                }
+            })
+            .collect();
     }
 
     /// The atlas page and texture coordinates of `image`, uploading it when missing.
@@ -537,6 +748,42 @@ fn pipeline(
     })
 }
 
+/// How deeply the scene's opacity groups nest.
+fn group_depth(scene: &Scene) -> usize {
+    let (mut depth, mut deepest) = (0_usize, 0_usize);
+    for primitive in scene.primitives() {
+        match primitive {
+            Primitive::BeginGroup { .. } => {
+                depth += 1;
+                deepest = deepest.max(depth);
+            }
+            Primitive::EndGroup { .. } => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    deepest
+}
+
+/// The clear color for a target, premultiplied and, for sRGB targets, decoded to linear.
+fn clear_color(color: Rgba, srgb: bool) -> wgpu::Color {
+    let [red, green, blue, alpha] = color.to_array().map(f64::from);
+    let linear = |c: f64| {
+        if !srgb {
+            c
+        } else if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    wgpu::Color {
+        r: linear(red) * alpha,
+        g: linear(green) * alpha,
+        b: linear(blue) * alpha,
+        a: alpha,
+    }
+}
+
 fn instance_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("thornyui instances"),
@@ -628,6 +875,28 @@ fn textured(
     }
 }
 
+/// A box instance.
+fn box_instance(quad: &crate::scene::Quad, clip: &crate::scene::Clip, scale: f32) -> Instance {
+    let gradient = quad.gradient;
+    Instance {
+        bounds: physical(quad.bounds, scale),
+        clip: clip.bounds,
+        clip_radius: clip.radius * scale,
+        color: quad.fill,
+        border_color: quad.border_color,
+        uv: [0.0; 4],
+        border_width: quad.border_width * scale,
+        kind: KIND_BOX,
+        margin: 0.0,
+        radii: quad.corner_radii.scaled(scale),
+        end_color: gradient.map_or(Rgba::TRANSPARENT, |g| g.end),
+        extra: gradient.map_or([0.0; 4], |g| {
+            let [x, y] = g.direction();
+            [x, y, 1.0, 0.0]
+        }),
+    }
+}
+
 /// A shadow instance: the box grown by the blur on every side.
 fn shadow_instance(shadow: &Shadow, clip: &crate::scene::Clip, scale: f32) -> Instance {
     let margin = shadow.blur * scale;
@@ -689,10 +958,19 @@ impl Instance {
     }
 }
 
-/// A run of instances drawn with one atlas page bound.
+/// The texture a batch samples.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Source {
+    /// An atlas page.
+    Page(usize),
+    /// The opacity group texture of a nesting level.
+    Group(usize),
+}
+
+/// A run of instances drawn with one texture bound.
 struct Batch {
-    page: usize,
-    /// Whether an instance in the run samples the page, so the page cannot change.
+    source: Source,
+    /// Whether an instance in the run samples the texture, so it cannot change.
     textured: bool,
     start: u32,
     end: u32,

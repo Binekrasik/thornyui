@@ -14,7 +14,7 @@ use crate::{
     Rgba,
     geometry::{Bounds, Rect},
     images::Image,
-    scene::{Clip, Primitive, Quad, Scene, Shadow},
+    scene::{Clip, Primitive, Quad, Scene, Shadow, snapped},
 };
 
 /// The byte order of a pixel in an output buffer. Both are premultiplied and 8 bits a channel.
@@ -123,7 +123,7 @@ pub fn damage(before: &Scene, after: &Scene, width: u32, height: u32) -> Option<
     let scale = after.scale();
     let mut area: Option<(u32, u32, u32, u32)> = None;
     for primitive in changed {
-        let Some(pixels) = pixel_area(drawn_area(primitive, scale), scale, everything) else {
+        let Some(pixels) = pixel_area(primitive.drawn_area(scale), scale, everything) else {
             continue;
         };
         area = Some(area.map_or(pixels, |(left, top, right, bottom)| {
@@ -136,20 +136,6 @@ pub fn damage(before: &Scene, after: &Scene, width: u32, height: u32) -> Option<
         }));
     }
     area.map(|(left, top, right, bottom)| Rect::new(left, top, right - left, bottom - top))
-}
-
-/// The logical area `primitive` draws in at `scale`, cut by its clip.
-fn drawn_area(primitive: &Primitive, scale: f32) -> Bounds {
-    match primitive {
-        Primitive::Quad { quad, clip } => quad.bounds.intersect(clip.bounds),
-        Primitive::Shadow { shadow, clip } => shadow
-            .bounds
-            .inset(-shadow.blur, -shadow.blur)
-            .intersect(clip.bounds),
-        Primitive::Image { bounds, clip, .. } | Primitive::Mask { bounds, clip, .. } => {
-            snapped(*bounds, scale).intersect(clip.bounds)
-        }
-    }
 }
 
 /// The physical pixels, as left, top, right and bottom edges inside `limit`, that a primitive
@@ -196,6 +182,15 @@ struct Canvas<'a> {
     /// Whether to take the shortcuts for opaque pixels, solid boxes and unscaled masks. Off,
     /// every pixel goes through the general formulas, which tests compare the shortcuts with.
     fast: bool,
+}
+
+/// An opacity group being drawn: the pixels it covers and what they held before it.
+struct Group {
+    rows: std::ops::Range<u32>,
+    columns: std::ops::Range<u32>,
+    /// The covered pixels before the group, row by row.
+    below: Vec<[u8; 4]>,
+    opacity: f32,
 }
 
 /// The pixel columns or rows from `start` to `end`, physical coordinates, that lie in
@@ -252,8 +247,17 @@ impl<'a> Canvas<'a> {
         for y in rows {
             self.row(y, &columns).fill(clear);
         }
+        let mut groups = Vec::new();
         for primitive in scene.primitives() {
             match primitive {
+                Primitive::BeginGroup { bounds, opacity } => {
+                    groups.push(self.begin_group(*bounds, *opacity));
+                }
+                Primitive::EndGroup { .. } => {
+                    if let Some(group) = groups.pop() {
+                        self.end_group(group);
+                    }
+                }
                 Primitive::Quad { quad, clip } => self.quad(quad, *clip),
                 Primitive::Shadow { shadow, clip } => self.shadow(shadow, *clip),
                 Primitive::Image {
@@ -271,6 +275,45 @@ impl<'a> Canvas<'a> {
             }
         }
         true
+    }
+
+    /// Starts drawing an opacity group over `bounds`: keeps the pixels there and clears them,
+    /// so the group draws into transparent pixels.
+    fn begin_group(&mut self, bounds: Bounds, opacity: f32) -> Group {
+        let Some((rows, columns)) = self.pixels(bounds) else {
+            return Group {
+                rows: 0..0,
+                columns: 0..0,
+                below: Vec::new(),
+                opacity,
+            };
+        };
+        let mut below = Vec::with_capacity(rows.len() * columns.len());
+        for y in rows.clone() {
+            let row = self.row(y, &columns);
+            below.extend_from_slice(row);
+            row.fill([0; 4]);
+        }
+        Group {
+            rows,
+            columns,
+            below,
+            opacity,
+        }
+    }
+
+    /// Blends what the group drew over the pixels it kept, at its opacity.
+    fn end_group(&mut self, group: Group) {
+        let order = self.order;
+        let mut below = group.below.chunks_exact(group.columns.len().max(1));
+        for y in group.rows {
+            let (row, kept) = (self.row(y, &group.columns), below.next().unwrap_or(&[]));
+            for (pixel, &kept) in row.iter_mut().zip(kept) {
+                let drawn = load(*pixel, order).map(|channel| channel * group.opacity);
+                *pixel = kept;
+                blend(pixel, drawn, order);
+            }
+        }
     }
 
     /// The rows and columns of the region's pixels whose centers lie in `area`, logical
@@ -553,21 +596,6 @@ impl<'a> Canvas<'a> {
             }
         }
     }
-}
-
-/// `bounds` with its corners moved to whole physical pixels, as the renderer places images.
-fn snapped(bounds: Bounds, scale: f32) -> Bounds {
-    let (left, top) = ((bounds.x * scale).round(), (bounds.y * scale).round());
-    let (right, bottom) = (
-        (bounds.right() * scale).round(),
-        (bounds.bottom() * scale).round(),
-    );
-    Bounds::new(
-        left / scale,
-        top / scale,
-        (right - left) / scale,
-        (bottom - top) / scale,
-    )
 }
 
 /// How much of the pixel at `point`, relative to the center of a box of `half` size with
@@ -1076,6 +1104,94 @@ mod tests {
         assert_eq!(
             damage(&base, &rescaled, width, height),
             Some(Rect::new(0, 0, width, height))
+        );
+    }
+
+    /// A backdrop with a faded group of overlapping boxes, one nested group inside, and a box
+    /// at `x` in the outer group at `opacity`.
+    fn grouped_scene(opacity: f32, x: f32) -> Scene {
+        let mut scene = Scene::new(1.5);
+        scene.quad(
+            Quad::filled(Bounds::new(0.0, 0.0, 64.0, 48.0), rgba(0x1020_30ff))
+                .gradient(rgba(0xe0c0_a0ff), 45.0),
+        );
+        scene.push_opacity(opacity);
+        scene.fill(Bounds::new(4.0, 4.0, 30.0, 20.0), rgba(0xff00_00ff));
+        scene.quad(Quad::filled(Bounds::new(x, 10.3, 20.0, 14.0), rgba(0x00ff_00c0)).rounded(4.0));
+        scene.push_opacity(0.6);
+        scene.fill(Bounds::new(20.0, 30.0, 20.0, 10.0), rgba(0x0000_ffff));
+        scene.pop_opacity();
+        scene.pop_opacity();
+        scene.fill(Bounds::new(50.0, 40.0, 6.0, 6.0), rgba(0xffff_ffff));
+        scene
+    }
+
+    #[test]
+    fn groups_blend_their_drawing_at_their_opacity() {
+        let mut flat = Scene::new(1.0);
+        flat.fill(Bounds::new(0.0, 0.0, 4.0, 4.0), rgba(0x0000_00ff));
+        flat.fill(Bounds::new(0.0, 0.0, 2.0, 4.0), rgba(0xff00_0080));
+        let mut grouped = Scene::new(1.0);
+        grouped.fill(Bounds::new(0.0, 0.0, 4.0, 4.0), rgba(0x0000_00ff));
+        grouped.push_opacity(0.5);
+        grouped.fill(Bounds::new(0.0, 0.0, 2.0, 4.0), rgba(0xff00_00ff));
+        grouped.pop_opacity();
+        // One box in a group fades exactly like the box with that alpha.
+        assert_eq!(drawn(&flat, 4, 4, true), drawn(&grouped, 4, 4, true));
+        // Groups cover whole pixels and repeat themselves at the end.
+        let scene = grouped_scene(0.5, 8.0);
+        let groups: Vec<_> = scene
+            .primitives()
+            .iter()
+            .filter_map(|primitive| match primitive {
+                Primitive::BeginGroup { bounds, opacity } => Some((*bounds, *opacity)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                (Bounds::new(4.0, 4.0, 36.0, 36.0), 0.5),
+                (Bounds::new(20.0, 30.0, 20.0, 10.0), 0.6)
+            ]
+        );
+        assert!(matches!(
+            scene.primitives().last(),
+            Some(Primitive::Quad { .. })
+        ));
+    }
+
+    #[test]
+    fn groups_take_the_same_shortcuts_and_redraw_their_damage() {
+        let (width, height) = (96, 72);
+        let base = grouped_scene(0.5, 8.0);
+        assert!(
+            drawn(&base, width, height, true) == drawn(&base, width, height, false),
+            "shortcuts inside groups"
+        );
+        for after in [
+            grouped_scene(0.8, 8.0),
+            grouped_scene(0.5, 14.6),
+            base.clone(),
+        ] {
+            let mut out = drawn(&base, width, height, true);
+            if let Some(region) = damage(&base, &after, width, height) {
+                assert!(render_region(
+                    &after,
+                    width,
+                    height,
+                    rgba(0x4060_80ff),
+                    &mut out,
+                    ChannelOrder::Bgra,
+                    region
+                ));
+            }
+            assert!(out == drawn(&after, width, height, true), "redrawn damage");
+        }
+        assert_eq!(
+            damage(&base, &grouped_scene(0.8, 8.0), width, height),
+            Some(Rect::new(6, 6, 54, 54)),
+            "a new opacity damages the group"
         );
     }
 

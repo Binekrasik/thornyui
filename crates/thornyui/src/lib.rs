@@ -9,6 +9,7 @@
 //! Geometry is in logical pixels unless a parameter name says `physical`; a scene's scale maps
 //! one to the other. Colors are straight-alpha sRGB. Call the blocking icon decoders in [`images`]
 //! off the render thread.
+pub mod anim;
 pub mod color;
 pub mod controls;
 pub mod fonts;

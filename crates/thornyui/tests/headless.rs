@@ -297,3 +297,63 @@ fn the_cpu_draws_what_the_gpu_draws() {
         "the renderers differ by {difference} levels at {x},{y}: gpu {a:?}, cpu {b:?}"
     );
 }
+
+#[test]
+fn opacity_groups_fade_as_one_picture_on_both_renderers() {
+    use thornyui::software;
+    // Plain boxes sit on whole pixels at 1.25x: the renderers anti-alias the corners of plain
+    // boxes between pixels differently, which is not what this test is about.
+    let mut scene = Scene::new(1.25);
+    scene.fill(Bounds::new(0.0, 0.0, 80.0, 40.0), rgba(0x2040_60ff));
+    scene.push_opacity(0.5);
+    scene.fill(Bounds::new(4.0, 4.0, 40.0, 24.0), rgba(0xff00_00ff));
+    // Overlaps the red box: inside a group it covers the red instead of letting it through.
+    scene.fill(Bounds::new(20.0, 8.0, 40.0, 24.0), rgba(0x00ff_00ff));
+    scene.push_opacity(0.5);
+    scene.quad(Quad::filled(Bounds::new(30.0, 12.0, 30.3, 20.0), rgba(0x0000_ffff)).rounded(5.0));
+    scene.pop_opacity();
+    scene.pop_opacity();
+    // An opaque group and an invisible one draw as if there were no group and nothing.
+    scene.push_opacity(1.0);
+    scene.fill(Bounds::new(64.0, 4.0, 8.0, 4.0), rgba(0xffff_ffff));
+    scene.pop_opacity();
+    scene.push_opacity(0.0);
+    scene.fill(Bounds::new(64.0, 20.0, 8.0, 8.0), rgba(0xffff_ffff));
+    scene.pop_opacity();
+    let background = rgba(0x0000_00ff);
+    let (width, height) = (100, 50);
+    let gpu = headless()
+        .render(&scene, width, height, background)
+        .expect("a frame");
+    let cpu = software::render(&scene, width, height, background).expect("a frame");
+    for y in 0..height {
+        for x in 0..width {
+            assert_near(
+                pixel(&gpu, x, y),
+                pixel(&cpu, x, y),
+                2,
+                &format!("pixel {x},{y}"),
+            );
+        }
+    }
+    // Where green covers red, the group shows half green over the backdrop and no red.
+    let overlap = pixel(&cpu, 35, 15);
+    assert_near(
+        overlap,
+        [0x10, 0xa0, 0x30, 0xff],
+        2,
+        "green over red, half faded",
+    );
+    assert_near(
+        pixel(&cpu, 86, 7),
+        [0xff, 0xff, 0xff, 0xff],
+        0,
+        "opaque group",
+    );
+    assert_near(
+        pixel(&cpu, 86, 28),
+        [0x20, 0x40, 0x60, 0xff],
+        0,
+        "invisible group",
+    );
+}
