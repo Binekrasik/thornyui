@@ -197,7 +197,7 @@ impl<M> Widget<M> for ListView<M> {
         let viewport = cx.bounds();
         cx.scene().push_clip(viewport);
         for item in &self.items {
-            if !item.bounds().intersect(viewport).is_empty() {
+            if !item.reach().intersect(viewport).is_empty() {
                 item.paint(cx);
             }
         }

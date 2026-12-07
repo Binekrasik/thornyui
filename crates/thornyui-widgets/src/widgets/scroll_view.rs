@@ -216,7 +216,7 @@ impl<M> Widget<M> for ScrollView<M> {
     fn paint(&self, cx: &mut PaintCx<'_>) {
         let viewport = cx.bounds();
         cx.scene().push_clip(viewport);
-        if !self.child[0].bounds().intersect(viewport).is_empty() {
+        if !self.child[0].reach().intersect(viewport).is_empty() {
             self.child[0].paint(cx);
         }
         cx.scene().pop_clip();

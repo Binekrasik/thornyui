@@ -181,6 +181,8 @@ pub struct Motion<M> {
     presence: Transition,
     collapse: bool,
     collapse_axis: Axis,
+    /// Clip active during the last arrangement when collapsing (`presence < 1.0`).
+    collapse_clip: Option<Bounds>,
     on_hidden: Option<Box<dyn Fn() -> M>>,
     play: Option<(Keyframes<Pose>, u64)>,
     scroll_effect: Option<(Keyframes<Pose>, Axis)>,
@@ -224,6 +226,7 @@ pub fn motion<M>(child: impl Into<Element<M>>) -> Motion<M> {
         presence: Transition::millis(250),
         collapse: false,
         collapse_axis: Axis::Vertical,
+        collapse_clip: None,
         on_hidden: None,
         play: None,
         scroll_effect: None,
@@ -438,6 +441,30 @@ impl<M> Motion<M> {
         (pose, moving)
     }
 
+    /// The clip rectangle along [`Self::collapse_axis`] when actively collapsing, anchored at the
+    /// animated layout position so concurrent layout animations and cross-axis poses stay unclipped.
+    fn compute_collapse_clip(
+        &self,
+        collapsing: bool,
+        bounds: Bounds,
+        visual: (f32, f32),
+    ) -> Option<Bounds> {
+        collapsing.then(|| match self.collapse_axis {
+            Axis::Vertical => Bounds::new(
+                Bounds::EVERYTHING.x,
+                visual.1,
+                Bounds::EVERYTHING.width,
+                bounds.height,
+            ),
+            Axis::Horizontal => Bounds::new(
+                visual.0,
+                Bounds::EVERYTHING.y,
+                bounds.width,
+                Bounds::EVERYTHING.height,
+            ),
+        })
+    }
+
     fn emit_drag(&self, cx: &mut EventCx<'_, M>, update: DragUpdate)
     where
         M: 'static,
@@ -580,9 +607,11 @@ impl<M: 'static> Widget<M> for Motion<M> {
     fn arrange(&mut self, cx: &mut LayoutCx<'_>, bounds: Bounds) {
         let (now, scale, reduce_motion, frame) =
             (cx.now(), cx.scale(), cx.reduce_motion(), cx.frame);
+        let presence = self.presence_at(cx.state_mut::<MotionState>(), now, reduce_motion);
+        let collapsing = self.collapse && presence < 1.0;
         // A collapsing child keeps its own size and is clipped to the shrinking slot.
         let mut slot = bounds;
-        if self.collapse {
+        if collapsing {
             match self.collapse_axis {
                 Axis::Vertical => {
                     let proposal = Size::new(bounds.width, f32::INFINITY);
@@ -601,7 +630,6 @@ impl<M: 'static> Widget<M> for Motion<M> {
             slot.height,
         );
         let mut state = std::mem::take(cx.state_mut::<MotionState>());
-        let presence = self.presence_at(&mut state, now, reduce_motion);
         let rect = state.rect.get_or_insert_with(|| Animated::new(layout));
         if frame.resizing || reduce_motion {
             rect.jump_target(layout);
@@ -641,6 +669,11 @@ impl<M: 'static> Widget<M> for Motion<M> {
         if !self.hidden {
             state.exited = false;
         }
+        let visual = (
+            slot.x + self.offset.0 + snap_to_pixels(shown.x - layout.x, scale),
+            slot.y + self.offset.1 + snap_to_pixels(shown.y - layout.y, scale),
+        );
+        self.collapse_clip = self.compute_collapse_clip(collapsing, bounds, visual);
         // Whole physical pixels, so the content draws the same pixels it does at rest.
         let presented = Bounds::new(
             slot.x + self.offset.0 + snap_to_pixels(shown.x - layout.x + pose.x, scale),
@@ -675,14 +708,16 @@ impl<M: 'static> Widget<M> for Motion<M> {
         if opacity <= 0.0 {
             return;
         }
-        let bounds = cx.bounds();
-        if self.collapse {
-            cx.scene().push_clip(bounds);
+        if let Some(clip) = self.collapse_clip {
+            if clip.is_empty() {
+                return;
+            }
+            cx.scene().push_clip(clip);
         }
         cx.scene().push_opacity(opacity);
         self.child[0].paint(cx);
         cx.scene().pop_opacity();
-        if self.collapse {
+        if self.collapse_clip.is_some() {
             cx.scene().pop_clip();
         }
     }
@@ -722,17 +757,16 @@ impl<M: 'static> Widget<M> for Motion<M> {
         self.drag.is_some() && !self.hidden
     }
 
-    fn clips_children(&self) -> bool {
-        self.collapse
+    fn clip_bounds(&self, _bounds: Bounds) -> Option<Bounds> {
+        self.collapse_clip
     }
 
-    fn hit_bounds(&self, bounds: Bounds) -> Bounds {
+    fn hit_bounds(&self, _bounds: Bounds) -> Bounds {
         // The content shows where its offset, drag and animations put it, not in the slot.
         let shown = self.child[0].bounds();
-        if self.collapse {
-            shown.intersect(bounds)
-        } else {
-            shown
+        match self.collapse_clip {
+            Some(clip) => shown.intersect(clip),
+            None => shown,
         }
     }
 
@@ -1203,5 +1237,180 @@ mod tests {
         rig.ui.layout(&mut rig.text);
         assert_eq!(arranges.get(), before + 1);
         assert!((rig.bounds("card").x - (start.x + 50.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn reordering_collapsing_rows_does_not_clip_their_layout_animation() {
+        use crate::widgets::{Align, button};
+        use thornyui::{Rgba, Scene, anim::Easing, rgba, software};
+
+        let red = rgba(0xe040_40ff);
+        let green = rgba(0x40b0_60ff);
+        let blue = rgba(0x4060_e0ff);
+        let linear = Transition::timed(Duration::from_millis(200), Easing::Identity);
+        let list = |order: &[(u32, Rgba)]| -> Element<Message> {
+            let items = order.iter().map(|&(id, color)| {
+                motion(
+                    container(
+                        button("Hit")
+                            .on_press(Message::Hidden)
+                            .name(format!("btn-{id}")),
+                    )
+                    .align_x(Align::Start)
+                    .width(200.0)
+                    .height(40.0)
+                    .background(color)
+                    .name(format!("row-{id}")),
+                )
+                .layout(linear.clone())
+                .collapse()
+                .name(format!("slot-{id}"))
+                .key(id)
+            });
+            crate::widgets::vstack(items).spacing(0.0).into()
+        };
+
+        let mut rig = Rig::new(list(&[(0, red), (1, green), (2, blue)]), 1.0);
+        // Move row 0 from slot 0 (y=0..40) to slot 2 (y=80..120).
+        rig.rebuild(list(&[(1, green), (2, blue), (0, red)]));
+        rig.at(100);
+
+        let slot0 = rig.bounds("slot-0");
+        let row0 = rig.bounds("row-0");
+        assert!(
+            row0.bottom() <= slot0.y && (row0.y - 40.0).abs() < 1.0,
+            "row 0 should be mid-flight at y≈40, outside its destination slot: row={row0:?}, slot={slot0:?}"
+        );
+        assert_eq!(
+            rig.ui.visible_bounds("row-0"),
+            Some(row0),
+            "visible_bounds must not clip a shown collapsing row to its destination slot"
+        );
+
+        let mut scene = Scene::new(1.0);
+        rig.ui.paint(&mut scene, &mut rig.text);
+        let frame = software::render(&scene, 400, 300, Rgba::TRANSPARENT).expect("valid frame");
+        // Row 0 is last in tree order, so it paints on top at its gliding position (y≈40..80).
+        assert_eq!(
+            frame.pixel(180, 60),
+            Some([0xe0, 0x40, 0x40, 0xff]),
+            "row 0 should paint unclipped while gliding outside its destination slot"
+        );
+
+        // Hit-testing should also reach row 0's button where it is drawn, not only inside its slot.
+        let btn = rig.bounds("btn-0");
+        rig.input(Input::PointerMoved {
+            x: btn.x + 5.0,
+            y: btn.y + 5.0,
+        });
+        rig.input(Input::PointerButton {
+            button: PointerButton::Left,
+            pressed: true,
+        });
+        rig.input(Input::PointerButton {
+            button: PointerButton::Left,
+            pressed: false,
+        });
+        assert_eq!(rig.ui.take_messages(), [Message::Hidden]);
+    }
+
+    #[test]
+    fn collapsing_clips_only_along_collapse_axis_and_leaves_cross_axis_exit_unclipped() {
+        use thornyui::{Rgba, Scene, anim::Easing, rgba, software};
+
+        let fill = rgba(0xd050_50ff);
+        let linear = Transition::timed(Duration::from_millis(200), Easing::Identity);
+        let view = |hidden: bool| -> Element<Message> {
+            vstack![
+                motion(
+                    container(text(""))
+                        .width(100.0)
+                        .height(40.0)
+                        .background(fill)
+                        .name("bar"),
+                )
+                .hidden(hidden)
+                .exit(Pose {
+                    x: 60.0,
+                    y: 0.0,
+                    opacity: 1.0,
+                })
+                .presence(linear.clone())
+                .collapse()
+                .name("motion"),
+                text("Below").name("below"),
+            ]
+            .into()
+        };
+
+        let mut rig = Rig::new(view(false), 1.0);
+        rig.rebuild(view(true));
+        rig.at(100);
+
+        let slot = rig.bounds("motion");
+        assert!(
+            (slot.height - 20.0).abs() < 0.5,
+            "halfway collapsed: {slot:?}"
+        );
+        let mut scene = Scene::new(1.0);
+        rig.ui.paint(&mut scene, &mut rig.text);
+        let frame = software::render(&scene, 400, 300, Rgba::TRANSPARENT).expect("valid frame");
+
+        // Inside the shrinking height and shifted right by +30 px (past original 100 px width): painted.
+        assert_eq!(
+            frame.pixel(115, 10),
+            Some([0xd0, 0x50, 0x50, 0xff]),
+            "horizontal exit pose must not be clipped by a vertical collapse"
+        );
+        // Below the shrinking height (where the uncollapsed 40 px child extends): clipped away.
+        assert_eq!(
+            frame.pixel(115, 25),
+            Some([0, 0, 0, 0]),
+            "vertical collapse must clip content extending past the shrinking slot"
+        );
+    }
+
+    #[test]
+    fn list_view_paints_motion_item_gliding_through_viewport_from_offscreen_slot() {
+        use crate::widgets::list_view;
+        use thornyui::{Rgba, Scene, anim::Easing, rgba, software};
+
+        let red = rgba(0xe040_40ff);
+        let gray = rgba(0x3030_30ff);
+        let linear = Transition::timed(Duration::from_millis(200), Easing::Identity);
+        let view = |order: &[(u32, Rgba)]| -> Element<Message> {
+            let items = order.iter().map(|&(id, color)| {
+                motion(
+                    container(text(""))
+                        .height(40.0)
+                        .background(color)
+                        .name(format!("item-{id}")),
+                )
+                .layout(linear.clone())
+                .name(format!("slot-{id}"))
+                .key(id)
+            });
+            list_view(items).spacing(0.0).height(80.0).into()
+        };
+
+        let mut rig = Rig::new(view(&[(0, red), (1, gray), (2, gray), (3, gray)]), 1.0);
+        // Move item 0 from y=0..40 (in viewport) to y=120..160 (outside the 80 px viewport).
+        rig.rebuild(view(&[(1, gray), (2, gray), (3, gray), (0, red)]));
+        rig.at(40);
+
+        let slot0 = rig.bounds("slot-0");
+        let item0 = rig.bounds("item-0");
+        assert!(
+            slot0.y >= 80.0 && (item0.y - 24.0).abs() < 1.0,
+            "item 0 slot should be offscreen while its animated child is at y≈24: slot={slot0:?}, item={item0:?}"
+        );
+        let mut scene = Scene::new(1.0);
+        rig.ui.paint(&mut scene, &mut rig.text);
+        let frame = software::render(&scene, 400, 300, Rgba::TRANSPARENT).expect("valid frame");
+        assert_eq!(
+            frame.pixel(50, 44),
+            Some([0xe0, 0x40, 0x40, 0xff]),
+            "ListView must not cull a Motion item whose animated reach is inside the viewport"
+        );
     }
 }

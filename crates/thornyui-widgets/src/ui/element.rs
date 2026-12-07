@@ -151,6 +151,15 @@ pub trait Widget<M> {
         false
     }
 
+    /// The rectangle this widget clips its children to, if any.
+    ///
+    /// Defaults to `bounds` when [`Widget::clips_children`] is `true`, and `None` otherwise.
+    /// Widgets whose clip is conditional or differs from their layout bounds, such as a
+    /// collapsing [`Motion`](crate::widgets::Motion), override this instead.
+    fn clip_bounds(&self, bounds: Bounds) -> Option<Bounds> {
+        self.clips_children().then_some(bounds)
+    }
+
     /// How many of the widget's first children are inert: covered by a modal layer above them,
     /// so the pointer cannot reach them and Tab skips them. Zero, the default, leaves every child
     /// live. [`Layers`](crate::widgets::Layers) uses it to trap focus in dialogs.
@@ -217,7 +226,7 @@ pub(crate) trait AnyWidget {
     fn retains_focus(&self) -> bool;
     fn accepts_text(&self) -> bool;
     fn accepts_multiline_text(&self) -> bool;
-    fn clips_children(&self) -> bool;
+    fn clip_bounds(&self, bounds: Bounds) -> Option<Bounds>;
     fn inert_children(&self) -> usize;
     fn is_flinging(&self, state: StateView<'_>) -> bool;
     fn captures_pointer_at(&self, bounds: Bounds, x: f32, y: f32, state: StateView<'_>) -> bool;
@@ -313,8 +322,8 @@ impl<W: Widget<M>, M: 'static> AnyWidget for Typed<W, M> {
         self.widget.accepts_multiline_text()
     }
 
-    fn clips_children(&self) -> bool {
-        self.widget.clips_children()
+    fn clip_bounds(&self, bounds: Bounds) -> Option<Bounds> {
+        self.widget.clip_bounds(bounds)
     }
 
     fn inert_children(&self) -> usize {
@@ -446,10 +455,17 @@ impl Node {
     /// Recomputes [`Node::reach`] from the bounds and the children's reach.
     pub(crate) fn refresh_reach(&mut self) {
         let mut reach = self.bounds;
-        if !self.widget.clips_children() {
-            for child in self.children() {
-                reach = union(reach, child.reach);
-            }
+        let clip = self.widget.clip_bounds(self.bounds);
+        if clip == Some(self.bounds) {
+            self.reach = reach;
+            return;
+        }
+        for child in self.children() {
+            let child_reach = match clip {
+                Some(clip) => child.reach.intersect(clip),
+                None => child.reach,
+            };
+            reach = union(reach, child_reach);
         }
         self.reach = reach;
     }
@@ -561,6 +577,13 @@ impl<M> Element<M> {
     /// Where the last layout placed the element.
     pub const fn bounds(&self) -> Bounds {
         self.node.bounds
+    }
+
+    /// The element's bounds together with every unclipped descendant, including animated children
+    /// drawn outside their layout slot. Containers culling children against a viewport should test
+    /// this instead of [`Element::bounds`].
+    pub const fn reach(&self) -> Bounds {
+        self.node.reach
     }
 
     /// The element's automation name, if it has one.

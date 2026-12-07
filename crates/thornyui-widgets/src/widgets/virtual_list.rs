@@ -266,7 +266,7 @@ impl<M> Widget<M> for VirtualList<M> {
         let viewport = cx.bounds();
         cx.scene().push_clip(viewport);
         for row in &self.rows {
-            if !row.bounds().intersect(viewport).is_empty() {
+            if !row.reach().intersect(viewport).is_empty() {
                 row.paint(cx);
             }
         }

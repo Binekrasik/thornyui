@@ -145,9 +145,16 @@ pub(crate) fn hit(node: &Node, x: f32, y: f32, states: &States) -> Option<Widget
     {
         return Some(node.id);
     }
-    live_children_rev(node)
-        .find_map(|child| hit(child, x, y, states))
-        .or_else(|| (inside && node.widget.interactive()).then_some(node.id))
+    let in_clip = node
+        .widget
+        .clip_bounds(node.bounds)
+        .is_none_or(|clip| clip.contains(x, y));
+    if in_clip
+        && let Some(target) = live_children_rev(node).find_map(|child| hit(child, x, y, states))
+    {
+        return Some(target);
+    }
+    (inside && node.widget.interactive()).then_some(node.id)
 }
 
 /// Pushes the identities of the elements at `(x, y)`, from `node` down to the topmost leaf.
@@ -157,10 +164,16 @@ pub(crate) fn hit_path(node: &Node, x: f32, y: f32, path: &mut Vec<WidgetId>) ->
     }
     path.push(node.id);
     let mut found = node.widget.hit_bounds(node.bounds).contains(x, y);
-    for child in live_children_rev(node) {
-        if hit_path(child, x, y, path) {
-            found = true;
-            break;
+    if node
+        .widget
+        .clip_bounds(node.bounds)
+        .is_none_or(|clip| clip.contains(x, y))
+    {
+        for child in live_children_rev(node) {
+            if hit_path(child, x, y, path) {
+                found = true;
+                break;
+            }
         }
     }
     if !found {
@@ -215,10 +228,9 @@ pub(crate) fn find_with_clip(node: &Node, id: WidgetId, clip: Bounds) -> Option<
     if node.id == id {
         return Some((node, clip));
     }
-    let child_clip = if node.widget.clips_children() {
-        clip.intersect(node.bounds)
-    } else {
-        clip
+    let child_clip = match node.widget.clip_bounds(node.bounds) {
+        Some(bounds) => clip.intersect(bounds),
+        None => clip,
     };
     node.children()
         .find_map(|child| find_with_clip(child, id, child_clip))
