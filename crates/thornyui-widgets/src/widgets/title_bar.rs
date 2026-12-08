@@ -16,6 +16,9 @@ use thornyui::{
 
 /// Space between the bar's edge and its first item.
 const EDGE: f32 = 12.0;
+/// Extra width of the outermost window button's cell, which reaches the bar's edge, that its
+/// lit square keeps clear of.
+const CONTROLS_EDGE: f32 = 4.0;
 /// Space between neighboring leading or trailing items.
 const SPACING: f32 = 4.0;
 /// Space between the item groups and the title.
@@ -100,6 +103,8 @@ pub enum TitleAlign {
 /// The built-in title bar: the window title, optional items before and after it, and window
 /// buttons, over a strip that moves the window like a [`drag_area`](super::drag_area).
 ///
+/// The bar is a faint band over the window background with a hairline along its bottom edge.
+///
 /// Every part can change:
 ///
 /// ```
@@ -152,7 +157,7 @@ pub fn title_bar<M>() -> TitleBar<M> {
 }
 
 impl<M> TitleBar<M> {
-    /// The bar's height in logical pixels. The default is the theme's control height, which
+    /// The bar's height in logical pixels. The default is the theme's title bar height, which
     /// grows with the text size.
     #[must_use]
     pub fn height(mut self, height: f32) -> Self {
@@ -204,7 +209,8 @@ impl<M> TitleBar<M> {
         self
     }
 
-    /// The width of each window button. The default is 46 logical pixels.
+    /// The width of each window button's cell. The default is 36 logical pixels, around a
+    /// 32 pixel square that lights up under the pointer.
     #[must_use]
     pub fn control_width(mut self, width: f32) -> Self {
         if width.is_finite() && width >= 0.0 {
@@ -213,7 +219,7 @@ impl<M> TitleBar<M> {
         self
     }
 
-    /// The bar's fill, instead of the theme's tile fill over the window background.
+    /// The bar's fill, instead of the theme's title bar fill over the window background.
     #[must_use]
     pub const fn background(mut self, color: Rgba) -> Self {
         self.background = Some(color);
@@ -235,11 +241,18 @@ impl<M: 'static> From<TitleBar<M>> for Element<M> {
             .name("title-bar.title")
         }));
         children.extend(bar.trailing);
-        children.extend(
-            controls
-                .iter()
-                .map(|&control| Element::new(window_button(control)).name(control.name())),
-        );
+        let outermost = if bar.controls.at_start {
+            0
+        } else {
+            controls.len().saturating_sub(1)
+        };
+        children.extend(controls.iter().enumerate().map(|(index, &control)| {
+            let mut button = window_button(control);
+            if index == outermost {
+                button = button.outer_margin(CONTROLS_EDGE, !bar.controls.at_start);
+            }
+            Element::new(button).name(control.name())
+        }));
         Element::new(TitleBarWidget {
             children,
             leading,
@@ -271,7 +284,7 @@ struct TitleBarWidget<M> {
 impl<M> TitleBarWidget<M> {
     fn bar_height(&self, theme: &Theme) -> f32 {
         self.height
-            .unwrap_or_else(|| coordinate(theme.control_height()))
+            .unwrap_or_else(|| coordinate(theme.title_bar_height()))
     }
 }
 
@@ -323,12 +336,20 @@ impl<M> Widget<M> for TitleBarWidget<M> {
         let proposal = Size::new(f32::INFINITY, height);
         let resizable = cx.window().resizable;
 
+        let outermost = if self.controls_at_start {
+            0
+        } else {
+            self.controls.len().saturating_sub(1)
+        };
         let widths: Vec<f32> = self
             .controls
             .iter()
-            .map(|&control| {
+            .enumerate()
+            .map(|(index, &control)| {
                 if control == WindowControl::Maximize && !resizable {
                     0.0
+                } else if index == outermost {
+                    self.control_width + CONTROLS_EDGE
                 } else {
                     self.control_width
                 }
@@ -403,9 +424,13 @@ impl<M> Widget<M> for TitleBarWidget<M> {
 
     fn paint(&self, cx: &mut PaintCx<'_>) {
         let theme = cx.theme();
-        let fill = self.background.unwrap_or(theme.tile_fill);
+        let fill = self.background.unwrap_or(theme.title_bar_fill);
         let bounds = cx.bounds();
         cx.scene().fill(bounds, fill);
+        cx.scene().fill(
+            Bounds::new(bounds.x, bounds.bottom() - 1.0, bounds.width, 1.0),
+            theme.control_border,
+        );
         for child in &self.children {
             child.paint(cx);
         }
@@ -454,7 +479,7 @@ impl<M> Widget<M> for WindowTitle {
             0.0
         } else {
             cx.text()
-                .measure(&content, theme.text(TEXT_CONTROL), FontWeight::NORMAL)
+                .measure(&content, theme.text(TEXT_CONTROL), FontWeight::SEMIBOLD)
                 .ceil()
         };
         Size::new(
@@ -477,7 +502,7 @@ impl<M> Widget<M> for WindowTitle {
             bounds,
             &content,
             TEXT_CONTROL,
-            FontWeight::NORMAL,
+            FontWeight::SEMIBOLD,
             color,
             align,
         );

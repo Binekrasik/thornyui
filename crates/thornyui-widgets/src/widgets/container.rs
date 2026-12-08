@@ -3,7 +3,24 @@ use crate::{
     ui::{Axis, Element, LayoutCx, PaintCx, Size, Widget},
     widgets::Align,
 };
-use thornyui::{Bounds, Quad, Rgba};
+use thornyui::{
+    Bounds, Quad, Rgba,
+    controls::drop_shadow,
+    geometry::coordinate,
+    theme::{CARD_RADIUS, PANEL_RADIUS},
+};
+
+/// A themed surface a box draws behind its child.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Surface {
+    /// The card fill with the outline, for a group of controls.
+    Card,
+    /// The menu fill with the outline and a soft shadow, for a dialog.
+    Dialog,
+}
+
+/// How far a dialog's shadow fades out past its edges.
+const DIALOG_SHADOW: f32 = 40.0;
 
 /// Space inside each edge of a box, in logical pixels.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -88,6 +105,7 @@ pub struct Container<M> {
     background: Option<Rgba>,
     border: Option<(f32, Rgba)>,
     radius: f32,
+    surface: Option<Surface>,
     clip: bool,
     flex: f32,
 }
@@ -104,6 +122,7 @@ pub fn container<M>(child: impl Into<Element<M>>) -> Container<M> {
         background: None,
         border: None,
         radius: 0.0,
+        surface: None,
         clip: false,
         flex: 0.0,
     }
@@ -207,6 +226,24 @@ impl<M> Container<M> {
         self
     }
 
+    /// Draws the box as a card that groups controls: the theme's card fill and outline with
+    /// rounded corners. A background, border or radius set as well takes precedence.
+    #[must_use]
+    pub const fn card(mut self) -> Self {
+        self.surface = Some(Surface::Card);
+        self
+    }
+
+    /// Draws the box as a dialog: the theme's menu fill and outline, rounded corners and a soft
+    /// shadow around it, for content shown over the rest of the view in a
+    /// [`layers`](super::layers) layer. A background, border or radius set as well takes
+    /// precedence.
+    #[must_use]
+    pub const fn dialog(mut self) -> Self {
+        self.surface = Some(Surface::Dialog);
+        self
+    }
+
     /// Clips the child to the box.
     #[must_use]
     pub const fn clip(mut self, clip: bool) -> Self {
@@ -280,10 +317,32 @@ impl<M> Widget<M> for Container<M> {
 
     fn paint(&self, cx: &mut PaintCx<'_>) {
         let bounds = cx.bounds();
-        if self.background.is_some() || self.border.is_some() {
-            let mut quad = Quad::filled(bounds, self.background.unwrap_or(Rgba::TRANSPARENT))
-                .rounded(self.radius);
-            if let Some((width, color)) = self.border {
+        let theme = cx.theme();
+        let (fill, border, radius) = match self.surface {
+            Some(surface) => {
+                let (fill, radius) = match surface {
+                    Surface::Card => (theme.card_fill, CARD_RADIUS),
+                    Surface::Dialog => (theme.menu_fill, PANEL_RADIUS),
+                };
+                let radius = if self.radius > 0.0 {
+                    self.radius
+                } else {
+                    coordinate(radius)
+                };
+                if surface == Surface::Dialog {
+                    drop_shadow(cx.scene(), bounds, radius, DIALOG_SHADOW);
+                }
+                (
+                    Some(self.background.unwrap_or(fill)),
+                    Some(self.border.unwrap_or((1.0, theme.outline))),
+                    radius,
+                )
+            }
+            None => (self.background, self.border, self.radius),
+        };
+        if fill.is_some() || border.is_some() {
+            let mut quad = Quad::filled(bounds, fill.unwrap_or(Rgba::TRANSPARENT)).rounded(radius);
+            if let Some((width, color)) = border {
                 quad = quad.border(width, color);
             }
             cx.scene().quad(quad);

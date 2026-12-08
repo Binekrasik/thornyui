@@ -7,13 +7,15 @@ use super::{
 };
 
 /// Opaque panel fill, the window background.
-pub(super) const BACKGROUND: [u8; 3] = [0x1c, 0x1c, 0x1c];
-/// The default accent, the primary button's fill.
-pub(super) const ACCENT: [u8; 3] = [0xe1, 0xa0, 0x42];
-/// The app's title bar color: the theme's tile fill over the window background.
-const TITLE_BAR: [u8; 3] = [0x33, 0x33, 0x33];
+pub(super) const BACKGROUND: [u8; 3] = [0x20, 0x20, 0x20];
+/// The default accent, the primary button's fill at its bottom, where its gloss has faded.
+pub(super) const ACCENT: [u8; 3] = [0x41, 0x5a, 0xd9];
+/// The app's title bar color: the theme's title bar fill over the window background.
+const TITLE_BAR: [u8; 3] = [0x27, 0x27, 0x27];
 /// The theme's destructive color, the close button's hover.
-const DESTRUCTIVE: [u8; 3] = [0xc4, 0x2b, 0x1c];
+const DESTRUCTIVE: [u8; 3] = [0xff, 0x00, 0x00];
+/// How long a hover overlay takes to fade in, with room to spare.
+const HOVER_FADE: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// With compositor decorations the app draws no title bar. The test drives the main window's
 /// widgets and checks what reaches the screen at other scales and modes.
@@ -65,7 +67,7 @@ pub(super) fn server_decorations(session: &mut Session) -> Result<(), String> {
         }
         shot.expect(
             "the primary button",
-            (increment.x + 3.0, increment.y + 3.0),
+            (increment.x + 3.0, increment.y + increment.height - 4.0),
             ACCENT,
             3,
         )?;
@@ -151,7 +153,10 @@ pub(super) fn server_decorations(session: &mut Session) -> Result<(), String> {
     if let Some(shot) = session.screenshot("scaled")? {
         shot.expect(
             "at scale 2 the primary button",
-            (increment.x * 2.0 + 6.0, increment.y * 2.0 + 6.0),
+            (
+                increment.x * 2.0 + 6.0,
+                (increment.y + increment.height) * 2.0 - 7.0,
+            ),
             ACCENT,
             3,
         )?;
@@ -232,7 +237,7 @@ pub(super) fn client_decorations(session: &mut Session) -> Result<(), String> {
 
     let bar = session.named(1, "title-bar")?;
     check(
-        same(bar.x, 0.0) && same(bar.y, 0.0) && same(bar.width, width) && same(bar.height, 32.0),
+        same(bar.x, 0.0) && same(bar.y, 0.0) && same(bar.width, width) && same(bar.height, 44.0),
         || format!("the title bar is at {bar:?} in a {width}x{height} window"),
     )?;
     let close = session.named(1, "title-bar.close")?;
@@ -282,10 +287,12 @@ pub(super) fn client_decorations(session: &mut Session) -> Result<(), String> {
     let (x, y) = close.center();
     driver.move_to(x, y)?;
     session.expect_any_frame(1)?;
+    std::thread::sleep(HOVER_FADE);
+    // Window buttons light up a 32 pixel square centered in the first 36 pixels of their cell.
     if let Some(shot) = session.screenshot("close-hovered")? {
         shot.expect(
             "the hovered close button",
-            (close.x + 3.0, close.y + 3.0),
+            (close.x + 6.0, close.y + close.height / 2.0 - 10.0),
             DESTRUCTIVE,
             4,
         )?;
@@ -295,10 +302,12 @@ pub(super) fn client_decorations(session: &mut Session) -> Result<(), String> {
     let (x, y) = maximize.center();
     driver.move_to(x, y)?;
     session.expect_any_frame(1)?;
+    std::thread::sleep(HOVER_FADE);
     if let (Some(idle), Some(hovered)) = (&idle, session.screenshot("maximize-hovered")?) {
+        let sample = (maximize.x + 6.0, maximize.y + maximize.height / 2.0 - 10.0);
         let (before, after) = (
-            idle.pixel(maximize.x + 3.0, maximize.y + 3.0),
-            hovered.pixel(maximize.x + 3.0, maximize.y + 3.0),
+            idle.pixel(sample.0, sample.1),
+            hovered.pixel(sample.0, sample.1),
         );
         check(brightness(after) > brightness(before) + 30, || {
             format!("hovering did not lighten the button: {before:?} then {after:?}")
@@ -392,7 +401,7 @@ pub(super) fn client_decorations(session: &mut Session) -> Result<(), String> {
     session.expect_line("app 1 scale 2")?;
     session.expect_layout()?;
     let bar = session.named(1, "title-bar")?;
-    check(same(bar.height, 32.0), || {
+    check(same(bar.height, 44.0), || {
         format!("at scale 2 the bar is {bar:?}")
     })?;
     session.expect("a frame at scale 2", |line| {
@@ -402,8 +411,9 @@ pub(super) fn client_decorations(session: &mut Session) -> Result<(), String> {
     if let Some(shot) = session.screenshot("scaled-title-bar")? {
         let close = session.named(1, "title-bar.close")?;
         let x = (close.x - 30.0) * 2.0;
-        shot.expect("at scale 2 the bar's bottom row", (x, 62.0), TITLE_BAR, 3)?;
-        shot.expect("at scale 2 the content's top row", (x, 66.0), BACKGROUND, 2)?;
+        // The bar's last logical row is its hairline; the row above it is the bar's fill.
+        shot.expect("at scale 2 the bar's bottom rows", (x, 84.0), TITLE_BAR, 3)?;
+        shot.expect("at scale 2 the content's top row", (x, 90.0), BACKGROUND, 2)?;
     }
 
     step("the close button closes the window");

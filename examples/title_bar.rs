@@ -10,8 +10,8 @@ use thornyui_app::{
     thornyui::rgba,
     vstack,
     widgets::{
-        TitleAlign, WindowControl, WindowControls, button, drag_area, spacer, text, text_input,
-        title_bar, window_button,
+        TitleAlign, WindowControl, WindowControls, button, drag_area, heading, spacer, text,
+        text_input, title_bar, window_button,
     },
 };
 
@@ -77,19 +77,21 @@ impl App for Gallery {
             }
         });
         let mut content = vstack![
-            text("Title bar style").size(20.0),
-            thornyui_app::widgets::hstack(styles),
+            heading(3, "Title bar style"),
+            thornyui_app::widgets::hstack(styles).spacing(8.0),
             button("Toggle fullscreen").on_press(Message::Fullscreen),
         ]
         .padding(24.0)
-        .spacing(12.0);
+        .spacing(14.0);
         if self.style == Style::Frameless {
             // A frameless window keeps its own way to move and close.
             content = content.push(
                 hstack![
-                    drag_area(text("Drag here to move the window")),
+                    drag_area(text("Drag here to move the window").muted()),
                     spacer(),
-                    button("Close").on_press(Message::Window(WindowAction::Close)),
+                    button("Close")
+                        .destructive()
+                        .on_press(Message::Window(WindowAction::Close)),
                 ]
                 .spacing(12.0),
             );
@@ -116,7 +118,7 @@ impl App for Gallery {
                 title_bar()
                     .align(TitleAlign::Center)
                     .controls(WindowControls::CLOSE.at_start())
-                    .background(rgba(0x2a3d_57ff)),
+                    .background(rgba(0x2a33_5cff)),
             ),
             Style::Parts => Decorations::adaptive(
                 window,

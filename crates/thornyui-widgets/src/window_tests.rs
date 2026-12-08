@@ -252,19 +252,19 @@ fn close(a: f32, b: f32) -> bool {
 fn the_default_title_bar_sits_above_the_content() {
     let mut window = notes();
     let bar = window.bounds("title-bar");
-    assert_eq!(bar, Bounds::new(0.0, 0.0, 400.0, 32.0));
+    assert_eq!(bar, Bounds::new(0.0, 0.0, 400.0, 44.0));
     let close_button = window.bounds("title-bar.close");
     let maximize = window.bounds("title-bar.maximize");
     let minimize = window.bounds("title-bar.minimize");
-    assert_eq!(close_button, Bounds::new(354.0, 0.0, 46.0, 32.0));
+    assert_eq!(close_button, Bounds::new(360.0, 0.0, 40.0, 44.0));
     assert!(close(maximize.right(), close_button.x), "{maximize:?}");
     assert!(close(minimize.right(), maximize.x), "{minimize:?}");
     let title = window.bounds("title-bar.title");
     assert!(close(title.x, 12.0) && title.width > 20.0, "{title:?}");
-    assert!(title.y > 0.0 && title.bottom() < 32.0, "{title:?}");
+    assert!(title.y > 0.0 && title.bottom() < 44.0, "{title:?}");
     let count = window.bounds("count");
     assert!(
-        close(count.y, 32.0 + 10.0),
+        close(count.y, 44.0 + 10.0),
         "the content starts below the bar: {count:?}"
     );
 }
@@ -427,7 +427,7 @@ fn resize_borders_follow_the_window_state() {
         cursor_at(&mut window, 399.0, 299.0),
         resize(ResizeEdge::BottomRight)
     );
-    assert_eq!(cursor_at(&mut window, 200.0, 150.0), Cursor::Default);
+    assert_eq!(cursor_at(&mut window, 200.0, 220.0), Cursor::Default);
 
     window.click_at(200.0, 1.0);
     window.click_at(399.0, 299.0);
@@ -542,12 +542,12 @@ fn custom_title_bars_hold_any_widget() {
         "the center replaces it"
     );
     let close_button = window.bounds("title-bar.close");
-    assert_eq!(close_button, Bounds::new(0.0, 0.0, 46.0, 48.0));
+    assert_eq!(close_button, Bounds::new(0.0, 0.0, 40.0, 48.0));
 
     let back = window.bounds("back");
     let search = window.bounds("search");
     let add = window.bounds("add");
-    assert!(close(back.x, 46.0 + 12.0), "{back:?}");
+    assert!(close(back.x, 40.0 + 12.0), "{back:?}");
     assert!(
         back.y > 0.0 && back.bottom() < 48.0,
         "items center: {back:?}"
@@ -646,7 +646,7 @@ fn right_to_left_languages_mirror_the_title_bar() {
     window.ui.layout(&mut window.text);
     assert_eq!(
         window.bounds("title-bar.close"),
-        Bounds::new(0.0, 0.0, 46.0, 32.0)
+        Bounds::new(0.0, 0.0, 40.0, 44.0)
     );
     let title = window.bounds("title-bar.title");
     assert!(close(title.right(), 400.0 - 12.0), "{title:?}");
@@ -766,6 +766,8 @@ fn differ(a: &thornyui::Image, b: &thornyui::Image, bounds: Bounds) -> bool {
 #[test]
 fn the_title_bar_draws_its_state() {
     let mut window = notes();
+    // Hover fades settle at once, so each frame shows the state it was rendered in.
+    window.ui.set_reduce_motion(true);
     let idle = render(&mut window);
     let bar = window.bounds("title-bar");
     let close_button = window.bounds("title-bar.close");
@@ -790,12 +792,13 @@ fn the_title_bar_draws_its_state() {
         let bounds = window.bounds(control);
         assert!(brightest(&idle, bounds) > 600, "{control} draws its glyph");
     }
-    assert!(close(bar.height, 32.0));
+    assert!(close(bar.height, 44.0));
 
     let (x, y) = window.center("title-bar.close");
     window.move_to(x, y);
     let hovered = render(&mut window);
-    let corner = pixel_at(&hovered, close_button.x + 3.0, close_button.y + 3.0);
+    // The lit square is 32 pixels wide, 4 pixels in from the window's edge.
+    let corner = pixel_at(&hovered, close_button.right() - 33.0, y - 13.0);
     assert!(
         corner[0] > 150 && corner[1] < 80 && corner[2] < 60,
         "hovering close warns in red: {corner:?}"

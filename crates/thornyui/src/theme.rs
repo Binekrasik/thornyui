@@ -2,6 +2,10 @@
 //!
 //! [`Theme::new`] turns the user's appearance preferences into concrete values. It performs no
 //! I/O, and comparing two themes compares what they draw.
+//!
+//! The look is glassy and quiet: surfaces are a deep neutral tint over a blurred backdrop with a
+//! hairline outline, controls are translucent tiles with a faint edge and a soft sheen, and the
+//! accent marks only what is on or chosen.
 use crate::color::{Rgba, rgba};
 use crate::text::Direction;
 
@@ -33,7 +37,7 @@ pub struct Accent(pub u32);
 
 impl Default for Accent {
     fn default() -> Self {
-        Self(0xe1_a042)
+        Self(0x41_5ad9)
     }
 }
 
@@ -65,23 +69,32 @@ pub struct Theme {
     pub transparency: Transparency,
     /// Whether high contrast is on.
     pub high_contrast: bool,
-    /// Accent for the focused group underline and selected emphasis.
+    /// Accent for whatever is on or chosen: checked boxes, switches, sliders and primary
+    /// buttons.
     pub accent: Rgba,
     /// Taskbar background.
     pub strip_fill: Rgba,
-    /// Start and preview panel background.
+    /// Window, Start and preview panel background.
     pub panel_fill: Rgba,
-    /// Context menu background, heavier than panels for dense labels.
+    /// Context menu and dialog background, heavier than panels for dense labels.
     pub menu_fill: Rgba,
-    /// The fine outline around detached panels.
+    /// A card: a group of controls set apart from the panel it sits on.
+    pub card_fill: Rgba,
+    /// A client-drawn title bar over the window background.
+    pub title_bar_fill: Rgba,
+    /// The fine outline around detached panels, cards and windows.
     pub outline: Rgba,
     /// Primary text and icons.
     pub text_primary: Rgba,
-    /// Secondary labels.
+    /// Secondary labels that still have to read well.
     pub text_secondary: Rgba,
+    /// Placeholders, hints and the labels of disabled toggles.
+    pub text_muted: Rgba,
+    /// The labels of disabled buttons.
+    pub text_disabled: Rgba,
     /// Flat overlay for hover.
     pub hover: Rgba,
-    /// Flat overlay for selection, distinct from hover.
+    /// Flat overlay for selection and press, distinct from hover.
     pub selected: Rgba,
     /// Keyboard focus outline.
     pub focus: Rgba,
@@ -91,8 +104,21 @@ pub struct Theme {
     pub running_mark: Rgba,
     /// Static tile fill.
     pub tile_fill: Rgba,
-    /// The resting fill of controls such as the track of a switch, slider or progress bar.
+    /// The resting fill of buttons and text fields.
+    pub field_fill: Rgba,
+    /// The faint edge around buttons, text fields and disabled marks.
+    pub control_border: Rgba,
+    /// The fill of disabled buttons, marks and tracks.
+    pub disabled_fill: Rgba,
+    /// The resting fill of controls such as an unchecked box or the track of a switch, slider or
+    /// progress bar.
     pub control_fill: Rgba,
+    /// The knob of a switch that is on and the thumb of a slider.
+    pub knob: Rgba,
+    /// The knob of a switch that is off.
+    pub knob_off: Rgba,
+    /// The knob of a disabled switch.
+    pub knob_disabled: Rgba,
     /// Text and marks drawn over the accent, such as a checkbox's tick.
     pub on_accent: Rgba,
     /// Positive status, such as a finished task.
@@ -109,25 +135,35 @@ const fn with_alpha(rgb: u32, alpha: u8) -> u32 {
     (rgb << 8) | alpha as u32
 }
 
-/// Alpha of a material tint, reaching the 4.5:1 text contrast over a white backdrop.
-const TRANSLUCENT_PANEL_ALPHA: u8 = 0xb6;
-const STRONG_PANEL_ALPHA: u8 = 0xe0;
-const MENU_ALPHA: u8 = 0xcc;
-const NEUTRAL_TINT: u32 = 0x1c_1c1c;
+/// Alpha of a material tint over the blurred backdrop.
+const TRANSLUCENT_PANEL_ALPHA: u8 = 0xe6;
+const STRONG_PANEL_ALPHA: u8 = 0xf2;
+const MENU_ALPHA: u8 = 0xf2;
+const NEUTRAL_TINT: u32 = 0x20_2020;
 const NEUTRAL_TINT_LIGHT: u32 = 0xf3_f3f3;
+/// Contrast a focus outline keeps against the panel it is drawn on, as WCAG asks of focus
+/// indicators.
+const FOCUS_CONTRAST: f32 = 3.0;
 
 /// The colors that differ between schemes and contrast levels.
 struct Palette {
     tint: u32,
     text_primary: Rgba,
     text_secondary: Rgba,
+    text_muted: Rgba,
+    text_disabled: Rgba,
     outline: Rgba,
+    card_fill: Rgba,
+    title_bar_fill: Rgba,
     hover: Rgba,
     selected: Rgba,
-    focus: Rgba,
     running_mark: Rgba,
-    tile_fill: Rgba,
+    field_fill: Rgba,
+    control_border: Rgba,
+    disabled_fill: Rgba,
     control_fill: Rgba,
+    knob_off: Rgba,
+    knob_disabled: Rgba,
     success: Rgba,
     warning: Rgba,
 }
@@ -137,43 +173,64 @@ impl Palette {
         match (scheme, high_contrast) {
             (ColorScheme::Dark, false) => Self {
                 tint: NEUTRAL_TINT,
-                text_primary: rgba(0xf8f8_f8ff),
-                text_secondary: rgba(0xe6e6_e6ff),
-                outline: rgba(0xffff_ff2e),
-                hover: rgba(0xffff_ff1f),
-                selected: rgba(0xffff_ff33),
-                focus: rgba(0xffff_ffff),
+                text_primary: rgba(0xffff_ffff),
+                text_secondary: rgba(0xb4b4_b4ff),
+                text_muted: rgba(0xffff_ff80),
+                text_disabled: rgba(0xffff_ff59),
+                outline: rgba(0x6060_6040),
+                card_fill: rgba(0xffff_ff05),
+                title_bar_fill: rgba(0xffff_ff08),
+                hover: rgba(0xffff_ff14),
+                selected: rgba(0xffff_ff26),
                 running_mark: rgba(0xffff_ff7a),
-                tile_fill: rgba(0xffff_ff1a),
-                control_fill: rgba(0xffff_ff29),
+                field_fill: rgba(0x5050_5040),
+                control_border: rgba(0xffff_ff0d),
+                disabled_fill: rgba(0x5050_500d),
+                control_fill: rgba(0x5050_5080),
+                knob_off: rgba(0xb3b3_b3ff),
+                knob_disabled: rgba(0x6161_61ff),
                 success: rgba(0x6ccb_5fff),
                 warning: rgba(0xfcd1_16ff),
             },
             (ColorScheme::Dark, true) => Self {
-                tint: NEUTRAL_TINT,
+                tint: 0x00_0000,
                 text_primary: rgba(0xffff_ffff),
                 text_secondary: rgba(0xffff_ffff),
+                text_muted: rgba(0xffff_ffd9),
+                text_disabled: rgba(0xffff_ff99),
                 outline: rgba(0xffff_ffff),
-                hover: rgba(0xffff_ff1f),
-                selected: rgba(0xffff_ff33),
-                focus: rgba(0xffff_ffff),
-                running_mark: rgba(0xffff_ff7a),
-                tile_fill: rgba(0xffff_ff1a),
+                card_fill: rgba(0x0000_00ff),
+                title_bar_fill: rgba(0x0000_00ff),
+                hover: rgba(0xffff_ff33),
+                selected: rgba(0xffff_ff4d),
+                running_mark: rgba(0xffff_ffff),
+                field_fill: rgba(0x0000_00ff),
+                control_border: rgba(0xffff_ffff),
+                disabled_fill: rgba(0x0000_00ff),
                 control_fill: rgba(0xffff_ff66),
+                knob_off: rgba(0xffff_ffff),
+                knob_disabled: rgba(0x9999_99ff),
                 success: rgba(0x7fff_7fff),
                 warning: rgba(0xffff_00ff),
             },
             (ColorScheme::Light, false) => Self {
                 tint: NEUTRAL_TINT_LIGHT,
                 text_primary: rgba(0x1b1b_1bff),
-                text_secondary: rgba(0x3d3d_3dff),
-                outline: rgba(0x0000_002e),
-                hover: rgba(0x0000_0014),
-                selected: rgba(0x0000_0024),
-                focus: rgba(0x0000_00ff),
+                text_secondary: rgba(0x5555_55ff),
+                text_muted: rgba(0x0000_0080),
+                text_disabled: rgba(0x0000_0059),
+                outline: rgba(0x0000_0021),
+                card_fill: rgba(0xffff_ff99),
+                title_bar_fill: rgba(0xffff_ff80),
+                hover: rgba(0x0000_000f),
+                selected: rgba(0x0000_001f),
                 running_mark: rgba(0x0000_0073),
-                tile_fill: rgba(0x0000_000f),
+                field_fill: rgba(0xffff_ffb3),
+                control_border: rgba(0x0000_0017),
+                disabled_fill: rgba(0x0000_0008),
                 control_fill: rgba(0x0000_0024),
+                knob_off: rgba(0xffff_ffff),
+                knob_disabled: rgba(0xeaea_eaff),
                 success: rgba(0x0f7b_0fff),
                 warning: rgba(0x9d5d_00ff),
             },
@@ -181,13 +238,20 @@ impl Palette {
                 tint: 0xff_ffff,
                 text_primary: rgba(0x0000_00ff),
                 text_secondary: rgba(0x0000_00ff),
+                text_muted: rgba(0x0000_00d9),
+                text_disabled: rgba(0x0000_0099),
                 outline: rgba(0x0000_00ff),
+                card_fill: rgba(0xffff_ffff),
+                title_bar_fill: rgba(0xffff_ffff),
                 hover: rgba(0x0000_003d),
                 selected: rgba(0x0000_005c),
-                focus: rgba(0x0000_00ff),
                 running_mark: rgba(0x0000_00ff),
-                tile_fill: rgba(0x0000_001a),
+                field_fill: rgba(0xffff_ffff),
+                control_border: rgba(0x0000_00ff),
+                disabled_fill: rgba(0xffff_ffff),
                 control_fill: rgba(0x0000_0066),
+                knob_off: rgba(0xffff_ffff),
+                knob_disabled: rgba(0x6666_66ff),
                 success: rgba(0x0050_00ff),
                 warning: rgba(0x6b3e_00ff),
             },
@@ -218,6 +282,37 @@ pub fn relative_luminance(color: Rgba) -> f32 {
     0.2126 * linear(color.red) + 0.7152 * linear(color.green) + 0.0722 * linear(color.blue)
 }
 
+/// The WCAG contrast ratio between two opaque colors, from 1 to 21.
+pub fn contrast_ratio(a: Rgba, b: Rgba) -> f32 {
+    let (a, b) = (relative_luminance(a), relative_luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// `color` mixed toward `toward` by `amount`, from 0 (unchanged) to 1, keeping its alpha.
+pub fn mix(color: Rgba, toward: Rgba, amount: f32) -> Rgba {
+    let amount = amount.clamp(0.0, 1.0);
+    let channel = |from: f32, to: f32| from + (to - from) * amount;
+    Rgba {
+        red: channel(color.red, toward.red),
+        green: channel(color.green, toward.green),
+        blue: channel(color.blue, toward.blue),
+        alpha: color.alpha,
+    }
+}
+
+/// `color` lightened or darkened, whichever moves it away from `background`, just far enough
+/// to reach `ratio` against it.
+fn with_contrast(color: Rgba, background: Rgba, ratio: f32) -> Rgba {
+    let toward = readable_over(background);
+    let mut step = 0.0;
+    let mut adjusted = color;
+    while step < 1.0 && contrast_ratio(adjusted, background) < ratio {
+        step += 0.05;
+        adjusted = mix(color, toward, step);
+    }
+    adjusted
+}
+
 impl Theme {
     /// Builds the tokens for `options`.
     pub fn new(options: ThemeOptions) -> Self {
@@ -235,6 +330,11 @@ impl Theme {
         let panel_fill = rgba(with_alpha(palette.tint, panel_alpha));
         let menu_fill = rgba(with_alpha(palette.tint, menu_alpha));
         let accent = rgba(with_alpha(options.accent.0 & 0x00ff_ffff, 0xff));
+        let focus = if options.high_contrast {
+            palette.text_primary
+        } else {
+            with_contrast(accent, rgba(with_alpha(palette.tint, 0xff)), FOCUS_CONTRAST)
+        };
         Self {
             scheme: options.scheme,
             transparency,
@@ -243,16 +343,26 @@ impl Theme {
             strip_fill: panel_fill,
             panel_fill,
             menu_fill,
+            card_fill: palette.card_fill,
+            title_bar_fill: palette.title_bar_fill,
             outline: palette.outline,
             text_primary: palette.text_primary,
             text_secondary: palette.text_secondary,
+            text_muted: palette.text_muted,
+            text_disabled: palette.text_disabled,
             hover: palette.hover,
             selected: palette.selected,
-            focus: palette.focus,
-            destructive: rgba(0xc42b_1cff),
+            focus,
+            destructive: rgba(0xff00_00ff),
             running_mark: palette.running_mark,
-            tile_fill: palette.tile_fill,
+            tile_fill: palette.field_fill,
+            field_fill: palette.field_fill,
+            control_border: palette.control_border,
+            disabled_fill: palette.disabled_fill,
             control_fill: palette.control_fill,
+            knob: rgba(0xffff_ffff),
+            knob_off: palette.knob_off,
+            knob_disabled: palette.knob_disabled,
             on_accent: readable_over(accent),
             success: palette.success,
             warning: palette.warning,
@@ -295,10 +405,22 @@ impl Theme {
         base.max(self.line_height(size) + padding)
     }
 
-    /// Height of a common control or menu row, growing with the text size.
+    /// Height of a button or menu row, growing with the text size.
     pub fn control_height(&self) -> u32 {
-        let base = if self.large_targets { 44 } else { 32 };
-        self.fitted(base, TEXT_CONTROL, 8)
+        let base = if self.large_targets { 44 } else { 36 };
+        self.fitted(base, TEXT_CONTROL, 12)
+    }
+
+    /// Height of a single-line text field, growing with the text size.
+    pub fn field_height(&self) -> u32 {
+        let base = if self.large_targets { 48 } else { 42 };
+        self.fitted(base, TEXT_CONTROL, 22)
+    }
+
+    /// Height of a client-drawn title bar, growing with the text size.
+    pub fn title_bar_height(&self) -> u32 {
+        let base = if self.large_targets { 52 } else { 44 };
+        self.fitted(base, TEXT_CONTROL, 20)
     }
 
     /// Height of a Start application row, growing with the text size.
@@ -370,14 +492,24 @@ pub const PADDING_COMPACT: u32 = 12;
 pub const PADDING: u32 = 16;
 /// Caption text size.
 pub const TEXT_CAPTION: f32 = 13.0;
-/// Control label text size.
-pub const TEXT_CONTROL: f32 = 14.0;
+/// Body and control label text size.
+pub const TEXT_CONTROL: f32 = 15.0;
 /// Group heading text size.
 pub const TEXT_GROUP: f32 = 16.0;
 /// Major heading text size.
 pub const TEXT_MAJOR: f32 = 20.0;
-/// Outer corner radius of Start and preview panels.
+/// First-level heading text size, for the title of a view.
+pub const TEXT_TITLE_1: f32 = 28.0;
+/// Second-level heading text size.
+pub const TEXT_TITLE_2: f32 = 24.0;
+/// Third-level heading text size, for sections and dialog titles.
+pub const TEXT_TITLE_3: f32 = 20.0;
+/// Outer corner radius of Start and preview panels and dialogs.
 pub const PANEL_RADIUS: u32 = 10;
+/// Corner radius of cards that group controls.
+pub const CARD_RADIUS: u32 = 15;
+/// Corner radius of buttons, text fields, checkboxes and hover overlays.
+pub const CONTROL_RADIUS: u32 = 5;
 /// Line height of shell labels as a multiple of their text size.
 pub const LINE_HEIGHT: f32 = 1.3;
 /// Keyboard focus outline width.
@@ -482,7 +614,9 @@ mod tests {
 
     #[test]
     fn marks_over_the_accent_stay_readable() {
-        for accent in [0xe1_a042, 0x00_5fb8, 0xff_ffff, 0x00_0000, 0x7f_7f7f] {
+        for accent in [
+            0x41_5ad9, 0xe1_a042, 0x00_5fb8, 0xff_ffff, 0x00_0000, 0x7f_7f7f,
+        ] {
             let theme = Theme::new(ThemeOptions {
                 accent: Accent(accent),
                 ..ThemeOptions::default()
@@ -522,7 +656,7 @@ mod tests {
             text_percent: 150,
             ..ThemeOptions::default()
         });
-        assert!((theme.text(TEXT_CONTROL) - 21.0).abs() < f32::EPSILON);
+        assert!((theme.text(TEXT_CONTROL) - 22.5).abs() < f32::EPSILON);
         let small = Theme::new(ThemeOptions {
             text_percent: 10,
             ..ThemeOptions::default()
@@ -533,7 +667,9 @@ mod tests {
     #[test]
     fn controls_grow_so_scaled_text_fits_and_stay_put_at_the_default_size() {
         let default = Theme::new(ThemeOptions::default());
-        assert_eq!(default.control_height(), 32);
+        assert_eq!(default.control_height(), 36);
+        assert_eq!(default.field_height(), 42);
+        assert_eq!(default.title_bar_height(), 44);
         assert_eq!(default.app_row_height(), 40);
         assert_eq!(default.search_height(), 40);
         let large = Theme::new(ThemeOptions {
@@ -542,10 +678,12 @@ mod tests {
         });
         let line = large.line_height(TEXT_CONTROL);
         assert!(
-            line >= 37,
-            "28 px text needs a taller line than 32 px rows offer"
+            line >= 39,
+            "30 px text needs a taller line than 36 px rows offer"
         );
         assert!(large.control_height() >= line);
+        assert!(large.field_height() >= line);
+        assert!(large.title_bar_height() >= line);
         assert!(large.app_row_height() >= line);
         assert!(large.search_height() >= line);
         assert!(large.tab_height() >= line);
@@ -572,11 +710,42 @@ mod tests {
     #[test]
     fn large_targets_change_row_heights() {
         let compact = Theme::new(ThemeOptions::default());
-        assert_eq!(compact.control_height(), 32);
+        assert_eq!(compact.control_height(), 36);
         let large = Theme::new(ThemeOptions {
             large_targets: true,
             ..ThemeOptions::default()
         });
         assert_eq!(large.control_height(), 44);
+    }
+
+    #[test]
+    fn focus_outlines_stand_out_from_the_panel_for_any_accent() {
+        for scheme in [ColorScheme::Dark, ColorScheme::Light] {
+            for accent in [
+                0x41_5ad9, 0xe1_a042, 0x20_2020, 0xf3_f3f3, 0x00_0000, 0xff_ffff,
+            ] {
+                let theme = Theme::new(ThemeOptions {
+                    scheme,
+                    accent: Accent(accent),
+                    ..ThemeOptions::default()
+                });
+                let mut panel = theme.panel_fill;
+                panel.alpha = 1.0;
+                let ratio = contrast_ratio(theme.focus, panel);
+                assert!(ratio >= FOCUS_CONTRAST, "{scheme:?} {accent:06x}: {ratio}");
+            }
+        }
+    }
+
+    #[test]
+    fn mixing_moves_channels_and_keeps_alpha() {
+        let half = mix(rgba(0x0000_0080), rgba(0xffff_ffff), 0.5);
+        assert!(
+            (half.red - 0.5).abs() < 1e-6 && (half.alpha - rgba(0x0000_0080).alpha).abs() < 1e-6
+        );
+        assert_eq!(
+            mix(rgba(0x1234_56ff), rgba(0xffff_ffff), 0.0),
+            rgba(0x1234_56ff)
+        );
     }
 }

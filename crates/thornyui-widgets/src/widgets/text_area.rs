@@ -10,19 +10,17 @@ use crate::{
     widgets::scroll_view::{capture_scrollbar_drag, request_frames},
 };
 use thornyui::{
-    Affinity, Bounds, FontWeight, Quad, TextAlign, TextLayout, TextStyle, TextSystem, TextWrap,
-    Theme,
-    controls::{ControlState, flat_control},
+    Affinity, Bounds, FontWeight, TextAlign, TextLayout, TextStyle, TextSystem, TextWrap, Theme,
+    controls::field_surface,
     geometry::coordinate,
-    theme::{LINE_HEIGHT, TEXT_CONTROL},
+    theme::{CONTROL_RADIUS, LINE_HEIGHT, TEXT_CONTROL},
 };
 
-const PADDING_X: f32 = 12.0;
-const PADDING_Y: f32 = 10.0;
+const PADDING_X: f32 = 15.0;
+const PADDING_Y: f32 = 13.0;
 const DEFAULT_WIDTH: f32 = 300.0;
 const DEFAULT_LINES: usize = 5;
 const CARET_WIDTH: f32 = 1.0;
-const UNDERLINE: f32 = 2.0;
 
 type OnInput<M> = Box<dyn Fn(String) -> M>;
 
@@ -135,7 +133,7 @@ impl<M: 'static> TextArea<M> {
     fn style(&self, theme: &Theme) -> TextStyle {
         TextStyle {
             size: theme.text(self.size),
-            weight: FontWeight::NORMAL,
+            weight: FontWeight::MEDIUM,
             wrap: self.wrap,
             align: TextAlign::Start,
             direction: theme.direction,
@@ -243,25 +241,16 @@ impl<M: Clone + 'static> Widget<M> for TextArea<M> {
         let focused = cx.has_focus();
         let scale = cx.scene().scale();
 
-        cx.scene()
-            .quad(Quad::filled(bounds, theme.tile_fill).border(1.0, theme.outline));
-        let overlay = ControlState {
-            hovered: cx.is_hovered() && !focused,
-            selected: false,
-            focused: cx.focus_visible(),
-        };
-        flat_control(cx.scene(), bounds, theme, overlay);
-        if focused {
-            cx.scene().fill(
-                Bounds::new(
-                    bounds.x,
-                    bounds.bottom() - UNDERLINE,
-                    bounds.width,
-                    UNDERLINE,
-                ),
-                theme.accent,
-            );
-        }
+        let levels = super::levels(cx);
+        let glow = cx.animate("focus", f32::from(u8::from(focused)), &super::FOCUS_FADE);
+        field_surface(
+            cx.scene(),
+            bounds,
+            theme,
+            coordinate(CONTROL_RADIUS),
+            levels,
+            glow,
+        );
 
         let content = Self::content_bounds(bounds);
         let state = cx.state::<TextAreaState>();
@@ -278,7 +267,7 @@ impl<M: Clone + 'static> Widget<M> for TextArea<M> {
                 self.layout_text(cx.text(), theme, &self.placeholder, content.width, scale);
             cx.scene().push_clip(content);
             cx.scene()
-                .text_layout(&ph_layout, content.x, content.y, theme.text_secondary);
+                .text_layout(&ph_layout, content.x, content.y, theme.text_muted);
             if show_caret {
                 cx.scene().fill(
                     Bounds::new(content.x, content.y, CARET_WIDTH, ph_layout.line_height()),

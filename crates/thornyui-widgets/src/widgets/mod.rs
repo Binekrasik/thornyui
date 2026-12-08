@@ -19,7 +19,7 @@ mod toggle;
 mod virtual_list;
 mod window_button;
 
-pub use button::{Button, button};
+pub use button::{Button, button, icon_button};
 pub use carousel::{Carousel, carousel};
 pub use container::{Container, Insets, container};
 pub use drag_area::{DragArea, drag_area};
@@ -31,19 +31,19 @@ pub use motion::{DragPhase, DragUpdate, Enter, Motion, Pose, motion};
 pub use range::{ProgressBar, Slider, Spinner, progress_bar, slider, spinner};
 pub use scroll_view::{ScrollView, scroll_view};
 pub use stack::{Align, Spacer, Stack, hstack, spacer, vstack};
-pub use text::{Text, multiline_text, text};
+pub use text::{Text, heading, multiline_text, text};
 pub use text_area::{TextArea, text_area};
 pub use text_input::{TextInput, text_input};
 pub use title_bar::{TitleAlign, TitleBar, WindowControls, title_bar};
-pub use toggle::{Checkbox, Radio, Switch, checkbox, radio, switch};
+pub use toggle::{Checkbox, Disclosure, Radio, Switch, checkbox, disclosure, radio, switch};
 pub use virtual_list::{VirtualList, virtual_list};
 pub use window_button::{WindowButton, WindowControl, window_button};
 
 use crate::ui::{Element, PaintCx};
 use thornyui::{
-    Bounds, FontWeight, Rgba, TextAlign as LayoutAlign, TextStyle, TextWrap,
-    anim::{Spring, Transition},
-    controls::focus_ring,
+    Bounds, FontWeight, Glyphs, Icon, Rgba, Scene, TextAlign as LayoutAlign, TextStyle, TextWrap,
+    anim::{Easing, Spring, Transition},
+    controls::Levels,
     theme::LINE_HEIGHT,
 };
 
@@ -53,27 +53,59 @@ pub(crate) const HOVER_FADE: Transition = Transition::millis(120);
 /// How the built-in toggles move between on and off.
 pub(crate) const TOGGLE_MOTION: Transition = Transition::spring(Spring::SNAPPY);
 
+/// How a pressed control sinks and comes back up.
+pub(crate) const PRESS_MOTION: Transition = Transition::spring(Spring::from_response(0.18, 0.7));
+
+/// How a focused text field's glow spreads and fades.
+pub(crate) const FOCUS_FADE: Transition =
+    Transition::timed(std::time::Duration::from_millis(180), Easing::DECELERATE);
+
 /// `color` with its alpha scaled by `level`, from 0 to 1.
 pub(crate) fn faded(mut color: Rgba, level: f32) -> Rgba {
     color.alpha *= level.clamp(0.0, 1.0);
     color
 }
 
-/// What [`thornyui::controls::flat_control`] draws over a control, with the selection and hover
-/// overlays fading in and out.
-pub(crate) fn control_overlays(cx: &mut PaintCx<'_>, bounds: Bounds, hover: Rgba) {
+/// How hovered and pressed the element looks at this frame, fading between states.
+pub(crate) fn levels(cx: &mut PaintCx<'_>) -> Levels {
     let state = cx.control_state();
-    let theme = cx.theme();
-    let pressed = cx.animate("press", f32::from(u8::from(state.selected)), &HOVER_FADE);
-    let hovered = cx.animate("hover", f32::from(u8::from(state.hovered)), &HOVER_FADE);
-    if pressed > 0.0 {
-        cx.scene().fill(bounds, faded(theme.selected, pressed));
+    Levels {
+        hover: cx.animate("hover", f32::from(u8::from(state.hovered)), &HOVER_FADE),
+        press: cx.animate("press", f32::from(u8::from(state.selected)), &HOVER_FADE),
     }
-    if hovered > 0.0 {
-        cx.scene().fill(bounds, faded(hover, hovered));
-    }
-    if state.focused {
-        focus_ring(cx.scene(), bounds, theme);
+}
+
+/// How far a pressed control has sunk, from 0 at rest to 1 held down, on a quick spring.
+pub(crate) fn sink(cx: &mut PaintCx<'_>, enabled: bool) -> f32 {
+    let pressed = enabled && cx.is_pressed();
+    cx.animate("sink", f32::from(u8::from(pressed)), &PRESS_MOTION)
+}
+
+/// Draws `icon` `size` logical pixels square, centered in `bounds`, in `color`.
+pub(crate) fn draw_icon(
+    scene: &mut Scene,
+    glyphs: &mut Glyphs,
+    icon: Icon,
+    bounds: Bounds,
+    size: f32,
+    color: Rgba,
+) {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "icon sizes are small and scale factors positive"
+    )]
+    let physical = (size * scene.scale()).ceil() as u32;
+    if let Some(mask) = glyphs.icon(icon, physical.max(1)) {
+        let at = Bounds::new(
+            bounds.x + (bounds.width - size) / 2.0,
+            bounds.y + (bounds.height - size) / 2.0,
+            size,
+            size,
+        );
+        scene.mask(at, &mask, color);
+    } else {
+        log::warn!("icon {} does not parse", icon.name());
     }
 }
 
@@ -106,6 +138,7 @@ into_element!(
     WindowButton,
     VirtualList<M>,
     Checkbox<M>,
+    Disclosure<M>,
     Radio<M> where Clone,
     Switch<M>,
     Slider<M>,

@@ -196,10 +196,12 @@ pub struct LineMetrics {
 pub struct FontWeight(pub u16);
 
 impl FontWeight {
-    /// Body text.
+    /// Running text.
     pub const NORMAL: Self = Self(400);
-    /// Headings and emphasis.
+    /// Labels and body text in controls.
     pub const MEDIUM: Self = Self(500);
+    /// Headings and button labels.
+    pub const SEMIBOLD: Self = Self(600);
     /// Strong emphasis.
     pub const BOLD: Self = Self(700);
 }

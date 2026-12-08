@@ -17,8 +17,9 @@ use thornyui_app::{
     },
     vstack,
     widgets::{
-        Align, DragPhase, DragUpdate, Enter, Insets, Pose, button, checkbox, container, motion,
-        multiline_text, progress_bar, radio, scroll_view, slider, spacer, switch, text, text_input,
+        Align, DragPhase, DragUpdate, Enter, Insets, Pose, button, checkbox, container, heading,
+        motion, multiline_text, progress_bar, radio, scroll_view, slider, spacer, switch, text,
+        text_input,
     },
 };
 
@@ -222,13 +223,18 @@ impl<M: 'static> Widget<M> for Card<M> {
         );
         cx.scene().shadow(Shadow {
             bounds: Bounds::new(bounds.x, bounds.y + drop, bounds.width, bounds.height),
-            corner_radius: 14.0,
+            corner_radius: 15.0,
             blur,
             color: shade,
             hollow: false,
         });
-        cx.scene()
-            .quad(Quad::filled(bounds, self.fill).rounded(14.0));
+        // A glassy face: lit a little from above, with a hairline edge.
+        cx.scene().quad(
+            Quad::filled(bounds, self.fill)
+                .gradient(darker(self.fill), 90.0)
+                .border(1.0, rgba(0xffff_ff14))
+                .rounded(15.0),
+        );
         self.child[0].paint(cx);
     }
 }
@@ -239,10 +245,20 @@ impl<M: 'static> From<Card<M>> for Element<M> {
     }
 }
 
+/// `color` a shade darker, for the bottom of a card's gradient.
+fn darker(color: Rgba) -> Rgba {
+    Rgba {
+        red: color.red * 0.88,
+        green: color.green * 0.88,
+        blue: color.blue * 0.88,
+        alpha: color.alpha,
+    }
+}
+
 /// A row color from its id, so a row keeps its color as it moves.
 fn row_color(id: u32) -> Rgba {
     const COLORS: [u32; 6] = [
-        0x3d6f_e0ff,
+        0x415a_d9ff,
         0x2f9e_7aff,
         0xc070_2fff,
         0x9b5d_e5ff,
@@ -338,7 +354,7 @@ impl Tour {
                 button("Play").primary().on_press(Message::Play),
                 switch("Repeat", self.gallery.autoplay).on_toggle(Message::Autoplay),
                 spacer(),
-                text("Each dot moves when its container flips alignment."),
+                text("Each dot moves when its container flips alignment.").muted(),
             ]
             .spacing(12.0)
             .align(Align::Center),
@@ -362,7 +378,7 @@ impl Tour {
                 .spacing(6.0),
             )
             .width(width - 2.0 * CARD_PADDING),
-            rgba(0x2a2f_3aff),
+            rgba(0x3232_36ff),
             self.note.lifted,
         );
         // Floating on its own: an endless bob that adds to whatever else moves the note.
@@ -387,16 +403,13 @@ impl Tour {
             .draggable()
             .on_drag(Message::Drag);
         let board = thornyui_app::widgets::zstack([
-            container(
-                text("The board. Drop the note anywhere when \"Stay put\" is on.")
-                    .color(rgba(0x8890_a0ff)),
-            )
-            .align_x(Align::Center)
-            .align_y(Align::End)
-            .padding(12.0)
-            .background(rgba(0x8080_8014))
-            .radius(16.0)
-            .into(),
+            container(text("The board. Drop the note anywhere when \"Stay put\" is on.").muted())
+                .align_x(Align::Center)
+                .align_y(Align::End)
+                .padding(12.0)
+                .background(rgba(0x8080_8014))
+                .radius(16.0)
+                .into(),
             container(floating)
                 .align_x(Align::Start)
                 .align_y(Align::Start)
@@ -473,7 +486,7 @@ impl Tour {
                 button("Shuffle").on_press(Message::Shuffle),
                 button("Sort").on_press(Message::Sort),
                 spacer(),
-                text("Rows keep their identity by key, so the list animates every change."),
+                text("Rows keep their identity by key, so the list animates every change.").muted(),
             ]
             .spacing(12.0)
             .align(Align::Center),
@@ -509,7 +522,7 @@ impl Tour {
             motion(card(
                 vstack![
                     text(format!("Card {id}")).size(18.0),
-                    text("Its pose follows its place in the viewport.").color(rgba(0xc0c8_d8ff)),
+                    text("Its pose follows its place in the viewport.").color(rgba(0xffff_ffcc)),
                 ]
                 .spacing(4.0),
                 row_color(id),
@@ -527,7 +540,7 @@ impl Tour {
                     .on_press(Message::ScrollToCard(17)),
                 button("Center card 3").on_press(Message::ScrollToCard(3)),
                 spacer(),
-                text("Scrolling by hand takes over at any moment."),
+                text("Scrolling by hand takes over at any moment.").muted(),
             ]
             .spacing(12.0)
             .align(Align::Center),
@@ -559,8 +572,7 @@ impl Tour {
                     .into()
             });
         vstack![
-            text("Hover, press and toggle: the built-in controls animate their state.")
-                .color(rgba(0x8890_a0ff)),
+            text("Hover, press and toggle: the built-in controls animate their state.").muted(),
             hstack![
                 switch("Wi-Fi", self.settings.wifi).on_toggle(Message::Wifi),
                 switch("Sync", self.settings.sync).on_toggle(Message::Sync),
@@ -729,11 +741,12 @@ impl App for Tour {
             .key(self.page);
         vstack![
             hstack![
-                text("Animations").size(20.0),
+                heading(2, "Animations"),
                 spacer(),
-                text(self.status.clone()),
+                text(self.status.clone()).muted(),
             ]
-            .spacing(12.0),
+            .spacing(12.0)
+            .align(Align::Center),
             self.page_bar(),
             page,
         ]

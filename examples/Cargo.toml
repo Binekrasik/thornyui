@@ -20,6 +20,10 @@ name = "animations"
 path = "animations.rs"
 
 [[example]]
+name = "gallery"
+path = "gallery.rs"
+
+[[example]]
 name = "counter"
 path = "counter.rs"
 

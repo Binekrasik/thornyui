@@ -11,15 +11,17 @@ use std::{collections::BTreeMap, sync::Arc};
 use thornyui_app::{
     Anchor, App, AppContext, AppEvent, Element, Icon, LayerSettings, PopupPlacement, PopupSettings,
     Size, ToplevelSettings, WidgetExt, WindowId, hstack,
-    thornyui::{Accent, Image, Theme, ThemeOptions, Transparency},
+    thornyui::{
+        Accent, FontWeight, Image, Theme, ThemeOptions, Transparency, images::fallback_icon,
+    },
     vstack,
-    widgets::{button, spacer, text},
+    widgets::{Align, button, container, heading, image, spacer, text},
 };
 
 /// Accents and icon colors the documents take in turn.
 const COLORS: [[u8; 3]; 4] = [
+    [0x41, 0x5a, 0xd9],
     [0xe1, 0xa0, 0x42],
-    [0x3a, 0x8e, 0xe6],
     [0x4c, 0xb0, 0x6a],
     [0xc0, 0x5c, 0xd6],
 ];
@@ -70,8 +72,8 @@ impl Windows {
             "Show panel"
         };
         vstack![
-            text("Windows").size(20.0),
-            text(format!("{} documents open", self.documents.len())),
+            heading(2, "Windows"),
+            text(format!("{} documents open", self.documents.len())).muted(),
             hstack![
                 button("New document")
                     .primary()
@@ -79,21 +81,22 @@ impl Windows {
                 button(panel).on_press(Message::TogglePanel),
                 spacer(),
                 button("Menu").on_press(Message::OpenMenu).name("menu"),
-            ],
+            ]
+            .spacing(10.0),
         ]
         .padding(24.0)
-        .spacing(12.0)
+        .spacing(14.0)
         .into()
     }
 
     fn document_view(id: WindowId, document: &Document) -> Element<Message> {
         vstack![
-            text(format!("Document {}", document.number)).size(20.0),
-            text(format!("Clicked {} times", document.count)),
+            heading(2, format!("Document {}", document.number)),
+            text(format!("Clicked {} times", document.count)).muted(),
             button("Click").primary().on_press(Message::Add(id)),
         ]
         .padding(24.0)
-        .spacing(12.0)
+        .spacing(14.0)
         .into()
     }
 }
@@ -136,7 +139,7 @@ impl App for Windows {
                 }
                 if self.about.is_none() {
                     self.about = Some(cx.open(ToplevelSettings {
-                        size: Size::new(320.0, 160.0),
+                        size: Size::new(360.0, 280.0),
                         parent: Some(WindowId::MAIN),
                         resizable: false,
                         ..ToplevelSettings::default()
@@ -173,14 +176,31 @@ impl App for Windows {
                 button("Quit").on_press(Message::Quit),
             ]
             .padding(8.0)
+            .spacing(4.0)
+            .align(Align::Stretch)
             .into()
         } else if Some(window) == self.about {
             vstack![
-                text("ThornyUI windows example"),
+                container(heading(3, "About")).align_x(Align::Center),
+                container(
+                    hstack![
+                        image(fallback_icon()).size(56.0, 56.0).rounded(28.0),
+                        vstack![
+                            text("ThornyUI").size(18.0).weight(FontWeight::SEMIBOLD),
+                            text("The windows example").muted(),
+                        ]
+                        .spacing(4.0),
+                    ]
+                    .spacing(16.0)
+                    .align(Align::Center),
+                )
+                .align_x(Align::Center),
+                spacer(),
                 button("Close").on_press(Message::CloseAbout),
             ]
-            .padding(16.0)
-            .spacing(12.0)
+            .padding(20.0)
+            .spacing(18.0)
+            .align(Align::Stretch)
             .into()
         } else if Some(window) == self.panel {
             hstack![
@@ -231,7 +251,7 @@ impl App for Windows {
 
 fn main() -> Result<(), thornyui_app::Error> {
     let settings = ToplevelSettings {
-        size: Size::new(520.0, 200.0),
+        size: Size::new(520.0, 240.0),
         app_id: Some(String::from("dev.thornyos.ThornyUIWindows")),
         ..ToplevelSettings::default()
     };

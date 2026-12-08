@@ -1,24 +1,47 @@
-use super::{TextAlign as LineAlign, draw_line};
+use super::{FOCUS_FADE, HOVER_FADE, TextAlign as LineAlign, draw_line, faded, levels};
 use crate::ui::StateView;
 use crate::{
-    event::{Cursor, Event, PointerButton},
+    event::{Cursor, Event, KeyEvent, PointerButton},
     scroll::selection_fill,
     text_edit::{EditAction, EditState, Selection, handle_key, splice_preedit},
     ui::{Axis, EventCx, LayoutCx, PaintCx, Size, Status, Widget},
 };
+use std::{rc::Rc, sync::Arc};
 use thornyui::{
-    Affinity, Bounds, FontWeight, TextAlign, TextLayout, TextStyle, TextSystem, TextWrap, Theme,
-    controls::{ControlState, flat_control},
+    Affinity, Bounds, FontWeight, Glyph, Quad, TextAlign, TextLayout, TextStyle, TextSystem,
+    TextWrap, Theme,
+    anim::lerp,
+    controls::{self, field_surface},
     geometry::coordinate,
-    theme::{LINE_HEIGHT, TEXT_CONTROL},
+    theme::{CONTROL_RADIUS, LINE_HEIGHT, TEXT_CONTROL},
 };
+use unicode_segmentation::UnicodeSegmentation;
 
-const PADDING: f32 = 12.0;
+const PADDING: f32 = 15.0;
 const DEFAULT_WIDTH: f32 = 240.0;
 const CARET_WIDTH: f32 = 1.0;
-const UNDERLINE: f32 = 2.0;
+/// The side of a password field's reveal button.
+const EYE: f32 = 20.0;
+/// Space between the text and a password field's reveal button.
+const EYE_GAP: f32 = 10.0;
+/// How far past the reveal button's icon a press still reaches it.
+const EYE_REACH: f32 = 6.0;
+/// The diameter of a hidden character's dot, as a fraction of the text size.
+const DOT: f32 = 0.8;
+/// The distance from one hidden character's dot to the next, as a fraction of the text size.
+const DOT_ADVANCE: f32 = 0.9;
 
 type OnInput<M> = Box<dyn Fn(String) -> M>;
+type OnReveal<M> = Rc<dyn Fn(bool) -> M>;
+
+/// Whether a password field shows its text, kept across rebuilds while the field reveals it on
+/// its own.
+#[derive(Default)]
+struct Reveal {
+    shown: bool,
+    /// Whether the pointer is over the reveal button.
+    hovered: bool,
+}
 
 /// A single-line text input box.
 ///
@@ -29,10 +52,16 @@ type OnInput<M> = Box<dyn Fn(String) -> M>;
 /// Supports grapheme and word caret movement, Shift/pointer/double-click/triple-click selection,
 /// clipboard copy/cut/paste (`Ctrl+C`/`X`/`V`), undo/redo (`Ctrl+Z`/`Shift+Z`/`Y`), `Ctrl+A`
 /// select-all, input method preedit, and [`on_submit`](TextInput::on_submit) on Enter.
+///
+/// Focus spreads a soft glow around the field and turns its edge to the focus color.
+/// [`password`](TextInput::password) hides the text behind dots.
 pub struct TextInput<M> {
     placeholder: String,
     value: String,
     width: Option<f32>,
+    password: bool,
+    revealed: bool,
+    on_reveal: Option<OnReveal<M>>,
     on_input: Option<OnInput<M>>,
     on_submit: Option<M>,
 }
@@ -43,8 +72,140 @@ pub fn text_input<M>(placeholder: impl Into<String>, value: impl Into<String>) -
         placeholder: thornyui::text::single_line(&placeholder.into()),
         value: value.into(),
         width: None,
+        password: false,
+        revealed: false,
+        on_reveal: None,
         on_input: None,
         on_submit: None,
+    }
+}
+
+/// What a field shows of its text: the text itself, or a dot per character while it is hidden.
+enum Shown {
+    Text(Arc<TextLayout>),
+    Dots(Dots),
+}
+
+/// The geometry of hidden text: one dot per grapheme cluster, evenly spaced.
+#[derive(Debug)]
+struct Dots {
+    /// The byte offset where each grapheme cluster starts, then the text's length.
+    stops: Vec<usize>,
+    advance: f32,
+    diameter: f32,
+    line_height: f32,
+}
+
+impl Dots {
+    fn new(value: &str, size: f32) -> Self {
+        let stops = value
+            .grapheme_indices(true)
+            .map(|(index, _)| index)
+            .chain(std::iter::once(value.len()))
+            .collect();
+        Self {
+            stops,
+            advance: (size * DOT_ADVANCE).round(),
+            diameter: (size * DOT).round(),
+            line_height: size * LINE_HEIGHT,
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.stops.len() - 1
+    }
+
+    /// How many dots come before `offset`.
+    fn index(&self, offset: usize) -> usize {
+        self.stops
+            .partition_point(|&stop| stop < offset)
+            .min(self.count())
+    }
+
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a field holds far fewer than 2^24 characters"
+    )]
+    fn x(&self, offset: usize) -> f32 {
+        self.index(offset) as f32 * self.advance
+    }
+
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "the index is rounded and clamped to the dot count first"
+    )]
+    fn hit(&self, x: f32) -> usize {
+        let index = (x / self.advance).round().clamp(0.0, self.count() as f32) as usize;
+        self.stops[index]
+    }
+
+    fn width(&self) -> f32 {
+        self.x(usize::MAX)
+    }
+}
+
+impl Shown {
+    fn width(&self) -> f32 {
+        match self {
+            Self::Text(layout) => layout.width(),
+            Self::Dots(dots) => dots.width(),
+        }
+    }
+
+    fn line_height(&self) -> f32 {
+        match self {
+            Self::Text(layout) => layout.line_height(),
+            Self::Dots(dots) => dots.line_height,
+        }
+    }
+
+    fn caret_x(&self, offset: usize, affinity: Affinity) -> f32 {
+        match self {
+            Self::Text(layout) => layout.caret_rect(offset, affinity).x,
+            Self::Dots(dots) => dots.x(offset),
+        }
+    }
+
+    fn hit(&self, x: f32, y: f32) -> (usize, Affinity) {
+        match self {
+            Self::Text(layout) => layout.hit(x, y),
+            Self::Dots(dots) => (dots.hit(x), Affinity::After),
+        }
+    }
+
+    /// Draws the text, or its dots, in `color` with the line's top-left corner at `(x, y)`.
+    fn paint(&self, scene: &mut thornyui::Scene, x: f32, y: f32, color: thornyui::Rgba) {
+        match self {
+            Self::Text(layout) => scene.text_layout(layout, x, y, color),
+            Self::Dots(dots) => {
+                let top = y + (dots.line_height - dots.diameter) / 2.0;
+                let inset = (dots.advance - dots.diameter) / 2.0;
+                for &stop in &dots.stops[..dots.count()] {
+                    let left = x + dots.x(stop) + inset;
+                    scene.quad(
+                        Quad::filled(Bounds::new(left, top, dots.diameter, dots.diameter), color)
+                            .rounded(dots.diameter / 2.0),
+                    );
+                }
+            }
+        }
+    }
+
+    /// The boxes that cover `range`, relative to the start of the line.
+    fn selection(&self, range: std::ops::Range<usize>) -> Vec<Bounds> {
+        match self {
+            Self::Text(layout) => layout.selection_rects(range),
+            Self::Dots(dots) => {
+                let (start, end) = (dots.x(range.start), dots.x(range.end));
+                if end > start {
+                    vec![Bounds::new(start, 0.0, end - start, dots.line_height)]
+                } else {
+                    Vec::new()
+                }
+            }
+        }
     }
 }
 
@@ -70,14 +231,74 @@ impl<M: 'static> TextInput<M> {
         self
     }
 
-    fn content_bounds(bounds: Bounds) -> Bounds {
-        bounds.inset(PADDING, 0.0)
+    /// Hides the text behind a dot per character, for passwords, with an eye button at the end
+    /// that shows it until pressed again. Hidden text cannot be copied or cut, and counts as
+    /// one word.
+    #[must_use]
+    pub const fn password(mut self) -> Self {
+        self.password = true;
+        self
+    }
+
+    /// Lets the application decide whether a [`password`](Self::password) field shows its
+    /// text: the field shows it while `revealed`, and the eye button sends `on_reveal` with the
+    /// state the user asks for instead of switching on its own.
+    #[must_use]
+    pub fn on_reveal(mut self, revealed: bool, on_reveal: impl Fn(bool) -> M + 'static) -> Self {
+        self.revealed = revealed;
+        self.on_reveal = Some(Rc::new(on_reveal));
+        self
+    }
+
+    /// Whether the text shows, by the application's choice or the field's own.
+    fn revealed(&self, state: Option<&Reveal>) -> bool {
+        if self.on_reveal.is_some() {
+            self.revealed
+        } else {
+            state.is_some_and(|reveal| reveal.shown)
+        }
+    }
+
+    /// Whether the text is hidden at the moment.
+    fn hidden(&self, state: Option<&Reveal>) -> bool {
+        self.password && !self.revealed(state)
+    }
+
+    /// Where the reveal button's icon sits in a field at `bounds`.
+    fn eye_bounds(bounds: Bounds, rtl: bool) -> Bounds {
+        let x = if rtl {
+            bounds.x + PADDING
+        } else {
+            bounds.right() - PADDING - EYE
+        };
+        Bounds::new(x, bounds.y + (bounds.height - EYE) / 2.0, EYE, EYE)
+    }
+
+    /// Whether `(x, y)` reaches the reveal button.
+    fn over_eye(&self, bounds: Bounds, rtl: bool, x: f32, y: f32) -> bool {
+        self.password
+            && Self::eye_bounds(bounds, rtl)
+                .inset(-EYE_REACH, -EYE_REACH)
+                .contains(x, y)
+    }
+
+    fn content_bounds(&self, bounds: Bounds, rtl: bool) -> Bounds {
+        let inner = bounds.inset(PADDING, 0.0);
+        if !self.password {
+            return inner;
+        }
+        let width = (inner.width - EYE - EYE_GAP).max(0.0);
+        if rtl {
+            Bounds::new(inner.right() - width, inner.y, width, inner.height)
+        } else {
+            Bounds::new(inner.x, inner.y, width, inner.height)
+        }
     }
 
     fn style(theme: &Theme) -> TextStyle {
         TextStyle {
             size: theme.text(TEXT_CONTROL),
-            weight: FontWeight::NORMAL,
+            weight: FontWeight::MEDIUM,
             wrap: TextWrap::None,
             align: TextAlign::Start,
             direction: theme.direction,
@@ -91,36 +312,36 @@ impl<M: 'static> TextInput<M> {
         theme: &Theme,
         content: &str,
         scale: f32,
-    ) -> std::sync::Arc<TextLayout> {
+    ) -> Arc<TextLayout> {
         text.layout_text(content, &Self::style(theme), None, scale)
     }
 
-    fn ensure_caret_visible(
-        state: &mut EditState,
-        caret_x: f32,
-        content_width: f32,
-        total_width: f32,
-    ) {
-        let max_scroll = (total_width + CARET_WIDTH - content_width).max(0.0);
-        let mut scroll = state.scroll_x.clamp(0.0, max_scroll);
-        if caret_x < scroll {
-            scroll = caret_x;
-        } else if caret_x + CARET_WIDTH > scroll + content_width {
-            scroll = caret_x + CARET_WIDTH - content_width;
+    /// How `content` shows: as text, or as dots while `hidden`.
+    fn shown(
+        text: &mut TextSystem,
+        theme: &Theme,
+        content: &str,
+        scale: f32,
+        hidden: bool,
+    ) -> Shown {
+        if hidden {
+            Shown::Dots(Dots::new(content, theme.text(TEXT_CONTROL)))
+        } else {
+            Shown::Text(Self::layout_value(text, theme, content, scale))
         }
-        state.scroll_x = scroll.clamp(0.0, max_scroll);
     }
 
     fn update_scroll(&self, cx: &mut EventCx<'_, M>) {
         let bounds = cx.bounds();
-        let content = Self::content_bounds(bounds);
         let theme = cx.theme();
+        let content = self.content_bounds(bounds, theme.is_rtl());
         let scale = cx.scale();
-        let layout = Self::layout_value(cx.text(), theme, &self.value, scale);
+        let hidden = self.hidden(cx.state::<Reveal>());
+        let shown = Self::shown(cx.text(), theme, &self.value, scale, hidden);
         let state = cx.state_mut::<EditState>();
         let sel = state.ensure_selection(&self.value, self.value.len());
-        let caret = layout.caret_rect(sel.head, sel.affinity);
-        Self::ensure_caret_visible(state, caret.x, content.width, layout.width());
+        let caret = shown.caret_x(sel.head, sel.affinity);
+        state.scroll_x = scroll_offset(state.scroll_x, caret, content.width, shown.width());
     }
 
     fn emit_edit(&self, cx: &mut EventCx<'_, M>, next: String) -> Status {
@@ -131,17 +352,21 @@ impl<M: 'static> TextInput<M> {
         Status::Handled
     }
 
-    fn handle_key_event(&self, cx: &mut EventCx<'_, M>, key: &crate::event::KeyEvent) -> Status
+    fn handle_key_event(&self, cx: &mut EventCx<'_, M>, key: &KeyEvent) -> Status
     where
         M: Clone,
     {
         let now = cx.now();
         let theme = cx.theme();
         let scale = cx.scale();
+        let hidden = self.hidden(cx.state::<Reveal>());
+        // Editing only asks the layout where the line starts and ends, which hidden text
+        // shares with its dots.
         let layout = Self::layout_value(cx.text(), theme, &self.value, scale);
         let editable = self.on_input.is_some();
         let action = {
             let state = cx.state_mut::<EditState>();
+            state.secret = hidden;
             handle_key(&self.value, state, &layout, key, editable, false, 1, now)
         };
         match action {
@@ -153,6 +378,7 @@ impl<M: 'static> TextInput<M> {
                 Status::Handled
             }
             EditAction::Edited(next) => self.emit_edit(cx, next),
+            EditAction::Copy(_) | EditAction::Cut { .. } if hidden => Status::Handled,
             EditAction::Copy(copied) => {
                 cx.copy(copied);
                 Status::Handled
@@ -174,6 +400,39 @@ impl<M: 'static> TextInput<M> {
                 }
                 None => Status::Ignored,
             },
+        }
+    }
+
+    /// The text offset under `(x, y)` in a field at `bounds`.
+    fn hit(&self, cx: &mut EventCx<'_, M>, x: f32, y: f32) -> (usize, Affinity, Shown) {
+        let bounds = cx.bounds();
+        let theme = cx.theme();
+        let scale = cx.scale();
+        let content = self.content_bounds(bounds, theme.is_rtl());
+        let hidden = self.hidden(cx.state::<Reveal>());
+        let shown = Self::shown(cx.text(), theme, &self.value, scale, hidden);
+        let scroll_x = cx.state_mut::<EditState>().scroll_x;
+        let line_top = content.y + (content.height - shown.line_height()) / 2.0;
+        let (offset, affinity) = shown.hit(x - content.x + scroll_x, y - line_top);
+        cx.state_mut::<EditState>().secret = hidden;
+        (offset, affinity, shown)
+    }
+
+    /// Paints the reveal button, cross-fading between its eyes.
+    fn paint_eye(&self, cx: &mut PaintCx<'_>, bounds: Bounds) {
+        let theme = cx.theme();
+        let state = cx.state::<Reveal>();
+        let shown = self.revealed(state);
+        let hovered = state.is_some_and(|reveal| reveal.hovered) && cx.is_hovered();
+        let reveal = cx.animate("reveal", f32::from(u8::from(shown)), &FOCUS_FADE);
+        let lit = cx.animate("eye", f32::from(u8::from(hovered)), &HOVER_FADE);
+        let color = lerp(theme.text_muted, theme.text_primary, lit * 0.7);
+        let eye = Self::eye_bounds(bounds, theme.is_rtl());
+        let (scene, glyphs) = cx.scene_and_glyphs();
+        for (glyph, weight) in [(Glyph::Eye, 1.0 - reveal), (Glyph::EyeOff, reveal)] {
+            if weight > 0.0 {
+                controls::glyph(scene, glyphs, glyph, eye, 20, faded(color, weight));
+            }
         }
     }
 }
@@ -199,7 +458,7 @@ impl<M: Clone + 'static> Widget<M> for TextInput<M> {
         } else {
             DEFAULT_WIDTH
         };
-        Size::new(width, coordinate(cx.theme().search_height()))
+        Size::new(width, coordinate(cx.theme().field_height()))
     }
 
     fn paint(&self, cx: &mut PaintCx<'_>) {
@@ -213,27 +472,23 @@ impl<M: Clone + 'static> Widget<M> for TextInput<M> {
         let preedit = state.map_or("", |s| s.preedit.as_str());
         let saved_scroll = state.map_or(0.0, |s| s.scroll_x);
         let focused = cx.has_focus();
+        let hidden = self.hidden(cx.state::<Reveal>());
 
-        cx.scene().fill(bounds, theme.tile_fill);
-        let overlay = ControlState {
-            hovered: cx.is_hovered() && !focused,
-            selected: false,
-            focused: cx.focus_visible(),
-        };
-        flat_control(cx.scene(), bounds, theme, overlay);
-        if focused {
-            cx.scene().fill(
-                Bounds::new(
-                    bounds.x,
-                    bounds.bottom() - UNDERLINE,
-                    bounds.width,
-                    UNDERLINE,
-                ),
-                theme.accent,
-            );
+        let levels = levels(cx);
+        let glow = cx.animate("focus", f32::from(u8::from(focused)), &FOCUS_FADE);
+        field_surface(
+            cx.scene(),
+            bounds,
+            theme,
+            coordinate(CONTROL_RADIUS),
+            levels,
+            glow,
+        );
+        if self.password {
+            self.paint_eye(cx, bounds);
         }
 
-        let content = Self::content_bounds(bounds);
+        let content = self.content_bounds(bounds, theme.is_rtl());
         let size = theme.text(TEXT_CONTROL);
         let line_h = size * LINE_HEIGHT;
         let line_top = content.y + (content.height - line_h) / 2.0;
@@ -248,13 +503,18 @@ impl<M: Clone + 'static> Widget<M> for TextInput<M> {
                 content,
                 &self.placeholder,
                 TEXT_CONTROL,
-                FontWeight::NORMAL,
-                theme.text_secondary,
+                FontWeight::MEDIUM,
+                theme.text_muted,
                 LineAlign::Start,
             );
             if show_caret {
+                let x = if theme.is_rtl() {
+                    content.right() - CARET_WIDTH
+                } else {
+                    content.x
+                };
                 cx.scene().fill(
-                    Bounds::new(content.x, line_top, CARET_WIDTH, line_h),
+                    Bounds::new(x, line_top, CARET_WIDTH, line_h),
                     theme.text_primary,
                 );
             }
@@ -262,10 +522,10 @@ impl<M: Clone + 'static> Widget<M> for TextInput<M> {
         }
 
         let scale = cx.scene().scale();
-        let (shown, caret_offset, preedit_range) = splice_preedit(&self.value, sel, preedit);
-        let layout = Self::layout_value(cx.text(), theme, &shown, scale);
-        let caret_rect = layout.caret_rect(caret_offset, sel.affinity);
-        let offset = scroll_offset(saved_scroll, caret_rect.x, content.width, layout.width());
+        let (spliced, caret_offset, preedit_range) = splice_preedit(&self.value, sel, preedit);
+        let shown = Self::shown(cx.text(), theme, &spliced, scale, hidden);
+        let caret_x = shown.caret_x(caret_offset, sel.affinity);
+        let offset = scroll_offset(saved_scroll, caret_x, content.width, shown.width());
         let text_x = content.x - offset;
 
         cx.scene().push_clip(content);
@@ -273,7 +533,7 @@ impl<M: Clone + 'static> Widget<M> for TextInput<M> {
             let range = sel.range();
             if !range.is_empty() {
                 let fill = selection_fill(theme);
-                for rect in layout.selection_rects(range) {
+                for rect in shown.selection(range) {
                     cx.scene().fill(
                         Bounds::new(text_x + rect.x, line_top + rect.y, rect.width, rect.height),
                         fill,
@@ -282,11 +542,10 @@ impl<M: Clone + 'static> Widget<M> for TextInput<M> {
             }
         }
 
-        cx.scene()
-            .text_layout(&layout, text_x, line_top, theme.text_primary);
+        shown.paint(cx.scene(), text_x, line_top, theme.text_primary);
 
         if let Some(pr) = preedit_range {
-            for rect in layout.selection_rects(pr) {
+            for rect in shown.selection(pr) {
                 cx.scene().fill(
                     Bounds::new(
                         text_x + rect.x,
@@ -301,19 +560,21 @@ impl<M: Clone + 'static> Widget<M> for TextInput<M> {
 
         if show_caret {
             cx.scene().fill(
-                Bounds::new(text_x + caret_rect.x, line_top, CARET_WIDTH, line_h),
+                Bounds::new(text_x + caret_x, line_top, CARET_WIDTH, line_h),
                 theme.text_primary,
             );
         }
         cx.scene().pop_clip();
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one match over the events a text field handles"
+    )]
     fn event(&mut self, cx: &mut EventCx<'_, M>, event: &Event) -> Status {
         let now = cx.now();
         let bounds = cx.bounds();
-        let content = Self::content_bounds(bounds);
-        let theme = cx.theme();
-        let scale = cx.scale();
+        let rtl = cx.theme().is_rtl();
 
         match event {
             Event::FocusGained => {
@@ -336,13 +597,31 @@ impl<M: Clone + 'static> Widget<M> for TextInput<M> {
                 x,
                 y,
                 button: PointerButton::Left,
+                ..
+            } if self.over_eye(bounds, rtl, *x, *y) => {
+                if let Some(on_reveal) = &self.on_reveal {
+                    cx.emit(on_reveal(!self.revealed));
+                } else {
+                    let reveal = cx.state_mut::<Reveal>();
+                    reveal.shown = !reveal.shown;
+                }
+                cx.request_focus();
+                self.update_scroll(cx);
+                cx.request_paint();
+                Status::Handled
+            }
+            Event::PointerPressed {
+                x,
+                y,
+                button: PointerButton::Left,
                 clicks,
             } => {
-                let layout = Self::layout_value(cx.text(), theme, &self.value, scale);
                 let shift = cx.modifiers().shift;
-                let scroll_x = cx.state_mut::<EditState>().scroll_x;
-                let line_top = content.y + (content.height - layout.line_height()) / 2.0;
-                let (offset, affinity) = layout.hit(*x - content.x + scroll_x, *y - line_top);
+                let (offset, affinity, _) = self.hit(cx, *x, *y);
+                // Clicks only ask the layout where the paragraph starts and ends, which hidden
+                // text shares with its dots.
+                let (theme, scale) = (cx.theme(), cx.scale());
+                let layout = Self::layout_value(cx.text(), theme, &self.value, scale);
                 let state = cx.state_mut::<EditState>();
                 state.pointer_press(&self.value, &layout, offset, affinity, *clicks, shift);
                 state.reset_blink(now);
@@ -351,13 +630,21 @@ impl<M: Clone + 'static> Widget<M> for TextInput<M> {
                 Status::Handled
             }
             Event::PointerMoved { x, y } => {
-                if cx.state_mut::<EditState>().dragging.is_none() {
-                    return Status::Ignored;
+                let over = self.over_eye(bounds, rtl, *x, *y);
+                if self.password && cx.state_mut::<Reveal>().hovered != over {
+                    cx.state_mut::<Reveal>().hovered = over;
+                    cx.request_paint();
                 }
+                if cx.state_mut::<EditState>().dragging.is_none() {
+                    return if over {
+                        Status::Handled
+                    } else {
+                        Status::Ignored
+                    };
+                }
+                let (offset, affinity, _) = self.hit(cx, *x, *y);
+                let (theme, scale) = (cx.theme(), cx.scale());
                 let layout = Self::layout_value(cx.text(), theme, &self.value, scale);
-                let scroll_x = cx.state_mut::<EditState>().scroll_x;
-                let line_top = content.y + (content.height - layout.line_height()) / 2.0;
-                let (offset, affinity) = layout.hit(*x - content.x + scroll_x, *y - line_top);
                 let changed = {
                     let state = cx.state_mut::<EditState>();
                     state.pointer_drag(&self.value, &layout, offset, affinity)
@@ -368,6 +655,13 @@ impl<M: Clone + 'static> Widget<M> for TextInput<M> {
                     cx.request_paint();
                 }
                 Status::Handled
+            }
+            Event::PointerLeft => {
+                if self.password && cx.state_mut::<Reveal>().hovered {
+                    cx.state_mut::<Reveal>().hovered = false;
+                    cx.request_paint();
+                }
+                Status::Ignored
             }
             Event::PointerPressed { .. }
             | Event::PointerReleased { .. }
@@ -489,5 +783,23 @@ mod tests {
     fn carets_inside_characters_snap_back() {
         assert_eq!(Selection::caret(1, Affinity::After).clamped("é").head, 0);
         assert_eq!(Selection::caret(10, Affinity::After).clamped("abc").head, 3);
+    }
+
+    #[test]
+    fn hidden_text_shows_a_dot_per_grapheme_and_maps_offsets_both_ways() {
+        // "e" with a combining accent is one grapheme of three bytes.
+        let value = "ae\u{301}b";
+        let dots = Dots::new(value, 15.0);
+        assert_eq!(dots.count(), 3);
+        assert!((dots.advance - 14.0).abs() < f32::EPSILON);
+        assert!((dots.x(0)).abs() < f32::EPSILON);
+        assert!((dots.x(1) - dots.advance).abs() < f32::EPSILON);
+        assert!((dots.x(4) - 2.0 * dots.advance).abs() < f32::EPSILON);
+        assert!((dots.width() - 3.0 * dots.advance).abs() < f32::EPSILON);
+        assert_eq!(dots.hit(-5.0), 0);
+        assert_eq!(dots.hit(dots.advance * 1.4), 1);
+        assert_eq!(dots.hit(dots.advance * 1.6), 4);
+        assert_eq!(dots.hit(1000.0), value.len());
+        assert_eq!(Dots::new("", 15.0).count(), 0);
     }
 }

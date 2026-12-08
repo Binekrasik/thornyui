@@ -1591,18 +1591,18 @@ impl ScrollState {
                 self.bar_hovered == Some(axis) || self.bar_drag.is_some_and(|(a, _)| a == axis);
             if active {
                 let mut track_fill = theme.hover;
-                track_fill.alpha *= 0.65 * opacity;
+                track_fill.alpha *= 0.6 * opacity;
                 let radius = track.width.min(track.height) * 0.5;
-                scene.quad(Quad::filled(track, track_fill).rounded(radius));
+                scene.quad(
+                    Quad::filled(track, track_fill)
+                        .border(1.0, faded(theme.control_border, opacity))
+                        .rounded(radius),
+                );
             }
-            let mut thumb_fill = if active {
-                theme.text_primary
-            } else {
-                theme.running_mark
-            };
-            let base_alpha = if active { 0.72 } else { 0.55 };
-            thumb_fill.alpha =
-                (thumb_fill.alpha.max(base_alpha) * base_alpha * opacity).clamp(0.0, 1.0);
+            let thumb_fill = faded(
+                theme.text_primary,
+                if active { 0.6 } else { 0.38 } * opacity,
+            );
             let radius = thumb.width.min(thumb.height) * 0.5;
             scene.quad(Quad::filled(thumb, thumb_fill).rounded(radius));
         }
@@ -1797,6 +1797,12 @@ fn thumb_metrics(
 /// Helper: standard line height for wheel scrolling from a theme.
 pub fn wheel_line_height(theme: &Theme) -> f32 {
     thornyui::geometry::coordinate(theme.line_height(TEXT_CONTROL))
+}
+
+/// `color` with its alpha scaled by `level`, from 0 to 1.
+fn faded(mut color: Rgba, level: f32) -> Rgba {
+    color.alpha *= level.clamp(0.0, 1.0);
+    color
 }
 
 /// Computes a smooth opaque-ish highlight fill color from the theme accent for text selection.

@@ -3,6 +3,14 @@
 ThornyUI is a Rust library for drawing shell interfaces with wgpu. It provides
 controls, panel materials, typography, glyphs, icon decoding, and analytic drop shadows.
 
+Its look is glassy and quiet, after the macOS, Fluent and libadwaita families:
+panels are a deep neutral tint with a hairline outline, controls are
+translucent tiles with rounded corners, a faint edge and a soft sheen from
+above, and the accent (`#415AD9` by default) marks only what is on, chosen or
+primary. Text is set in Instrument Sans: medium for labels and body text,
+semibold for headings and buttons. Light and high-contrast schemes follow the
+same shapes.
+
 Controls paint into a `Scene`, a display list of boxes (per-corner radii,
 borders and linear gradients), soft shadows, images, icons and text, clipped
 to rounded rectangles and faded in opacity groups, which blend what they hold
@@ -88,12 +96,18 @@ thornyui-widgets = { path = "../thornyui/crates/thornyui-widgets" }
 ```
 
 The widgets are single- and multi-line text labels (selection off by default,
-opt-in via `.selectable(true)`), buttons, single-line `text_input` and
-multi-line `text_area` boxes, `scroll_view`, `list_view`, `virtual_list` (which
+opt-in via `.selectable(true)`, `.muted()` for hints) and `heading`s at three
+levels, buttons with a label, an icon or both (`icon_button`), in the neutral,
+primary or destructive tone, single-line `text_input` boxes, which
+`.password()` turns into password fields that hide their text behind dots with
+an eye button to show it, multi-line `text_area` boxes, `scroll_view`, `list_view`, `virtual_list` (which
 builds only the rows in view), `carousel`, `container` (padding, size limits,
 alignment and a background), horizontal and vertical stacks with spacers, and
-`layers` for in-window dialogs, dropdowns, tooltips and toasts, `checkbox`,
-`radio`, `switch`, `slider`, `progress_bar`, `spinner`, `grid`, `zstack`,
+`layers` for in-window dialogs, dropdowns, tooltips and toasts (a `container`
+draws itself as a `.card()` that groups controls or a `.dialog()` with a soft
+shadow), `checkbox`, `radio`, `switch`, `disclosure` (a label with a chevron
+that shows or hides a section), `slider`, `progress_bar`, `spinner`, `grid`,
+`zstack`,
 `icon` (bundled glyphs or the application's own SVG icons), `image` and
 `canvas` for custom drawing. Stacks shrink
 text that does not fit, so wrapping text grows taller instead of overflowing,
@@ -127,9 +141,21 @@ A moving element's offset snaps to whole physical pixels, so every frame draws
 the same pixels as at rest, shifted. Fading goes through opacity groups.
 
 Any widget can animate what it paints or lays out with `PaintCx::animate` and
-`LayoutCx::animate`, CSS `transition` for a single value. The built-in buttons
-fade their hover and press overlays, toggles spring between on and off, and
-progress bars glide to each new value. `Ui::scroll_to` and
+`LayoutCx::animate`, CSS `transition` for a single value. The built-in
+controls use it throughout:
+
+- Buttons fade their hover in and out, and sink a pixel while held as their
+  sheen turns into a shade. Window buttons fade their hover, the close button
+  into red.
+- A checkbox fills with the accent and draws its tick in stroke first; a radio
+  springs its dot into place; a switch springs its knob across, stretching it
+  toward the other end while held. Marks shrink a little while pressed.
+- A focused text field spreads a soft glow around itself as its edge turns to
+  the focus color. A password field's eye cross-fades between open and shut.
+- A slider's thumb grows under the pointer, glows while dragged and glides to a
+  value picked by a click or a key. Progress bars glide to each new value on a
+  spring, and an indeterminate bar eases through each sweep.
+- A disclosure's chevron slides and cross-fades into its new direction. `Ui::scroll_to` and
 `Ui::scroll_into_view` scroll a container with any transition, carrying the
 momentum of a fling in progress; input from the user takes over at any moment.
 A `Ui` set to reduce motion settles every animation at once. Windows draw
@@ -195,7 +221,12 @@ come and go through `App::output_event`, and windows draw with the CPU into
 shared memory when the graphics device is missing or lost, redrawing only
 what changed since the frame each buffer holds.
 
-`cargo run --example counter` opens a small example window,
+`cargo run --example gallery` shows every built-in control in each of its
+states, grouped on cards: text and password fields, text areas, buttons with
+labels and icons, headings, checkboxes, radios, switches, progress bars, a
+spinner, a slider, a light and dark scheme, and a permission dialog with a
+section that folds away. `cargo run --example counter` opens a small example
+window,
 `cargo run --example text_and_scroll` showcases multi-line labels, input
 boxes, physics scrolling, overscroll bounce, scrollbars, and surface overflow
 behavior, and `cargo run --example animations` tours easing curves and
@@ -263,10 +294,14 @@ The default, `Decorations::adaptive(window, title_bar())`, draws the built-in
 title bar, hides it in fullscreen, and gives way to the compositor's decorations
 on compositors that insist on drawing them.
 
-The built-in `title_bar()` shows the window title with minimize, maximize and
-close buttons. Its builder sets the height, the title text and alignment, items
-before and after the title, a widget in place of the title (such as a search
-field), which window buttons appear and on which side, and the background.
+The built-in `title_bar()` is a faint band over the window background with a
+hairline along its bottom, showing the window title in semibold with thin
+minimize, maximize and close glyphs that light up a rounded square under the
+pointer; the outermost button's cell reaches the window's edge, so the corner of
+a maximized window still presses it. Its builder sets the height, the title
+text and alignment, items before and after the title, a widget in place of the
+title (such as a search field), which window buttons appear and on which side,
+and the background.
 Dragging the bar moves the window, a double click maximizes or restores it, and
 a right click opens the compositor's window menu. Pressing the bar keeps
 keyboard focus where it was.

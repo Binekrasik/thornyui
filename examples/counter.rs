@@ -5,7 +5,7 @@
 //! ```
 use thornyui_app::{
     App, AppContext, AppEvent, Element, Key, Size, ToplevelSettings, WindowId, hstack, vstack,
-    widgets::{button, spacer, text, text_input},
+    widgets::{button, heading, spacer, text, text_input},
 };
 
 #[derive(Default)]
@@ -43,19 +43,20 @@ impl App for Counter {
             format!("Hello, {}!", self.name)
         };
         vstack![
-            text(greeting).size(20.0),
-            text(format!("Count: {}", self.count)),
+            heading(2, greeting),
+            text(format!("Count: {}", self.count)).muted(),
             hstack![
                 button("-").on_press(Message::Decrement),
                 button("+").primary().on_press(Message::Increment),
                 spacer(),
                 button("Reset").on_press(Message::Reset),
-            ],
+            ]
+            .spacing(10.0),
             text_input("Your name", self.name.clone()).on_input(Message::NameChanged),
-            text("Tab moves focus, Enter or Space presses, Escape quits."),
+            text("Tab moves focus, Enter or Space presses, Escape quits.").muted(),
         ]
         .padding(24.0)
-        .spacing(12.0)
+        .spacing(14.0)
         .into()
     }
 

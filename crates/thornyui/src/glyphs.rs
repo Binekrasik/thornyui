@@ -43,8 +43,16 @@ pub enum Glyph {
     Rename,
     /// Remove an item.
     Trash,
-    /// A check mark.
+    /// A check mark, the tick of a checkbox.
     Check,
+    /// An open eye: shows hidden text, such as a password.
+    Eye,
+    /// A crossed-out eye: hides text again.
+    EyeOff,
+    /// A chevron pointing up: collapses a section.
+    ChevronUp,
+    /// A chevron pointing down: expands a section or opens a list.
+    ChevronDown,
 }
 
 impl Glyph {
@@ -66,6 +74,10 @@ impl Glyph {
             Self::Rename => include_bytes!("../assets/glyphs/rename.svg"),
             Self::Trash => include_bytes!("../assets/glyphs/trash.svg"),
             Self::Check => include_bytes!("../assets/glyphs/check.svg"),
+            Self::Eye => include_bytes!("../assets/glyphs/eye.svg"),
+            Self::EyeOff => include_bytes!("../assets/glyphs/eye-off.svg"),
+            Self::ChevronUp => include_bytes!("../assets/glyphs/chevron-up.svg"),
+            Self::ChevronDown => include_bytes!("../assets/glyphs/chevron-down.svg"),
         }
     }
 
@@ -95,6 +107,10 @@ impl Glyph {
             Self::Rename => "rename",
             Self::Trash => "trash",
             Self::Check => "check",
+            Self::Eye => "eye",
+            Self::EyeOff => "eye-off",
+            Self::ChevronUp => "chevron-up",
+            Self::ChevronDown => "chevron-down",
         }
     }
 }
@@ -213,7 +229,7 @@ fn rasterize(key: Key) -> Option<Image> {
 mod tests {
     use super::*;
 
-    const ALL: [Glyph; 16] = [
+    const ALL: [Glyph; 20] = [
         Glyph::Start,
         Glyph::Search,
         Glyph::More,
@@ -230,6 +246,10 @@ mod tests {
         Glyph::Rename,
         Glyph::Trash,
         Glyph::Check,
+        Glyph::Eye,
+        Glyph::EyeOff,
+        Glyph::ChevronUp,
+        Glyph::ChevronDown,
     ];
 
     #[test]

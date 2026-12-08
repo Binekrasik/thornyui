@@ -1,16 +1,18 @@
+use super::{faded, levels};
 use crate::{
     event::{Event, PointerButton},
     ui::{EventCx, LayoutCx, PaintCx, Size, Status, Widget},
     window::WindowRequest,
 };
 use thornyui::{
-    Glyph, Rgba, Theme,
-    controls::{destructive_control, flat_control, glyph},
-    geometry::coordinate,
+    Bounds, Glyph, Quad, Rgba, Theme, anim::lerp, controls::glyph, geometry::coordinate, rgba,
+    theme::CONTROL_RADIUS,
 };
 
-/// The width of a window button, matching the touch target of a title bar control.
-pub(crate) const CONTROL_WIDTH: f32 = 46.0;
+/// The width of a window button's cell in a title bar.
+pub(crate) const CONTROL_WIDTH: f32 = 36.0;
+/// The side of the square a window button lights up.
+const BUTTON: f32 = 32.0;
 const GLYPH_SIZE: u32 = 16;
 
 /// What a [`WindowButton`] does to the window.
@@ -21,7 +23,7 @@ pub enum WindowControl {
     /// Maximizes a floating window and restores a maximized one. It shows the restore glyph
     /// while the window is maximized and does nothing in a window that cannot be resized.
     Maximize,
-    /// Asks to close the window, which the application may refuse. Its hover warns in the
+    /// Asks to close the window, which the application may refuse. Its hover lights up in the
     /// theme's destructive color.
     Close,
 }
@@ -52,19 +54,24 @@ impl WindowControl {
 /// A title bar button that minimizes, maximizes or closes the window.
 ///
 /// It acts on a primary click released over it, like [`button`](super::button), but takes no
-/// keyboard focus and leaves focus where it was.
+/// keyboard focus and leaves focus where it was. It draws a thin glyph and lights up a rounded
+/// square under the pointer, centered in whatever cell its parent gives it.
 #[derive(Clone, Copy, Debug)]
 pub struct WindowButton {
     control: WindowControl,
     size: Option<Size>,
+    /// Space at one end of the cell that the lit square keeps clear of, and whether that end
+    /// is the end edge (the right in left-to-right languages) rather than the start.
+    outer: Option<(f32, bool)>,
 }
 
-/// A button for `control`, 46 logical pixels wide and as tall as a control, or as large as its
+/// A button for `control`, 36 logical pixels wide and as tall as a control, or as large as its
 /// parent arranges it.
 pub const fn window_button(control: WindowControl) -> WindowButton {
     WindowButton {
         control,
         size: None,
+        outer: None,
     }
 }
 
@@ -80,15 +87,24 @@ impl WindowButton {
     pub const fn control(&self) -> WindowControl {
         self.control
     }
+
+    /// Keeps the lit square `margin` clear of the cell's end edge when `at_end`, or its start
+    /// edge otherwise, for the outermost button of a title bar, whose cell reaches the bar's
+    /// edge so the window's corner still presses it.
+    pub(crate) const fn outer_margin(mut self, margin: f32, at_end: bool) -> Self {
+        self.outer = Some((margin, at_end));
+        self
+    }
 }
 
-/// The color of a window button's glyph, dimmed while the window is in the background.
+/// The color of a window button's glyph or the title, muted while the window is in the
+/// background.
 pub(crate) fn foreground(theme: &Theme, window_focused: bool) -> Rgba {
-    let mut color = theme.text_primary;
-    if !window_focused {
-        color.alpha *= 0.55;
+    if window_focused {
+        theme.text_primary
+    } else {
+        theme.text_muted
     }
-    color
 }
 
 impl<M> Widget<M> for WindowButton {
@@ -112,13 +128,44 @@ impl<M> Widget<M> for WindowButton {
         }
         let window = cx.window();
         let enabled = self.control != WindowControl::Maximize || window.resizable;
-        let state = cx.control_state();
-        let hovered = state.hovered && enabled;
-        if enabled {
-            if self.control == WindowControl::Close {
-                destructive_control(cx.scene(), bounds, theme, state);
+        let levels = if enabled {
+            levels(cx)
+        } else {
+            thornyui::controls::Levels::default()
+        };
+        let mut cell = bounds;
+        if let Some((margin, at_end)) = self.outer {
+            let margin = margin.min(cell.width);
+            if at_end == theme.is_rtl() {
+                cell.x += margin;
+            }
+            cell.width -= margin;
+        }
+        let side = BUTTON.min(cell.width).min(cell.height);
+        let square = Bounds::new(
+            cell.x + (cell.width - side) / 2.0,
+            cell.y + (cell.height - side) / 2.0,
+            side,
+            side,
+        );
+        let radius = coordinate(CONTROL_RADIUS);
+        let close = self.control == WindowControl::Close;
+        if levels.hover > 0.0 || levels.press > 0.0 {
+            let (fill, strength) = if close {
+                (theme.destructive, levels.hover.max(levels.press))
             } else {
-                flat_control(cx.scene(), bounds, theme, state);
+                (theme.hover, levels.hover)
+            };
+            cx.scene()
+                .quad(Quad::filled(square, faded(fill, strength)).rounded(radius));
+            if levels.press > 0.0 {
+                let shade = if close {
+                    rgba(0x0000_0033)
+                } else {
+                    theme.selected
+                };
+                cx.scene()
+                    .quad(Quad::filled(square, faded(shade, levels.press)).rounded(radius));
             }
         }
         let shape = match self.control {
@@ -127,12 +174,15 @@ impl<M> Widget<M> for WindowButton {
             WindowControl::Maximize => Glyph::Maximize,
             WindowControl::Close => Glyph::Close,
         };
-        let mut color = foreground(theme, window.focused || hovered);
+        let mut color = foreground(theme, window.focused || levels.hover > 0.5);
+        if close {
+            color = lerp(color, rgba(0xffff_ffff), levels.hover);
+        }
         if !enabled {
             color.alpha *= 0.4;
         }
         let (scene, glyphs) = cx.scene_and_glyphs();
-        glyph(scene, glyphs, shape, bounds, GLYPH_SIZE, color);
+        glyph(scene, glyphs, shape, square, GLYPH_SIZE, color);
     }
 
     fn event(&mut self, cx: &mut EventCx<'_, M>, event: &Event) -> Status {

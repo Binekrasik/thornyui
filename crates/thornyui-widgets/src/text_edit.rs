@@ -247,6 +247,10 @@ pub struct EditState {
     pub drag_anchor: Range<usize>,
     /// Horizontal scroll offset for single-line fields.
     pub scroll_x: f32,
+    /// Whether the text is hidden, as in a password field: it then counts as one word, so
+    /// moving or deleting by word and double-click selection give nothing away about its
+    /// spaces.
+    pub secret: bool,
     history: History,
     last_edit_kind: EditKind,
     last_edit_at: Option<Instant>,
@@ -301,6 +305,33 @@ impl EditState {
         }
     }
 
+    /// The word around `offset` for double-click selection: the whole text while it is secret.
+    fn word_at(&self, value: &str, offset: usize) -> Range<usize> {
+        if self.secret {
+            0..value.len()
+        } else {
+            word_range_at(value, offset)
+        }
+    }
+
+    /// The start of the word before `offset`: the start of the text while it is secret.
+    fn word_before(&self, value: &str, offset: usize) -> usize {
+        if self.secret {
+            0
+        } else {
+            previous_word(value, offset)
+        }
+    }
+
+    /// The end of the word after `offset`: the end of the text while it is secret.
+    fn word_after(&self, value: &str, offset: usize) -> usize {
+        if self.secret {
+            value.len()
+        } else {
+            next_word(value, offset)
+        }
+    }
+
     /// Starts a pointer selection press at `(offset, affinity)` with click count `clicks`.
     pub fn pointer_press(
         &mut self,
@@ -333,7 +364,7 @@ impl EditState {
                 self.drag_anchor = offset..offset;
             }
             1 => {
-                let range = word_range_at(value, offset);
+                let range = self.word_at(value, offset);
                 self.selection = Selection {
                     anchor: range.start,
                     head: range.end,
@@ -375,7 +406,7 @@ impl EditState {
                 self.selection.affinity = affinity;
             }
             DragMode::Word => {
-                let unit = word_range_at(value, offset);
+                let unit = self.word_at(value, offset);
                 self.extend_unit_selection(unit);
             }
             DragMode::Paragraph => {
@@ -759,8 +790,8 @@ fn move_horizontal(
     let target = match (forward, by_word) {
         (false, false) => previous_grapheme(value, sel.head),
         (true, false) => next_grapheme(value, sel.head),
-        (false, true) => previous_word(value, sel.head),
-        (true, true) => next_word(value, sel.head),
+        (false, true) => state.word_before(value, sel.head),
+        (true, true) => state.word_after(value, sel.head),
     };
     move_to(state, sel, target, Affinity::After, shift)
 }
@@ -817,7 +848,7 @@ fn delete_backward(
         return EditAction::Moved;
     }
     let start = if by_word {
-        previous_word(value, sel.head)
+        state.word_before(value, sel.head)
     } else {
         previous_grapheme(value, sel.head)
     };
@@ -850,7 +881,7 @@ fn delete_forward(
         return EditAction::Moved;
     }
     let end = if by_word {
-        next_word(value, sel.head)
+        state.word_after(value, sel.head)
     } else {
         next_grapheme(value, sel.head)
     };

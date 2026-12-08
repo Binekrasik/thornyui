@@ -1,4 +1,5 @@
 //! Controls that show or pick a value in a range: [`Slider`], [`ProgressBar`] and [`Spinner`].
+use super::{PRESS_MOTION, faded, levels};
 use crate::{
     event::{Event, Key, PointerButton},
     ui::{Axis, EventCx, LayoutCx, PaintCx, Size, Status, Widget},
@@ -10,14 +11,28 @@ use std::{
     sync::OnceLock,
     time::{Duration, Instant},
 };
-use thornyui::{Bounds, Quad, anim::Transition, geometry::coordinate};
+use thornyui::{
+    Bounds, Quad, Shadow,
+    anim::{Easing, Spring, Transition},
+    controls::focus_outline,
+    geometry::coordinate,
+    rgba,
+    theme::mix,
+};
 
-/// The thickness of a slider's or progress bar's track.
+/// The thickness of a slider's track.
 const TRACK: f32 = 4.0;
-/// How a progress bar's fill moves to each new value.
-const PROGRESS_MOTION: Transition = Transition::millis(300);
+/// The thickness of a progress bar.
+const BAR: f32 = 3.0;
+/// How a progress bar's fill glides to each new value.
+const PROGRESS_MOTION: Transition = Transition::spring(Spring::SMOOTH);
+/// How a slider's thumb glides to a value picked by a click or a key. While dragged, it
+/// follows the pointer exactly.
+const THUMB_MOTION: Transition = Transition::spring(Spring::from_response(0.22, 0.9));
 /// The diameter of a slider's thumb.
-const THUMB: f32 = 18.0;
+const THUMB: f32 = 20.0;
+/// How much larger a slider's thumb grows under the pointer and while held.
+const THUMB_GROWTH: f32 = 2.0;
 /// How long an indeterminate progress bar or a spinner takes for one cycle.
 const CYCLE: Duration = Duration::from_millis(1200);
 /// How often a busy indicator redraws.
@@ -36,9 +51,13 @@ fn phase(now: Instant) -> f32 {
     (elapsed / CYCLE.as_secs_f32()).fract()
 }
 
-/// Whether a slider's thumb is being dragged, kept across rebuilds while the press lasts.
+/// Whether a slider's thumb is held, and whether it has moved since it was pressed, kept across
+/// rebuilds while the press lasts.
 #[derive(Default)]
-struct Dragging(bool);
+struct Dragging {
+    held: bool,
+    moved: bool,
+}
 
 /// A horizontal slider that picks a number in a range by dragging, clicking or the arrow keys.
 pub struct Slider<M> {
@@ -135,11 +154,22 @@ impl<M: 'static> Widget<M> for Slider<M> {
         let theme = cx.theme();
         let bounds = cx.bounds();
         let enabled = self.on_change.is_some();
-        let alpha = if enabled { 1.0 } else { 0.5 };
         let rtl = theme.direction.is_rtl();
+        let (dragging, moved) = cx
+            .state::<Dragging>()
+            .map_or((false, false), |drag| (drag.held, drag.moved));
+        // A press glides the thumb to where it landed; from the first move it follows exactly.
+        let motion = if moved {
+            Transition::Instant
+        } else {
+            THUMB_MOTION
+        };
+        let fraction = cx
+            .animate("value", self.fraction(), &motion)
+            .clamp(0.0, 1.0);
         let usable = (bounds.width - THUMB).max(0.0);
-        let along = self.fraction() * usable;
-        let center_y = bounds.y + bounds.height / 2.0;
+        let along = fraction * usable;
+        let center_y = (bounds.y + bounds.height / 2.0).round();
         let track = Bounds::new(
             bounds.x + THUMB / 2.0,
             center_y - TRACK / 2.0,
@@ -156,34 +186,60 @@ impl<M: 'static> Widget<M> for Slider<M> {
         } else {
             Bounds::new(track.x, track.y, along, TRACK)
         };
-        let mut accent = theme.accent;
-        accent.alpha *= alpha;
+        let (track_fill, accent) = if enabled {
+            (theme.control_fill, theme.accent)
+        } else {
+            (theme.disabled_fill, faded(theme.accent, 0.4))
+        };
         cx.scene()
-            .quad(Quad::filled(track, theme.control_fill).rounded(TRACK / 2.0));
+            .quad(Quad::filled(track, track_fill).rounded(TRACK / 2.0));
         cx.scene()
             .quad(Quad::filled(filled, accent).rounded(TRACK / 2.0));
-        let thumb = Bounds::new(thumb_x, center_y - THUMB / 2.0, THUMB, THUMB);
-        let state = cx.control_state();
-        if enabled && (state.hovered || state.selected) {
-            let overlay = if state.selected {
-                theme.selected
-            } else {
-                theme.hover
-            };
-            cx.scene()
-                .quad(Quad::filled(thumb.inset(-5.0, -5.0), overlay).rounded(THUMB));
+        let levels = if enabled {
+            levels(cx)
+        } else {
+            thornyui::controls::Levels::default()
+        };
+        let held = cx.animate(
+            "held",
+            f32::from(u8::from(enabled && dragging)),
+            &PRESS_MOTION,
+        );
+        let side = THUMB + THUMB_GROWTH * levels.hover.max(held);
+        let center_x = thumb_x + THUMB / 2.0;
+        let thumb = Bounds::new(center_x - side / 2.0, center_y - side / 2.0, side, side);
+        if held > 0.0 {
+            let spread = 5.0 * held;
+            cx.scene().quad(
+                Quad::filled(
+                    thumb.inset(-spread, -spread),
+                    faded(theme.accent, 0.25 * held),
+                )
+                .rounded(side / 2.0 + spread),
+            );
+        }
+        let knob = if enabled {
+            theme.knob
+        } else {
+            theme.knob_disabled
+        };
+        if enabled {
+            cx.scene().shadow(Shadow {
+                bounds: Bounds::new(thumb.x, thumb.y + 1.0, side, side),
+                corner_radius: side / 2.0,
+                blur: 4.0,
+                color: rgba(0x0000_0059),
+                hollow: false,
+            });
         }
         cx.scene().quad(
-            Quad::filled(thumb, accent)
-                .rounded(THUMB / 2.0)
-                .border(3.0, theme.on_accent),
+            Quad::filled(thumb, knob)
+                .gradient(mix(knob, rgba(0x0000_00ff), 0.08), 90.0)
+                .border(1.0, theme.control_border)
+                .rounded(side / 2.0),
         );
-        if state.focused && enabled {
-            cx.scene().quad(
-                Quad::filled(thumb.inset(-3.0, -3.0), thornyui::Rgba::TRANSPARENT)
-                    .rounded(THUMB)
-                    .border(2.0, theme.focus),
-            );
+        if enabled && cx.focus_visible() {
+            focus_outline(cx.scene(), thumb, side / 2.0, theme);
         }
     }
 
@@ -199,13 +255,19 @@ impl<M: 'static> Widget<M> for Slider<M> {
                 ..
             } => {
                 cx.request_focus();
-                cx.state_mut::<Dragging>().0 = true;
+                *cx.state_mut::<Dragging>() = Dragging {
+                    held: true,
+                    moved: false,
+                };
                 let value = self.value_at(Self::fraction_at(cx.bounds(), *x, rtl));
                 self.change(cx, value);
                 cx.request_paint();
                 Status::Handled
             }
-            Event::PointerMoved { x, .. } if cx.state::<Dragging>().is_some_and(|drag| drag.0) => {
+            Event::PointerMoved { x, .. }
+                if cx.state::<Dragging>().is_some_and(|drag| drag.held) =>
+            {
+                cx.state_mut::<Dragging>().moved = true;
                 let value = self.value_at(Self::fraction_at(cx.bounds(), *x, rtl));
                 self.change(cx, value);
                 Status::Handled
@@ -215,7 +277,7 @@ impl<M: 'static> Widget<M> for Slider<M> {
                 ..
             }
             | Event::PointerCancelled => {
-                cx.state_mut::<Dragging>().0 = false;
+                *cx.state_mut::<Dragging>() = Dragging::default();
                 cx.request_paint();
                 Status::Handled
             }
@@ -275,7 +337,7 @@ pub fn progress_bar(value: Option<f32>) -> ProgressBar {
 
 impl<M> Widget<M> for ProgressBar {
     fn measure(&mut self, _: &mut LayoutCx<'_>, available: Size) -> Size {
-        Size::new(available.width.min(200.0), TRACK * 2.0)
+        Size::new(available.width.min(200.0), BAR)
     }
 
     fn flex(&self, axis: Axis) -> f32 {
@@ -287,12 +349,12 @@ impl<M> Widget<M> for ProgressBar {
         let bounds = cx.bounds();
         let track = Bounds::new(
             bounds.x,
-            bounds.y + (bounds.height - TRACK) / 2.0,
+            (bounds.y + (bounds.height - BAR) / 2.0).round(),
             bounds.width,
-            TRACK,
+            BAR,
         );
         cx.scene()
-            .quad(Quad::filled(track, theme.control_fill).rounded(TRACK / 2.0));
+            .quad(Quad::filled(track, theme.control_fill).rounded(BAR));
         let (start, length) = if let Some(value) = self.value {
             (
                 0.0,
@@ -300,8 +362,9 @@ impl<M> Widget<M> for ProgressBar {
             )
         } else {
             cx.request_repaint_at(cx.now() + FRAME);
-            // A third of the track sweeping from beyond the start to beyond the end.
-            let at = phase(cx.now()) * 1.6 - 0.3;
+            // A third of the track sweeping from beyond the start to beyond the end, easing in
+            // and out of each pass.
+            let at = Easing::EASE_IN_OUT.apply(phase(cx.now())) * 1.6 - 0.3;
             (at.max(0.0), (at + 0.3).min(1.0) - at.max(0.0))
         };
         let (start, width) = (start * track.width, (length * track.width).max(0.0));
@@ -310,10 +373,12 @@ impl<M> Widget<M> for ProgressBar {
         } else {
             track.x + start
         };
-        cx.scene().push_rounded_clip(track, TRACK / 2.0);
-        cx.scene()
-            .fill(Bounds::new(x, track.y, width, TRACK), theme.accent);
-        cx.scene().pop_clip();
+        if width > 0.0 {
+            cx.scene().push_rounded_clip(track, BAR);
+            cx.scene()
+                .quad(Quad::filled(Bounds::new(x, track.y, width, BAR), theme.accent).rounded(BAR));
+            cx.scene().pop_clip();
+        }
     }
 
     fn kind(&self) -> &'static str {
@@ -321,7 +386,7 @@ impl<M> Widget<M> for ProgressBar {
     }
 }
 
-/// A ring of dots that chases itself while something is busy.
+/// A ring of dots in the text color that chases itself while something is busy.
 pub struct Spinner {
     size: f32,
 }
@@ -362,7 +427,7 @@ impl<M> Widget<M> for Spinner {
             let angle = f32::from(index) / f32::from(DOTS) * TAU;
             // Dots fade with their distance behind the leading one.
             let behind = (lead - f32::from(index)).rem_euclid(f32::from(DOTS));
-            let mut color = theme.accent;
+            let mut color = theme.text_primary;
             color.alpha *= 1.0 - behind / f32::from(DOTS) * 0.85;
             let x = center.0 + radius * angle.sin() - dot / 2.0;
             let y = center.1 - radius * angle.cos() - dot / 2.0;

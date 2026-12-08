@@ -10,7 +10,7 @@ use thornyui_app::{
     thornyui::TextAlign,
     vstack,
     widgets::{
-        button, carousel, list_view, multiline_text, scroll_view, spacer, text, text_area,
+        button, carousel, heading, list_view, multiline_text, scroll_view, spacer, text, text_area,
         text_input, title_bar,
     },
 };
@@ -141,7 +141,7 @@ impl Showcase {
         };
 
         vstack![
-            text("Multi-line labels").size(16.0),
+            heading(3, "Multi-line labels"),
             multiline_text(
                 "Selection is OFF by default on labels: dragging or pressing Ctrl+A/C on this \
                  paragraph does nothing unless the app enables `.selectable(true)`.",
@@ -152,11 +152,11 @@ impl Showcase {
             ]
             .spacing(12.0),
             selectable,
-            text("Single-line input box").size(16.0),
+            heading(3, "Single-line input box"),
             text_input("Type or paste text...", self.single_line.clone())
                 .on_input(Message::SingleChanged)
                 .on_submit(Message::SingleSubmit),
-            text("Multi-line input box (TextArea)").size(16.0),
+            heading(3, "Multi-line input box (TextArea)"),
             text_area("Write notes here...", self.multi_line.clone())
                 .on_input(Message::MultiChanged)
                 .on_submit(Message::MultiSubmit)
@@ -236,16 +236,18 @@ impl Showcase {
                 button(snap_label).on_press(Message::ToggleCarouselSnap),
             ]
             .spacing(12.0),
-            text("Carousel (horizontal scrolling ON by default; vertical wheel scrolls sideways)"),
+            text("Carousel (horizontal scrolling ON by default; vertical wheel scrolls sideways)")
+                .muted(),
             strip,
             hstack![
                 vstack![
-                    text("Long ListView (wheel, fling, scrollbar drag, touch)"),
+                    text("Long ListView (wheel, fling, scrollbar drag, touch)").muted(),
                     tall,
                 ]
                 .spacing(6.0),
                 vstack![
-                    text("Short ListView (bounces on trackpad/touch even without overflow)"),
+                    text("Short ListView (bounces on trackpad/touch even without overflow)")
+                        .muted(),
                     short,
                 ]
                 .spacing(6.0),
@@ -400,11 +402,12 @@ impl App for Showcase {
         };
         vstack![
             hstack![
-                text("Text & Scrolling Showcase").size(20.0),
+                heading(2, "Text & Scrolling Showcase"),
                 spacer(),
-                text(self.status.clone()),
+                text(self.status.clone()).muted(),
             ]
-            .spacing(12.0),
+            .spacing(12.0)
+            .align(thornyui_app::widgets::Align::Center),
             self.tab_bar(),
             body,
         ]

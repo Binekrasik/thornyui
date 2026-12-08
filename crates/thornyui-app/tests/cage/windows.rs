@@ -153,7 +153,7 @@ pub(super) fn windows(session: &mut Session) -> Result<(), String> {
         )?;
         shot.expect(
             "the second window's primary button",
-            (add.x + 3.0, add.y + 3.0),
+            (add.x + 3.0, add.y + add.height - 4.0),
             rgb(SECOND_ACCENT << 8),
             3,
         )?;

@@ -9,7 +9,7 @@ use thornyui::{
     Bounds, FontWeight, Rgba, TextAlign, TextLayout, TextStyle, TextSystem, TextWrap, Theme,
     geometry::coordinate,
     text::single_line,
-    theme::{LINE_HEIGHT, TEXT_CONTROL},
+    theme::{LINE_HEIGHT, TEXT_CONTROL, TEXT_TITLE_1, TEXT_TITLE_2, TEXT_TITLE_3},
 };
 
 /// Single-line or multi-line text label.
@@ -24,6 +24,7 @@ pub struct Text {
     size: f32,
     weight: FontWeight,
     color: Option<Rgba>,
+    muted: bool,
     multiline: bool,
     wrap: TextWrap,
     align: TextAlign,
@@ -31,7 +32,7 @@ pub struct Text {
     selectable: bool,
 }
 
-/// A single-line text label at the control size in the primary text color.
+/// A single-line text label at the control size and medium weight in the primary text color.
 ///
 /// Text selection is off by default; enable it with [`Text::selectable`]. Call
 /// [`Text::multiline`] to allow line breaks and wrapping.
@@ -39,14 +40,26 @@ pub fn text(content: impl Into<String>) -> Text {
     Text {
         content: content.into(),
         size: TEXT_CONTROL,
-        weight: FontWeight::NORMAL,
+        weight: FontWeight::MEDIUM,
         color: None,
+        muted: false,
         multiline: false,
         wrap: TextWrap::None,
         align: TextAlign::Start,
         max_lines: Some(1),
         selectable: false,
     }
+}
+
+/// A semibold heading at `level`: 1 for the title of a view (28 logical pixels), 2 for a
+/// section (24) and 3 for a subsection or a dialog's title (20). Levels past 3 stay at 3.
+pub fn heading(level: u8, content: impl Into<String>) -> Text {
+    let size = match level {
+        0 | 1 => TEXT_TITLE_1,
+        2 => TEXT_TITLE_2,
+        _ => TEXT_TITLE_3,
+    };
+    text(content).size(size).weight(FontWeight::SEMIBOLD)
 }
 
 /// A multi-line wrapping text label at the control size in the primary text color.
@@ -76,6 +89,13 @@ impl Text {
     #[must_use]
     pub const fn color(mut self, color: Rgba) -> Self {
         self.color = Some(color);
+        self
+    }
+
+    /// Draws the text in the theme's muted color, for hints and secondary details.
+    #[must_use]
+    pub const fn muted(mut self) -> Self {
+        self.muted = true;
         self
     }
 
@@ -212,7 +232,11 @@ impl<M> Widget<M> for Text {
 
     fn paint(&self, cx: &mut PaintCx<'_>) {
         let theme = cx.theme();
-        let color = self.color.unwrap_or(theme.text_primary);
+        let color = self.color.unwrap_or(if self.muted {
+            theme.text_muted
+        } else {
+            theme.text_primary
+        });
         let bounds = cx.bounds();
         let scale = cx.scene().scale();
         let style = self.style(theme);
