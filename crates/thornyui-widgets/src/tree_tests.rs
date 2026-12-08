@@ -423,6 +423,16 @@ fn modal_layers_trap_focus_and_block_what_is_under_them() {
         [Dialog::Close],
         "a click outside dismisses instead of pressing the base"
     );
+    let dialog = ui
+        .find_named("dialog")
+        .map(|(_, bounds)| bounds)
+        .expect("the dialog");
+    click(&mut ui, &mut text, (dialog.x + 4.0, dialog.y + 4.0));
+    assert_eq!(
+        ui.take_messages(),
+        [],
+        "a click on the dialog's own padding stays inside it"
+    );
     let ok_center = center(&ui, "ok");
     click(&mut ui, &mut text, ok_center);
     assert_eq!(ui.take_messages(), [Dialog::Ok]);

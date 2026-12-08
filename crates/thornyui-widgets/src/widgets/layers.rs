@@ -215,12 +215,14 @@ impl<M: Clone + 'static> Layers<M> {
     }
 
     /// Dismisses the topmost dismissible layer when a press lands outside it.
-    fn press_outside(&self, cx: &mut EventCx<'_, M>) -> Status {
+    /// Dismisses the topmost dismissible layer when a press at `(x, y)` lands outside it. A
+    /// press on the layer's own background or text, which no widget takes, stays inside.
+    fn press_outside(&self, cx: &mut EventCx<'_, M>, x: f32, y: f32) -> Status {
         let Some(index) = self.top_dismissible() else {
             return Status::Ignored;
         };
         let content = &self.children[index + 1].node;
-        if tree::find(content, cx.target()).is_some() {
+        if content.reach.contains(x, y) || tree::find(content, cx.target()).is_some() {
             return Status::Ignored;
         }
         self.dismiss(cx)
@@ -305,9 +307,11 @@ impl<M: Clone + 'static> Widget<M> for Layers<M> {
         match event {
             // Only a press outside every live element reaches the layers themselves.
             Event::PointerPressed {
+                x,
+                y,
                 button: PointerButton::Left,
                 ..
-            } => self.press_outside(cx),
+            } => self.press_outside(cx, *x, *y),
             Event::Key(_) => self.escape(cx, event),
             _ => Status::Ignored,
         }
@@ -315,7 +319,7 @@ impl<M: Clone + 'static> Widget<M> for Layers<M> {
 
     fn capture(&mut self, cx: &mut EventCx<'_, M>, event: &Event) -> Status {
         match event {
-            Event::PointerPressed { .. } => self.press_outside(cx),
+            Event::PointerPressed { x, y, .. } => self.press_outside(cx, *x, *y),
             _ => Status::Ignored,
         }
     }
