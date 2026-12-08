@@ -7,7 +7,7 @@ use crate::{
         zstack,
     },
 };
-use std::{sync::Arc, time::Instant};
+use std::sync::Arc;
 use thornyui::{Bounds, Glyph, Image, Scene, TextSystem, Theme, ThemeOptions, rgba};
 
 fn ui<M: 'static>(root: Element<M>) -> (Ui<M>, TextSystem) {
@@ -87,6 +87,53 @@ fn toggles_send_their_next_state_and_disabled_ones_send_nothing() {
     ui.input(Input::Key(KeyEvent::press(Key::Tab, None)), &mut text);
     ui.input(Input::Key(KeyEvent::press(Key::Space, None)), &mut text);
     assert_eq!(ui.take_messages(), [Message::Checked(true)]);
+}
+
+#[test]
+fn switches_follow_drags_and_flip_when_let_go_past_the_middle() {
+    let root: Element<Message> = vstack![
+        switch("Off", false)
+            .on_toggle(Message::Switched)
+            .name("off"),
+        switch("On", true).on_toggle(Message::Switched).name("on"),
+    ]
+    .into();
+    let (mut ui, mut text) = ui(root);
+    let drag = |ui: &mut Ui<Message>, text: &mut TextSystem, name: &str, by: &[f32]| {
+        let area = bounds(ui, name);
+        let (x, y) = (area.x + 10.0, area.y + area.height / 2.0);
+        press_at(ui, text, x, y, true);
+        let mut last = x;
+        for step in by {
+            last = x + step;
+            ui.input(Input::PointerMoved { x: last, y }, text);
+        }
+        press_at(ui, text, last, y, false);
+        ui.take_messages()
+    };
+    assert_eq!(
+        drag(&mut ui, &mut text, "off", &[5.0, 12.0]),
+        [Message::Switched(true)]
+    );
+    assert_eq!(
+        drag(&mut ui, &mut text, "off", &[12.0, 4.0]),
+        [],
+        "let go before the middle, it stays off"
+    );
+    assert_eq!(
+        drag(&mut ui, &mut text, "off", &[200.0]),
+        [Message::Switched(true)],
+        "a drag past the label still counts"
+    );
+    assert_eq!(
+        drag(&mut ui, &mut text, "on", &[-12.0]),
+        [Message::Switched(false)]
+    );
+    assert_eq!(
+        drag(&mut ui, &mut text, "on", &[1.0]),
+        [Message::Switched(false)],
+        "a press that barely moves is a click"
+    );
 }
 
 #[test]
@@ -196,9 +243,5 @@ fn pictures_and_busy_indicators_draw() {
         "{} primitives",
         scene.len()
     );
-    let now = Instant::now();
-    assert!(
-        ui.next_wake_at(now).is_some(),
-        "busy indicators keep redrawing"
-    );
+    assert!(ui.is_animating(), "busy indicators keep redrawing");
 }

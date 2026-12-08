@@ -96,7 +96,7 @@ pub struct Theme {
     pub hover: Rgba,
     /// Flat overlay for selection and press, distinct from hover.
     pub selected: Rgba,
-    /// Keyboard focus outline.
+    /// The edge of a focused text field.
     pub focus: Rgba,
     /// Destructive hover fill, reserved for close actions.
     pub destructive: Rgba,
@@ -141,9 +141,6 @@ const STRONG_PANEL_ALPHA: u8 = 0xf2;
 const MENU_ALPHA: u8 = 0xf2;
 const NEUTRAL_TINT: u32 = 0x20_2020;
 const NEUTRAL_TINT_LIGHT: u32 = 0xf3_f3f3;
-/// Contrast a focus outline keeps against the panel it is drawn on, as WCAG asks of focus
-/// indicators.
-const FOCUS_CONTRAST: f32 = 3.0;
 
 /// The colors that differ between schemes and contrast levels.
 struct Palette {
@@ -157,6 +154,7 @@ struct Palette {
     title_bar_fill: Rgba,
     hover: Rgba,
     selected: Rgba,
+    focus: Rgba,
     running_mark: Rgba,
     field_fill: Rgba,
     control_border: Rgba,
@@ -182,6 +180,7 @@ impl Palette {
                 title_bar_fill: rgba(0xffff_ff08),
                 hover: rgba(0xffff_ff14),
                 selected: rgba(0xffff_ff26),
+                focus: rgba(0xffff_ff1a),
                 running_mark: rgba(0xffff_ff7a),
                 field_fill: rgba(0x5050_5040),
                 control_border: rgba(0xffff_ff0d),
@@ -203,6 +202,7 @@ impl Palette {
                 title_bar_fill: rgba(0x0000_00ff),
                 hover: rgba(0xffff_ff33),
                 selected: rgba(0xffff_ff4d),
+                focus: rgba(0xffff_ffff),
                 running_mark: rgba(0xffff_ffff),
                 field_fill: rgba(0x0000_00ff),
                 control_border: rgba(0xffff_ffff),
@@ -224,6 +224,7 @@ impl Palette {
                 title_bar_fill: rgba(0xffff_ff80),
                 hover: rgba(0x0000_000f),
                 selected: rgba(0x0000_001f),
+                focus: rgba(0x0000_0038),
                 running_mark: rgba(0x0000_0073),
                 field_fill: rgba(0xffff_ffb3),
                 control_border: rgba(0x0000_0017),
@@ -245,6 +246,7 @@ impl Palette {
                 title_bar_fill: rgba(0xffff_ffff),
                 hover: rgba(0x0000_003d),
                 selected: rgba(0x0000_005c),
+                focus: rgba(0x0000_00ff),
                 running_mark: rgba(0x0000_00ff),
                 field_fill: rgba(0xffff_ffff),
                 control_border: rgba(0x0000_00ff),
@@ -300,19 +302,6 @@ pub fn mix(color: Rgba, toward: Rgba, amount: f32) -> Rgba {
     }
 }
 
-/// `color` lightened or darkened, whichever moves it away from `background`, just far enough
-/// to reach `ratio` against it.
-fn with_contrast(color: Rgba, background: Rgba, ratio: f32) -> Rgba {
-    let toward = readable_over(background);
-    let mut step = 0.0;
-    let mut adjusted = color;
-    while step < 1.0 && contrast_ratio(adjusted, background) < ratio {
-        step += 0.05;
-        adjusted = mix(color, toward, step);
-    }
-    adjusted
-}
-
 impl Theme {
     /// Builds the tokens for `options`.
     pub fn new(options: ThemeOptions) -> Self {
@@ -330,11 +319,6 @@ impl Theme {
         let panel_fill = rgba(with_alpha(palette.tint, panel_alpha));
         let menu_fill = rgba(with_alpha(palette.tint, menu_alpha));
         let accent = rgba(with_alpha(options.accent.0 & 0x00ff_ffff, 0xff));
-        let focus = if options.high_contrast {
-            palette.text_primary
-        } else {
-            with_contrast(accent, rgba(with_alpha(palette.tint, 0xff)), FOCUS_CONTRAST)
-        };
         Self {
             scheme: options.scheme,
             transparency,
@@ -352,7 +336,7 @@ impl Theme {
             text_disabled: palette.text_disabled,
             hover: palette.hover,
             selected: palette.selected,
-            focus,
+            focus: palette.focus,
             destructive: rgba(0xff00_00ff),
             running_mark: palette.running_mark,
             tile_fill: palette.field_fill,
@@ -512,8 +496,6 @@ pub const CARD_RADIUS: u32 = 15;
 pub const CONTROL_RADIUS: u32 = 5;
 /// Line height of shell labels as a multiple of their text size.
 pub const LINE_HEIGHT: f32 = 1.3;
-/// Keyboard focus outline width.
-pub const FOCUS_WIDTH: u32 = 2;
 
 #[cfg(test)]
 mod tests {
@@ -716,25 +698,6 @@ mod tests {
             ..ThemeOptions::default()
         });
         assert_eq!(large.control_height(), 44);
-    }
-
-    #[test]
-    fn focus_outlines_stand_out_from_the_panel_for_any_accent() {
-        for scheme in [ColorScheme::Dark, ColorScheme::Light] {
-            for accent in [
-                0x41_5ad9, 0xe1_a042, 0x20_2020, 0xf3_f3f3, 0x00_0000, 0xff_ffff,
-            ] {
-                let theme = Theme::new(ThemeOptions {
-                    scheme,
-                    accent: Accent(accent),
-                    ..ThemeOptions::default()
-                });
-                let mut panel = theme.panel_fill;
-                panel.alpha = 1.0;
-                let ratio = contrast_ratio(theme.focus, panel);
-                assert!(ratio >= FOCUS_CONTRAST, "{scheme:?} {accent:06x}: {ratio}");
-            }
-        }
     }
 
     #[test]

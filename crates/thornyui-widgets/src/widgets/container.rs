@@ -5,7 +5,6 @@ use crate::{
 };
 use thornyui::{
     Bounds, Quad, Rgba,
-    controls::drop_shadow,
     geometry::coordinate,
     theme::{CARD_RADIUS, PANEL_RADIUS},
 };
@@ -15,12 +14,9 @@ use thornyui::{
 enum Surface {
     /// The card fill with the outline, for a group of controls.
     Card,
-    /// The menu fill with the outline and a soft shadow, for a dialog.
+    /// The menu fill with the outline, for a dialog.
     Dialog,
 }
-
-/// How far a dialog's shadow fades out past its edges.
-const DIALOG_SHADOW: f32 = 40.0;
 
 /// Space inside each edge of a box, in logical pixels.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -234,9 +230,8 @@ impl<M> Container<M> {
         self
     }
 
-    /// Draws the box as a dialog: the theme's menu fill and outline, rounded corners and a soft
-    /// shadow around it, for content shown over the rest of the view in a
-    /// [`layers`](super::layers) layer. A background, border or radius set as well takes
+    /// Draws the box as a dialog: the theme's menu fill and outline with rounded corners, for
+    /// content shown over the rest of the view in a [`layers`](super::layers) layer. A background, border or radius set as well takes
     /// precedence.
     #[must_use]
     pub const fn dialog(mut self) -> Self {
@@ -329,9 +324,6 @@ impl<M> Widget<M> for Container<M> {
                 } else {
                     coordinate(radius)
                 };
-                if surface == Surface::Dialog {
-                    drop_shadow(cx.scene(), bounds, radius, DIALOG_SHADOW);
-                }
                 (
                     Some(self.background.unwrap_or(fill)),
                     Some(self.border.unwrap_or((1.0, theme.outline))),

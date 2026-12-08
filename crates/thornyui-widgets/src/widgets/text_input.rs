@@ -53,7 +53,7 @@ struct Reveal {
 /// clipboard copy/cut/paste (`Ctrl+C`/`X`/`V`), undo/redo (`Ctrl+Z`/`Shift+Z`/`Y`), `Ctrl+A`
 /// select-all, input method preedit, and [`on_submit`](TextInput::on_submit) on Enter.
 ///
-/// Focus spreads a soft glow around the field and turns its edge to the focus color.
+/// Focus turns the field's edge to the focus color.
 /// [`password`](TextInput::password) hides the text behind dots.
 pub struct TextInput<M> {
     placeholder: String,
@@ -475,14 +475,14 @@ impl<M: Clone + 'static> Widget<M> for TextInput<M> {
         let hidden = self.hidden(cx.state::<Reveal>());
 
         let levels = levels(cx);
-        let glow = cx.animate("focus", f32::from(u8::from(focused)), &FOCUS_FADE);
+        let edge = cx.animate("focus", f32::from(u8::from(focused)), &FOCUS_FADE);
         field_surface(
             cx.scene(),
             bounds,
             theme,
             coordinate(CONTROL_RADIUS),
             levels,
-            glow,
+            edge,
         );
         if self.password {
             self.paint_eye(cx, bounds);

@@ -11,7 +11,7 @@ use thornyui_app::{
     App, AppContext, AppEvent, Axis, Element, Key, LayoutCx, PaintCx, ScrollAlign, Size,
     ToplevelSettings, Widget, WidgetExt, WindowId, hstack,
     thornyui::{
-        Bounds, Quad, Rgba, Shadow,
+        Bounds, Quad, Rgba,
         anim::{Curve, Direction, Easing, Iterations, Keyframes, Spring, StepPosition, Transition},
         rgba,
     },
@@ -164,8 +164,8 @@ enum Message {
     Quit,
 }
 
-/// A rounded panel that lifts with a deeper shadow while `lifted`, animating its elevation
-/// with [`PaintCx::animate`], as any custom widget can.
+/// A solid rounded panel that brightens while `lifted`, fading with [`PaintCx::animate`], as any
+/// custom widget can.
 struct Card<M> {
     child: [Element<M>; 1],
     fill: Rgba,
@@ -209,32 +209,14 @@ impl<M: 'static> Widget<M> for Card<M> {
 
     fn paint(&self, cx: &mut PaintCx<'_>) {
         let bounds = cx.bounds();
-        let lift = Transition::spring(Spring::SNAPPY);
-        let blur = cx.animate("blur", if self.lifted { 28.0_f32 } else { 10.0 }, &lift);
-        let drop = cx.animate("drop", if self.lifted { 10.0_f32 } else { 3.0 }, &lift);
-        let shade = cx.animate(
-            "shade",
-            rgba(if self.lifted {
-                0x0000_0070
-            } else {
-                0x0000_0040
-            }),
-            &Transition::millis(180),
+        // A solid face that brightens while it is held.
+        let lift = cx.animate(
+            "lift",
+            if self.lifted { 1.0_f32 } else { 0.0 },
+            &Transition::millis(120),
         );
-        cx.scene().shadow(Shadow {
-            bounds: Bounds::new(bounds.x, bounds.y + drop, bounds.width, bounds.height),
-            corner_radius: 15.0,
-            blur,
-            color: shade,
-            hollow: false,
-        });
-        // A glassy face: lit a little from above, with a hairline edge.
-        cx.scene().quad(
-            Quad::filled(bounds, self.fill)
-                .gradient(darker(self.fill), 90.0)
-                .border(1.0, rgba(0xffff_ff14))
-                .rounded(15.0),
-        );
+        cx.scene()
+            .quad(Quad::filled(bounds, lighter(self.fill, 0.12 * lift)).rounded(15.0));
         self.child[0].paint(cx);
     }
 }
@@ -245,12 +227,13 @@ impl<M: 'static> From<Card<M>> for Element<M> {
     }
 }
 
-/// `color` a shade darker, for the bottom of a card's gradient.
-fn darker(color: Rgba) -> Rgba {
+/// `color` moved `amount` of the way toward white.
+fn lighter(color: Rgba, amount: f32) -> Rgba {
+    let channel = |value: f32| value + (1.0 - value) * amount;
     Rgba {
-        red: color.red * 0.88,
-        green: color.green * 0.88,
-        blue: color.blue * 0.88,
+        red: channel(color.red),
+        green: channel(color.green),
+        blue: channel(color.blue),
         alpha: color.alpha,
     }
 }

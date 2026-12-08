@@ -3,11 +3,11 @@
 ThornyUI is a Rust library for drawing shell interfaces with wgpu. It provides
 controls, panel materials, typography, glyphs, icon decoding, and analytic drop shadows.
 
-Its look is glassy and quiet, after the macOS, Fluent and libadwaita families:
-panels are a deep neutral tint with a hairline outline, controls are
-translucent tiles with rounded corners, a faint edge and a soft sheen from
-above, and the accent (`#415AD9` by default) marks only what is on, chosen or
-primary. Text is set in Instrument Sans: medium for labels and body text,
+Its look is flat and quiet, after the macOS, Fluent and libadwaita families:
+panels are a deep neutral tint with a hairline outline, controls are solid
+tiles with rounded corners that brighten under the pointer, under keyboard
+focus and while pressed, without shadows, gradients or focus rings, and the
+accent (`#415AD9` by default) marks only what is on, chosen or primary. Text is set in Instrument Sans: medium for labels and body text,
 semibold for headings and buttons. Light and high-contrast schemes follow the
 same shapes.
 
@@ -104,8 +104,7 @@ an eye button to show it, multi-line `text_area` boxes, `scroll_view`, `list_vie
 builds only the rows in view), `carousel`, `container` (padding, size limits,
 alignment and a background), horizontal and vertical stacks with spacers, and
 `layers` for in-window dialogs, dropdowns, tooltips and toasts (a `container`
-draws itself as a `.card()` that groups controls or a `.dialog()` with a soft
-shadow), `checkbox`, `radio`, `switch`, `disclosure` (a label with a chevron
+draws itself as a `.card()` that groups controls or a `.dialog()`), `checkbox`, `radio`, `switch`, `disclosure` (a label with a chevron
 that shows or hides a section), `slider`, `progress_bar`, `spinner`, `grid`,
 `zstack`,
 `icon` (bundled glyphs or the application's own SVG icons), `image` and
@@ -144,18 +143,21 @@ Any widget can animate what it paints or lays out with `PaintCx::animate` and
 `LayoutCx::animate`, CSS `transition` for a single value. The built-in
 controls use it throughout:
 
-- Buttons fade their hover in and out, and sink a pixel while held as their
-  sheen turns into a shade. Window buttons fade their hover, the close button
-  into red.
+- Buttons, marks, tracks and thumbs fade their highlight in and out under the
+  pointer, under keyboard focus and while pressed. Window buttons fade their
+  hover, the close button into red.
 - A checkbox fills with the accent and draws its tick in stroke first; a radio
   springs its dot into place; a switch springs its knob across, stretching it
-  toward the other end while held. Marks shrink a little while pressed.
-- A focused text field spreads a soft glow around itself as its edge turns to
-  the focus color. A password field's eye cross-fades between open and shut.
-- A slider's thumb grows under the pointer, glows while dragged and glides to a
-  value picked by a click or a key. Progress bars glide to each new value on a
-  spring, and an indeterminate bar eases through each sweep.
-- A disclosure's chevron slides and cross-fades into its new direction. `Ui::scroll_to` and
+  toward the other end while held. A switch's knob also follows a drag, and
+  springs to the nearer end when let go.
+- A focused text field fades its edge to the focus color. A password field's
+  eye cross-fades between open and shut.
+- A slider's thumb glides to a value picked by a click or a key. Progress bars
+  glide to each new value on a spring, and an indeterminate bar eases through
+  each sweep, redrawn at the display's frame rate like a spinner.
+- A disclosure's chevron slides and cross-fades into its new direction.
+
+`Ui::scroll_to` and
 `Ui::scroll_into_view` scroll a container with any transition, carrying the
 momentum of a fling in progress; input from the user takes over at any moment.
 A `Ui` set to reduce motion settles every animation at once. Windows draw

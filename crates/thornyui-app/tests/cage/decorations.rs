@@ -8,8 +8,11 @@ use super::{
 
 /// Opaque panel fill, the window background.
 pub(super) const BACKGROUND: [u8; 3] = [0x20, 0x20, 0x20];
-/// The default accent, the primary button's fill at its bottom, where its gloss has faded.
+/// The default accent, the primary button's fill.
 pub(super) const ACCENT: [u8; 3] = [0x41, 0x5a, 0xd9];
+/// The primary button's fill while it is highlighted by hover or keyboard focus: the accent a
+/// tenth of the way to white.
+const ACCENT_LIT: [u8; 3] = [0x54, 0x6a, 0xdd];
 /// The app's title bar color: the theme's title bar fill over the window background.
 const TITLE_BAR: [u8; 3] = [0x27, 0x27, 0x27];
 /// The theme's destructive color, the close button's hover.
@@ -148,7 +151,8 @@ pub(super) fn server_decorations(session: &mut Session) -> Result<(), String> {
     session.expect_line("app 1 resized 640 360")?;
     session.expect_frame(1, 1280, 720, 2.0)?;
     // The pointer stays put on the output while the layout halves, so a button can be hovered
-    // for a moment; let its hover overlay fade out.
+    // for a moment; let its hover overlay fade out. The primary button keeps the highlight of
+    // the keyboard focus that Shift+Tab gave it.
     std::thread::sleep(std::time::Duration::from_millis(250));
     if let Some(shot) = session.screenshot("scaled")? {
         shot.expect(
@@ -157,7 +161,7 @@ pub(super) fn server_decorations(session: &mut Session) -> Result<(), String> {
                 increment.x * 2.0 + 6.0,
                 (increment.y + increment.height) * 2.0 - 7.0,
             ),
-            ACCENT,
+            ACCENT_LIT,
             3,
         )?;
         shot.expect(

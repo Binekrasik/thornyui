@@ -1590,18 +1590,15 @@ impl ScrollState {
             let active =
                 self.bar_hovered == Some(axis) || self.bar_drag.is_some_and(|(a, _)| a == axis);
             if active {
-                let mut track_fill = theme.hover;
-                track_fill.alpha *= 0.6 * opacity;
                 let radius = track.width.min(track.height) * 0.5;
-                scene.quad(
-                    Quad::filled(track, track_fill)
-                        .border(1.0, faded(theme.control_border, opacity))
-                        .rounded(radius),
-                );
+                scene.quad(Quad::filled(track, faded(theme.control_fill, opacity)).rounded(radius));
             }
+            // A solid thumb, part of the way from the panel's tint to the text color.
+            let mut panel = theme.panel_fill;
+            panel.alpha = 1.0;
             let thumb_fill = faded(
-                theme.text_primary,
-                if active { 0.6 } else { 0.38 } * opacity,
+                thornyui::theme::mix(panel, theme.text_primary, if active { 0.65 } else { 0.4 }),
+                opacity,
             );
             let radius = thumb.width.min(thumb.height) * 0.5;
             scene.quad(Quad::filled(thumb, thumb_fill).rounded(radius));

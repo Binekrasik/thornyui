@@ -6,17 +6,15 @@
 //! [`Levels`] when it fades between states. Sizes are logical pixels; glyphs and text rasterize at
 //! the scene's scale.
 //!
-//! Controls are rounded tiles: a translucent fill with a faint edge and a soft sheen that lights
-//! them from above, which flips into a shade while they are pressed.
+//! Controls are flat, solid rounded tiles. They brighten under the pointer or keyboard focus, and
+//! brighten further while pressed.
 use crate::{
     Glyph, Glyphs, Rgba,
     geometry::Bounds,
     images::Image,
     scene::{Quad, Scene, Shadow},
     text::{FontWeight, TextSystem, fit_text},
-    theme::{
-        CONTROL_RADIUS, FOCUS_WIDTH, GAP, LINE_HEIGHT, TEXT_CAPTION, TEXT_CONTROL, Theme, mix,
-    },
+    theme::{CONTROL_RADIUS, GAP, LINE_HEIGHT, TEXT_CAPTION, TEXT_CONTROL, Theme, mix},
 };
 use std::sync::Arc;
 
@@ -62,14 +60,10 @@ pub enum Tone {
     Destructive,
 }
 
-/// The opacity of the white sheen at the top of a resting neutral control.
-const SHEEN: f32 = 0.06;
-/// The opacity of the lighter top of an accent or destructive control.
-const GLOSS: f32 = 0.14;
-/// The opacity of the shade at the top of a pressed control.
-const PRESSED_SHADE: f32 = 0.14;
-/// How far a focus outline sits outside the shape it surrounds.
-const FOCUS_GAP: f32 = 1.0;
+/// How far toward white a hovered accent or destructive surface moves.
+const HOVER_LIGHT: f32 = 0.1;
+/// How much further toward white a pressed accent or destructive surface moves.
+const PRESS_LIGHT: f32 = 0.08;
 
 fn faded(mut color: Rgba, level: f32) -> Rgba {
     color.alpha *= level.clamp(0.0, 1.0);
@@ -80,10 +74,10 @@ fn radius() -> f32 {
     crate::geometry::coordinate(CONTROL_RADIUS)
 }
 
-/// A flat control: a selection overlay, a hover overlay and the focus ring as `state` asks.
+/// A flat control: a selection overlay, and a hover overlay while it is hovered or focused, as
+/// `state` asks.
 ///
-/// Paint the control's content after this so it draws over the overlays, then
-/// [`focus_ring`] again if the content covers the edges.
+/// Paint the control's content after this so it draws over the overlays.
 pub fn flat_control(
     scene: &mut Scene,
     bounds: impl Into<Bounds>,
@@ -115,42 +109,20 @@ fn control_with_hover(
     }
     if state.hovered {
         scene.quad(Quad::filled(bounds, hover).rounded(radius()));
-    }
-    if state.focused {
+    } else if state.focused {
         focus_ring(scene, bounds, theme);
     }
 }
 
-/// The 2 px keyboard focus outline inside the edges of a control with rounded corners.
+/// The keyboard focus highlight: the hover overlay over a control with rounded corners.
 pub fn focus_ring(scene: &mut Scene, bounds: impl Into<Bounds>, theme: &Theme) {
-    scene.quad(
-        Quad::filled(bounds, Rgba::TRANSPARENT)
-            .border(crate::geometry::coordinate(FOCUS_WIDTH), theme.focus)
-            .rounded(radius()),
-    );
+    scene.quad(Quad::filled(bounds, theme.hover).rounded(radius()));
 }
 
-/// The 2 px keyboard focus outline around a shape at `shape` with corners of `corner_radius`,
-/// drawn just outside it so it hides nothing of the control.
-pub fn focus_outline(
-    scene: &mut Scene,
-    shape: impl Into<Bounds>,
-    corner_radius: f32,
-    theme: &Theme,
-) {
-    let width = crate::geometry::coordinate(FOCUS_WIDTH);
-    let spread = FOCUS_GAP + width;
-    scene.quad(
-        Quad::filled(shape.into().inset(-spread, -spread), Rgba::TRANSPARENT)
-            .border(width, theme.focus)
-            .rounded(corner_radius + spread),
-    );
-}
-
-/// The surface of a button: its fill in `tone`, a faint edge and a sheen from above, with the
-/// hover and press `levels` faded in.
+/// The surface of a button: a solid fill in `tone` with a faint edge for the neutral tone,
+/// brightening with the hover and press `levels`.
 ///
-/// A disabled surface is a faint, flat tile whatever its tone. Draw the label over it.
+/// A disabled surface is a faint tile whatever its tone. Draw the label over it.
 pub fn button_surface(
     scene: &mut Scene,
     bounds: impl Into<Bounds>,
@@ -170,8 +142,6 @@ pub fn button_surface(
         return;
     }
     let (hover, press) = (levels.hover.clamp(0.0, 1.0), levels.press.clamp(0.0, 1.0));
-    let white = crate::color::rgba(0xffff_ffff);
-    let black = crate::color::rgba(0x0000_00ff);
     match tone {
         Tone::Neutral => {
             scene.quad(
@@ -179,15 +149,7 @@ pub fn button_surface(
                     .border(1.0, theme.control_border)
                     .rounded(corner_radius),
             );
-            if hover > 0.0 {
-                scene.quad(Quad::filled(bounds, faded(theme.hover, hover)).rounded(corner_radius));
-            }
-            if press > 0.0 {
-                scene.quad(
-                    Quad::filled(bounds, faded(theme.selected, press * 0.6)).rounded(corner_radius),
-                );
-            }
-            sheen(scene, bounds, corner_radius, press);
+            highlight(scene, bounds, theme, corner_radius, Levels { hover, press });
         }
         Tone::Accent | Tone::Destructive => {
             let base = if tone == Tone::Accent {
@@ -195,59 +157,32 @@ pub fn button_surface(
             } else {
                 theme.destructive
             };
-            scene.shadow(Shadow {
-                bounds: Bounds::new(bounds.x, bounds.y + 1.0, bounds.width, bounds.height),
-                corner_radius,
-                blur: 6.0 * (1.0 - press * 0.5),
-                color: faded(black, 0.3),
-                hollow: true,
-            });
-            let lit = mix(base, white, hover * 0.1);
-            let lit = mix(lit, black, press * 0.15);
-            scene.quad(
-                Quad::filled(bounds, mix(lit, white, GLOSS))
-                    .gradient(lit, 90.0)
-                    .border(1.0, faded(white, 0.12))
-                    .rounded(corner_radius),
-            );
-            shade(scene, bounds, corner_radius, press);
+            let light = HOVER_LIGHT * hover + PRESS_LIGHT * press;
+            let fill = mix(base, crate::color::rgba(0xffff_ffff), light);
+            scene.quad(Quad::filled(bounds, fill).rounded(corner_radius));
         }
     }
 }
 
-/// The light from above on a neutral control, turning into a shade as `press` rises.
-fn sheen(scene: &mut Scene, bounds: Bounds, corner_radius: f32, press: f32) {
-    let light = faded(crate::color::rgba(0xffff_ffff), SHEEN * (1.0 - press));
-    if light.alpha > 0.0 {
-        scene.quad(
-            Quad::filled(bounds, light)
-                .gradient(faded(light, 0.0), 90.0)
-                .rounded(corner_radius),
-        );
-    }
-    shade(scene, bounds, corner_radius, press);
-}
-
-/// The shade over the upper part of a control held `press` of the way down.
-fn shade(scene: &mut Scene, bounds: Bounds, corner_radius: f32, press: f32) {
-    let shade = faded(crate::color::rgba(0x0000_00ff), PRESSED_SHADE * press);
-    if shade.alpha > 0.0 {
-        let top = Bounds::new(bounds.x, bounds.y, bounds.width, bounds.height * 0.6);
-        scene.quad(
-            Quad::filled(top, shade)
-                .gradient(faded(shade, 0.0), 90.0)
-                .corners(crate::scene::Corners {
-                    top_left: corner_radius,
-                    top_right: corner_radius,
-                    bottom_right: 0.0,
-                    bottom_left: 0.0,
-                }),
-        );
+/// The hover overlay `levels.hover` of the way in, and as much again `levels.press` of the way
+/// in, over a neutral control.
+pub fn highlight(
+    scene: &mut Scene,
+    bounds: impl Into<Bounds>,
+    theme: &Theme,
+    corner_radius: f32,
+    levels: Levels,
+) {
+    let bounds = bounds.into();
+    for level in [levels.hover, levels.press] {
+        if level > 0.0 {
+            scene.quad(Quad::filled(bounds, faded(theme.hover, level)).rounded(corner_radius));
+        }
     }
 }
 
-/// The well of a text field: the field fill with a faint edge that turns to the focus color,
-/// and a soft glow around it, as `focus` rises from 0 to 1; `hover` lightens it.
+/// The well of a text field: the field fill with a faint edge that turns to the focus edge as
+/// `focus` rises from 0 to 1; `levels.hover` lightens it while it is not focused.
 pub fn field_surface(
     scene: &mut Scene,
     bounds: impl Into<Bounds>,
@@ -258,14 +193,6 @@ pub fn field_surface(
 ) {
     let bounds = bounds.into();
     let focus = focus.clamp(0.0, 1.0);
-    if focus > 0.0 {
-        let spread = 3.0 * focus;
-        scene.quad(
-            Quad::filled(bounds.inset(-spread, -spread), Rgba::TRANSPARENT)
-                .border(spread, faded(theme.accent, 0.3 * focus))
-                .rounded(corner_radius + spread),
-        );
-    }
     let edge = crate::anim::lerp(theme.control_border, theme.focus, focus);
     scene.quad(
         Quad::filled(bounds, theme.field_fill)
@@ -419,7 +346,7 @@ fn line(
     scene.pop_clip();
 }
 
-/// The search field: its well and text, glowing in the focus color while `focused`.
+/// The search field: its well and text, edged in the focus color while `focused`.
 ///
 /// Shows `placeholder` in the muted color while `query` is empty.
 pub fn search_field(
@@ -483,13 +410,6 @@ pub fn tooltip(
         .min(viewport.right() - width)
         .max(viewport.x);
     let bounds = Bounds::new(x, y, width, height);
-    scene.shadow(Shadow {
-        bounds: Bounds::new(x, y + 2.0, width, height),
-        corner_radius: radius(),
-        blur: 10.0,
-        color: crate::color::rgba(0x0000_0040),
-        hollow: true,
-    });
     scene.quad(
         Quad::filled(bounds, theme.menu_fill)
             .border(1.0, theme.outline)
@@ -546,14 +466,7 @@ mod tests {
                 _ => panic!("controls are boxes"),
             })
             .collect();
-        assert_eq!(
-            colors,
-            [
-                (theme.selected, 0.0),
-                (theme.hover, 0.0),
-                (Rgba::TRANSPARENT, 2.0)
-            ]
-        );
+        assert_eq!(colors, [(theme.selected, 0.0), (theme.hover, 0.0)]);
     }
 
     #[test]

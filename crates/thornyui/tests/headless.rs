@@ -204,12 +204,6 @@ fn a_shell_panel_draws_its_controls() {
         2,
         "panel material",
     );
-    assert_near(
-        pixel(&frame, 100, 9),
-        theme.focus.to_bytes(),
-        1,
-        "focus ring along the row's top edge",
-    );
     let hover = pixel(&frame, 150, 40);
     assert!(
         hover[0] > pixel(&frame, 100, 80)[0],

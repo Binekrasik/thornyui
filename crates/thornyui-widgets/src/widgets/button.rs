@@ -1,11 +1,11 @@
-use super::{TextAlign, draw_icon, draw_line, levels, sink};
+use super::{TextAlign, draw_icon, draw_line, levels};
 use crate::{
     event::{Event, Key, PointerButton},
     ui::{EventCx, LayoutCx, PaintCx, Size, Status, Widget},
 };
 use thornyui::{
     Bounds, Icon, Rgba,
-    controls::{Tone, button_surface, focus_outline},
+    controls::{Tone, button_surface},
     geometry::coordinate,
     text::FontWeight,
     theme::{CONTROL_RADIUS, TEXT_CONTROL},
@@ -19,14 +19,12 @@ const MIN_WIDTH: f32 = 64.0;
 const ICON: f32 = 20.0;
 /// Space between a button's icon and its label.
 const ICON_GAP: f32 = 10.0;
-/// How far a held button shrinks inside each edge.
-const SINK: f32 = 1.0;
 
 /// A push button with a label, an icon, or both.
 ///
 /// It activates on a primary click released over it, and on Enter or Space while focused. A
-/// button with no [`on_press`](Button::on_press) message is disabled. Held down, it sinks a
-/// little and its sheen turns into a shade.
+/// button with no [`on_press`](Button::on_press) message is disabled. It brightens under the
+/// pointer and while focused by keyboard, and brightens further while held down.
 #[derive(Clone, Debug)]
 pub struct Button<M> {
     label: String,
@@ -132,12 +130,10 @@ impl<M: Clone + 'static> Widget<M> for Button<M> {
         let bounds = cx.bounds();
         let enabled = self.enabled();
         let levels = levels(cx);
-        let sunk = sink(cx, enabled) * SINK;
-        let surface = bounds.inset(sunk, sunk);
         let radius = coordinate(CONTROL_RADIUS);
         button_surface(
             cx.scene(),
-            surface,
+            bounds,
             theme,
             self.tone,
             radius,
@@ -191,9 +187,6 @@ impl<M: Clone + 'static> Widget<M> for Button<M> {
                 color,
                 TextAlign::Center,
             ),
-        }
-        if enabled && cx.focus_visible() {
-            focus_outline(cx.scene(), surface, radius, theme);
         }
     }
 

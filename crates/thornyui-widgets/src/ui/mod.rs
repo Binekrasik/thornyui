@@ -1610,7 +1610,7 @@ impl<M: 'static> Ui<M> {
 
     // Commands from the host.
 
-    /// Focuses the element named `name` as if Tab had reached it: it shows a focus ring and
+    /// Focuses the element named `name` as if Tab had reached it: it shows its keyboard focus and
     /// scroll containers around it scroll it into view. Returns whether the element exists and
     /// can take focus; elements under a modal layer cannot.
     pub fn focus_named(&mut self, name: &str, text: &mut TextSystem) -> bool {

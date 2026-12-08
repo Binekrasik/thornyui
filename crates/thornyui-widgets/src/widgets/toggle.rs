@@ -3,16 +3,16 @@
 //!
 //! Each activates on a primary click released over it and on Space or Enter while focused, and
 //! is disabled until it has a message to send.
-use super::{FOCUS_FADE, TOGGLE_MOTION, TextAlign, draw_line, faded, levels};
+use super::{FOCUS_FADE, HOVER_FADE, TOGGLE_MOTION, TextAlign, draw_line, faded, levels};
 use crate::{
     event::{Event, Key, PointerButton},
     ui::{EventCx, LayoutCx, PaintCx, Size, Status, Widget},
 };
 use std::{rc::Rc, time::Duration};
 use thornyui::{
-    Bounds, Glyph, Quad, Shadow,
+    Bounds, Glyph, Quad,
     anim::{Easing, Transition, lerp},
-    controls::{self, Levels, focus_outline, focus_ring},
+    controls::{self, Levels},
     geometry::coordinate,
     rgba,
     text::FontWeight,
@@ -29,12 +29,14 @@ const TRACK: Size = Size::new(40.0, 20.0);
 const KNOB: f32 = 14.0;
 /// How much wider a held switch's knob grows, leaning toward where it would go.
 const KNOB_STRETCH: f32 = 4.0;
-/// How far a held mark shrinks inside each edge.
-const MARK_SQUEEZE: f32 = 1.5;
+/// How far the pointer moves along a held switch before its knob follows it.
+const DRAG_SLOP: f32 = 3.0;
 /// The diameter of a chosen radio's dot.
 const DOT: f32 = 10.0;
-/// The opacity of the lighter top of an accent fill.
-const GLOSS: f32 = 0.14;
+/// How far toward white an accent fill moves under the pointer.
+const HOVER_LIGHT: f32 = 0.1;
+/// How much further toward white an accent fill moves while pressed.
+const PRESS_LIGHT: f32 = 0.08;
 /// How a checkbox's tick draws itself in and wipes itself out.
 const TICK_MOTION: Transition = Transition::timed(Duration::from_millis(220), Easing::DECELERATE);
 /// The side of a disclosure's chevron.
@@ -148,26 +150,21 @@ fn toggle_levels(cx: &mut PaintCx<'_>, enabled: bool) -> Levels {
     }
 }
 
-/// An accent fill lit from above, `level` of the way faded in.
-fn accent_fill(theme: &Theme, shape: Bounds, radius: f32, level: f32) -> Quad {
-    let top = mix(theme.accent, rgba(0xffff_ffff), GLOSS);
-    Quad::filled(shape, faded(top, level))
-        .gradient(faded(theme.accent, level), 90.0)
-        .border(1.0, faded(rgba(0xffff_ff1f), level))
-        .rounded(radius)
+/// A solid accent fill, `level` of the way faded in and brightened by `levels`.
+fn accent_fill(theme: &Theme, shape: Bounds, radius: f32, level: f32, levels: Levels) -> Quad {
+    let light = HOVER_LIGHT * levels.hover + PRESS_LIGHT * levels.press;
+    let fill = mix(theme.accent, rgba(0xffff_ffff), light);
+    Quad::filled(shape, faded(fill, level)).rounded(radius)
 }
 
-/// The resting mark of a checkbox or radio: the control fill, brightening under the pointer,
-/// or a faint outlined tile while disabled.
-fn empty_mark(cx: &mut PaintCx<'_>, mark: Bounds, radius: f32, enabled: bool, hover: f32) {
+/// The resting mark of a checkbox or radio, or the track of a switch: the control fill,
+/// brightening with `levels`, or a faint outlined tile while disabled.
+fn empty_mark(cx: &mut PaintCx<'_>, mark: Bounds, radius: f32, enabled: bool, levels: Levels) {
     let theme = cx.theme();
     if enabled {
         cx.scene()
             .quad(Quad::filled(mark, theme.control_fill).rounded(radius));
-        if hover > 0.0 {
-            cx.scene()
-                .quad(Quad::filled(mark, faded(theme.hover, hover)).rounded(radius));
-        }
+        controls::highlight(cx.scene(), mark, theme, radius, levels);
     } else {
         cx.scene().quad(
             Quad::filled(mark, theme.disabled_fill)
@@ -217,21 +214,15 @@ impl<M: 'static> Widget<M> for Checkbox<M> {
         let theme = cx.theme();
         let radius = coordinate(CONTROL_RADIUS);
         let levels = toggle_levels(cx, enabled);
-        let squeezed = mark.inset(levels.press * MARK_SQUEEZE, levels.press * MARK_SQUEEZE);
         let shown = toggle_level(cx, self.checked).clamp(0.0, 1.0);
         let drawn = cx.animate("tick", f32::from(u8::from(self.checked)), &TICK_MOTION);
         let alpha = if enabled { 1.0 } else { 0.4 };
         if shown < 1.0 {
-            empty_mark(cx, squeezed, radius, enabled, levels.hover);
+            empty_mark(cx, mark, radius, enabled, levels);
         }
         if shown > 0.0 {
             cx.scene()
-                .quad(accent_fill(theme, squeezed, radius, shown * alpha));
-            if levels.hover > 0.0 {
-                let glow = faded(rgba(0xffff_ff1a), levels.hover * shown);
-                cx.scene()
-                    .quad(Quad::filled(squeezed, glow).rounded(radius));
-            }
+                .quad(accent_fill(theme, mark, radius, shown * alpha, levels));
         }
         if drawn > 0.0 {
             // The tick's stroke runs left to right, so revealing it from the left draws it.
@@ -241,9 +232,6 @@ impl<M: 'static> Widget<M> for Checkbox<M> {
             let (scene, glyphs) = cx.scene_and_glyphs();
             controls::glyph(scene, glyphs, Glyph::Check, mark, 20, tick);
             cx.scene().pop_clip();
-        }
-        if enabled && cx.focus_visible() {
-            focus_outline(cx.scene(), mark, radius, theme);
         }
         paint_label(cx, label, &self.label, enabled);
     }
@@ -317,25 +305,21 @@ impl<M: Clone + 'static> Widget<M> for Radio<M> {
         let (mark, label) = layout(cx, cx.bounds(), Size::new(MARK, MARK));
         let theme = cx.theme();
         let levels = toggle_levels(cx, enabled);
-        let squeezed = mark.inset(levels.press * MARK_SQUEEZE, levels.press * MARK_SQUEEZE);
         let round = MARK / 2.0;
         let alpha = if enabled { 1.0 } else { 0.4 };
         let level = toggle_level(cx, self.selected);
         let shown = level.clamp(0.0, 1.0);
         if shown < 1.0 {
-            empty_mark(cx, squeezed, round, enabled, levels.hover);
+            empty_mark(cx, mark, round, enabled, levels);
         }
         if shown > 0.0 {
             cx.scene()
-                .quad(accent_fill(theme, squeezed, round, shown * alpha));
+                .quad(accent_fill(theme, mark, round, shown * alpha, levels));
             // The dot grows into place, overshooting a little on the spring.
             let inset = (MARK - DOT * level.max(0.0)) / 2.0;
             let dot = faded(theme.on_accent, alpha * shown);
             cx.scene()
                 .quad(Quad::filled(mark.inset(inset, inset), dot).rounded(round));
-        }
-        if enabled && cx.focus_visible() {
-            focus_outline(cx.scene(), mark, round, theme);
         }
         paint_label(cx, label, &self.label, enabled);
     }
@@ -374,7 +358,9 @@ impl<M: Clone + 'static> Widget<M> for Radio<M> {
 
 /// A switch that turns a setting on or off at once, with a label.
 ///
-/// Its knob springs across the track, and stretches toward the other end while it is held.
+/// A click flips it, and its knob springs across the track, stretching toward the other end
+/// while it is held. The knob can also be dragged: it follows the pointer, and letting go past
+/// the middle of the track flips the switch.
 pub struct Switch<M> {
     label: String,
     on: bool,
@@ -400,6 +386,23 @@ impl<M> Switch<M> {
     }
 }
 
+/// A press on a switch, kept across rebuilds while it lasts.
+#[derive(Default)]
+struct SwitchDrag {
+    held: bool,
+    /// Where the press started along the x axis.
+    start_x: f32,
+    /// The switch's level, 0 off and 1 on, when the press started.
+    from: f32,
+    /// Whether the pointer has moved far enough for the knob to follow it.
+    dragged: bool,
+    /// Where the knob is while dragged, from 0 off to 1 on.
+    level: f32,
+}
+
+/// How far a held, stretched knob travels from off to on.
+const HELD_TRAVEL: f32 = TRACK.width - (TRACK.height - KNOB) - KNOB - KNOB_STRETCH;
+
 impl<M: 'static> Widget<M> for Switch<M> {
     fn measure(&mut self, cx: &mut LayoutCx<'_>, available: Size) -> Size {
         labeled(cx, &self.label, TRACK, available)
@@ -411,33 +414,27 @@ impl<M: 'static> Widget<M> for Switch<M> {
         let theme = cx.theme();
         let round = TRACK.height / 2.0;
         let levels = toggle_levels(cx, enabled);
-        let level = toggle_level(cx, self.on);
+        let drag = cx.state::<SwitchDrag>();
+        let held = enabled && drag.is_some_and(|drag| drag.held);
+        let dragged = drag.filter(|drag| drag.held && drag.dragged);
+        // A dragged knob follows the pointer exactly, and springs on from there when let go.
+        let level = match dragged {
+            Some(drag) => cx.animate("on", drag.level, &Transition::Instant),
+            None => toggle_level(cx, self.on),
+        };
+        let stretch = cx.animate("stretch", f32::from(u8::from(held)), &HOVER_FADE);
         let shown = level.clamp(0.0, 1.0);
         let inset = (TRACK.height - KNOB) / 2.0;
-        if enabled {
+        if shown < 1.0 {
+            empty_mark(cx, track, round, enabled, levels);
+        }
+        if shown > 0.0 {
+            let alpha = if enabled { 1.0 } else { 0.4 };
             cx.scene()
-                .quad(Quad::filled(track, theme.control_fill).rounded(round));
-            if shown > 0.0 {
-                cx.scene().quad(accent_fill(theme, track, round, shown));
-            }
-            if levels.hover > 0.0 {
-                cx.scene().quad(
-                    Quad::filled(track, faded(theme.hover, levels.hover * 0.8)).rounded(round),
-                );
-            }
-        } else {
-            cx.scene().quad(
-                Quad::filled(track, theme.disabled_fill)
-                    .border(1.0, theme.control_border)
-                    .rounded(round),
-            );
-            if shown > 0.0 {
-                cx.scene()
-                    .quad(accent_fill(theme, track, round, shown * 0.4));
-            }
+                .quad(accent_fill(theme, track, round, shown * alpha, levels));
         }
         // The knob sits at the end edge when on, which is the left in right-to-left text.
-        let width = KNOB + KNOB_STRETCH * levels.press;
+        let width = KNOB + KNOB_STRETCH * stretch;
         let travel = TRACK.width - 2.0 * inset - width;
         let knob_x = if theme.direction.is_rtl() {
             track.right() - inset - width - travel * level
@@ -450,40 +447,79 @@ impl<M: 'static> Widget<M> for Switch<M> {
         } else {
             lerp(theme.knob_disabled, faded(theme.knob, 0.6), shown)
         };
-        if enabled {
-            cx.scene().shadow(Shadow {
-                bounds: Bounds::new(knob.x, knob.y + 1.0, knob.width, knob.height),
-                corner_radius: KNOB / 2.0,
-                blur: 3.0,
-                color: rgba(0x0000_0040),
-                hollow: false,
-            });
-        }
-        cx.scene().quad(
-            Quad::filled(knob, color)
-                .gradient(mix(color, rgba(0x0000_00ff), 0.06), 90.0)
-                .rounded(KNOB / 2.0),
-        );
-        if enabled && cx.focus_visible() {
-            focus_outline(cx.scene(), track, round, theme);
-        }
+        cx.scene()
+            .quad(Quad::filled(knob, color).rounded(KNOB / 2.0));
         paint_label(cx, label, &self.label, enabled);
     }
 
     fn event(&mut self, cx: &mut EventCx<'_, M>, event: &Event) -> Status {
-        let Some(on_toggle) = &self.on_toggle else {
+        let Some(on_toggle) = self.on_toggle.clone() else {
             return Status::Ignored;
         };
-        if activated(cx, event) {
-            cx.emit(on_toggle(!self.on));
-            cx.request_paint();
-            return Status::Handled;
-        }
-        if consumed(event) {
-            cx.request_paint();
-            Status::Handled
+        let forward = if cx.theme().direction.is_rtl() {
+            -1.0
         } else {
-            Status::Ignored
+            1.0
+        };
+        match event {
+            Event::PointerPressed {
+                x,
+                button: PointerButton::Left,
+                ..
+            } => {
+                let from = f32::from(u8::from(self.on));
+                *cx.state_mut::<SwitchDrag>() = SwitchDrag {
+                    held: true,
+                    start_x: *x,
+                    from,
+                    dragged: false,
+                    level: from,
+                };
+                cx.request_paint();
+                Status::Handled
+            }
+            Event::PointerMoved { x, .. }
+                if cx.state::<SwitchDrag>().is_some_and(|drag| drag.held) =>
+            {
+                let drag = cx.state_mut::<SwitchDrag>();
+                let moved = (*x - drag.start_x) * forward;
+                drag.dragged |= moved.abs() >= DRAG_SLOP;
+                if drag.dragged {
+                    drag.level = (drag.from + moved / HELD_TRAVEL).clamp(0.0, 1.0);
+                    cx.request_paint();
+                }
+                Status::Handled
+            }
+            Event::PointerReleased {
+                x,
+                y,
+                button: PointerButton::Left,
+            } => {
+                let drag = std::mem::take(cx.state_mut::<SwitchDrag>());
+                let on = if drag.held && drag.dragged {
+                    drag.level >= 0.5
+                } else if cx.bounds().contains(*x, *y) {
+                    !self.on
+                } else {
+                    self.on
+                };
+                if on != self.on {
+                    cx.emit(on_toggle(on));
+                }
+                cx.request_paint();
+                Status::Handled
+            }
+            Event::PointerCancelled => {
+                *cx.state_mut::<SwitchDrag>() = SwitchDrag::default();
+                cx.request_paint();
+                Status::Handled
+            }
+            _ if activated(cx, event) => {
+                cx.emit(on_toggle(!self.on));
+                cx.request_paint();
+                Status::Handled
+            }
+            _ => Status::Ignored,
         }
     }
 
@@ -583,9 +619,6 @@ impl<M: 'static> Widget<M> for Disclosure<M> {
                 let at = Bounds::new(chevron_x, center_y + shift, CHEVRON, CHEVRON);
                 controls::glyph(scene, glyphs, glyph, at, 20, faded(color, weight));
             }
-        }
-        if enabled && cx.focus_visible() {
-            focus_ring(cx.scene(), bounds, theme);
         }
     }
 

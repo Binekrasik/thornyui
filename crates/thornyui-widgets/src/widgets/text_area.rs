@@ -242,14 +242,14 @@ impl<M: Clone + 'static> Widget<M> for TextArea<M> {
         let scale = cx.scene().scale();
 
         let levels = super::levels(cx);
-        let glow = cx.animate("focus", f32::from(u8::from(focused)), &super::FOCUS_FADE);
+        let edge = cx.animate("focus", f32::from(u8::from(focused)), &super::FOCUS_FADE);
         field_surface(
             cx.scene(),
             bounds,
             theme,
             coordinate(CONTROL_RADIUS),
             levels,
-            glow,
+            edge,
         );
 
         let content = Self::content_bounds(bounds);

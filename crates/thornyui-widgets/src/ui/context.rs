@@ -227,10 +227,17 @@ pub struct PaintCx<'a> {
 
 impl<'a> PaintCx<'a> {
     /// Asks for the window to be painted again at `at`, for something that changes with time
-    /// alone, such as a busy indicator. The request lasts for one paint: ask again each time to
+    /// alone at a low rate, such as a clock. The request lasts for one paint: ask again each time to
     /// keep moving.
     pub fn request_repaint_at(&mut self, at: Instant) {
         self.repaint_at = Some(self.repaint_at.map_or(at, |current| current.min(at)));
+    }
+
+    /// Asks for the window to be painted again on the next frame, paced by the display, for
+    /// something that moves with time alone, such as a busy indicator. The request lasts for one
+    /// paint: ask again each time to keep moving.
+    pub fn request_frame(&mut self) {
+        self.animating = true;
     }
 
     /// The value in this element's `slot` moving toward `target` with `transition`, at this
@@ -366,7 +373,8 @@ impl<'a> PaintCx<'a> {
         self.interaction.focus == Some(self.id) && self.interaction.window_focused
     }
 
-    /// Whether the element has focus that arrived by keyboard, so it should draw a focus ring.
+    /// Whether the element has focus that arrived by keyboard, so it should show it, such as with
+    /// its hover highlight.
     pub fn focus_visible(&self) -> bool {
         self.has_focus() && self.interaction.focus_visible
     }

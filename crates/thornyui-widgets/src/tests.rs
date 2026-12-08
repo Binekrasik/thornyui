@@ -452,14 +452,16 @@ fn the_input_method_follows_text_focus() {
 }
 
 #[test]
-fn focus_rings_appear_only_after_keyboard_navigation() {
+fn focus_highlights_appear_only_after_keyboard_navigation() {
     let mut harness = form();
+    harness.ui.set_reduce_motion(true);
     let ring = |harness: &mut Harness<Form, Message>| {
         let mut scene = Scene::new(1.0);
         harness.ui.paint(&mut scene, &mut harness.text);
         scene.len()
     };
     harness.click("increment");
+    harness.input(Input::PointerLeft);
     let clicked = ring(&mut harness);
     harness.press(Key::Tab, None);
     harness.press_with(
@@ -474,7 +476,7 @@ fn focus_rings_appear_only_after_keyboard_navigation() {
     assert_eq!(
         tabbed,
         clicked + 1,
-        "keyboard focus adds exactly the focus ring"
+        "keyboard focus adds exactly the hover highlight"
     );
 }
 

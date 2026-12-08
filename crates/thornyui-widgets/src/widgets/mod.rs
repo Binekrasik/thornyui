@@ -53,10 +53,7 @@ pub(crate) const HOVER_FADE: Transition = Transition::millis(120);
 /// How the built-in toggles move between on and off.
 pub(crate) const TOGGLE_MOTION: Transition = Transition::spring(Spring::SNAPPY);
 
-/// How a pressed control sinks and comes back up.
-pub(crate) const PRESS_MOTION: Transition = Transition::spring(Spring::from_response(0.18, 0.7));
-
-/// How a focused text field's glow spreads and fades.
+/// How a focused text field's edge and a disclosure's chevrons fade.
 pub(crate) const FOCUS_FADE: Transition =
     Transition::timed(std::time::Duration::from_millis(180), Easing::DECELERATE);
 
@@ -66,19 +63,15 @@ pub(crate) fn faded(mut color: Rgba, level: f32) -> Rgba {
     color
 }
 
-/// How hovered and pressed the element looks at this frame, fading between states.
+/// How highlighted and pressed the element looks at this frame, fading between states. Keyboard
+/// focus highlights it as hover does.
 pub(crate) fn levels(cx: &mut PaintCx<'_>) -> Levels {
     let state = cx.control_state();
+    let lit = state.hovered || state.focused;
     Levels {
-        hover: cx.animate("hover", f32::from(u8::from(state.hovered)), &HOVER_FADE),
+        hover: cx.animate("hover", f32::from(u8::from(lit)), &HOVER_FADE),
         press: cx.animate("press", f32::from(u8::from(state.selected)), &HOVER_FADE),
     }
-}
-
-/// How far a pressed control has sunk, from 0 at rest to 1 held down, on a quick spring.
-pub(crate) fn sink(cx: &mut PaintCx<'_>, enabled: bool) -> f32 {
-    let pressed = enabled && cx.is_pressed();
-    cx.animate("sink", f32::from(u8::from(pressed)), &PRESS_MOTION)
 }
 
 /// Draws `icon` `size` logical pixels square, centered in `bounds`, in `color`.
