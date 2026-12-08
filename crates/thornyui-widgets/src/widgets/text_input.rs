@@ -282,6 +282,21 @@ impl<M: 'static> TextInput<M> {
                 .contains(x, y)
     }
 
+    /// Where the text is cut off, with that area's corner radius: at the field's edge, so text
+    /// scrolls through the padding, or where a password field's eye begins.
+    fn text_clip(&self, bounds: Bounds, content: Bounds, rtl: bool) -> (Bounds, f32) {
+        let (interior, radius) = controls::field_interior(bounds, coordinate(CONTROL_RADIUS));
+        let (left, right) = match (self.password, rtl) {
+            (true, false) => (interior.x, content.right()),
+            (true, true) => (content.x, interior.right()),
+            (false, _) => (interior.x, interior.right()),
+        };
+        (
+            Bounds::new(left, interior.y, right - left, interior.height),
+            radius,
+        )
+    }
+
     fn content_bounds(&self, bounds: Bounds, rtl: bool) -> Bounds {
         let inner = bounds.inset(PADDING, 0.0);
         if !self.password {
@@ -528,7 +543,8 @@ impl<M: Clone + 'static> Widget<M> for TextInput<M> {
         let offset = scroll_offset(saved_scroll, caret_x, content.width, shown.width());
         let text_x = content.x - offset;
 
-        cx.scene().push_clip(content);
+        let (clip, radius) = self.text_clip(bounds, content, theme.is_rtl());
+        cx.scene().push_rounded_clip(clip, radius);
         if focused && preedit.is_empty() {
             let range = sel.range();
             if !range.is_empty() {

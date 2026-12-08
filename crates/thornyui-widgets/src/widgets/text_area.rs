@@ -11,7 +11,7 @@ use crate::{
 };
 use thornyui::{
     Affinity, Bounds, FontWeight, TextAlign, TextLayout, TextStyle, TextSystem, TextWrap, Theme,
-    controls::field_surface,
+    controls::{field_interior, field_surface},
     geometry::coordinate,
     theme::{CONTROL_RADIUS, LINE_HEIGHT, TEXT_CONTROL},
 };
@@ -253,6 +253,8 @@ impl<M: Clone + 'static> Widget<M> for TextArea<M> {
         );
 
         let content = Self::content_bounds(bounds);
+        // Text scrolls through the padding and is cut off at the field's edge.
+        let clip = field_interior(bounds, coordinate(CONTROL_RADIUS));
         let state = cx.state::<TextAreaState>();
         let sel = state.map_or_else(
             || Selection::caret(self.value.len(), Affinity::After),
@@ -265,7 +267,7 @@ impl<M: Clone + 'static> Widget<M> for TextArea<M> {
         if self.value.is_empty() && preedit.is_empty() {
             let ph_layout =
                 self.layout_text(cx.text(), theme, &self.placeholder, content.width, scale);
-            cx.scene().push_clip(content);
+            cx.scene().push_rounded_clip(clip.0, clip.1);
             cx.scene()
                 .text_layout(&ph_layout, content.x, content.y, theme.text_muted);
             if show_caret {
@@ -290,7 +292,7 @@ impl<M: Clone + 'static> Widget<M> for TextArea<M> {
         let (ox, oy) = bar_state.snapped_offset(scale);
         self.paint_content(
             cx,
-            content,
+            clip,
             &layout,
             (content.x - ox, content.y - oy),
             sel,
@@ -376,7 +378,7 @@ impl<M: Clone + 'static> TextArea<M> {
     fn paint_content(
         &self,
         cx: &mut PaintCx<'_>,
-        content: Bounds,
+        (clip, radius): (Bounds, f32),
         layout: &TextLayout,
         origin: (f32, f32),
         sel: Selection,
@@ -388,7 +390,7 @@ impl<M: Clone + 'static> TextArea<M> {
         let _ = self;
         let theme = cx.theme();
         let (origin_x, origin_y) = origin;
-        cx.scene().push_clip(content);
+        cx.scene().push_rounded_clip(clip, radius);
         if focused && preedit_range.is_none() {
             let range = sel.range();
             if !range.is_empty() {

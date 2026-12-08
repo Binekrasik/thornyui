@@ -62,6 +62,17 @@ pub enum Tone {
 
 /// How far toward white a hovered solid fill moves.
 const HOVER_LIGHT: f32 = 0.1;
+/// The width of a text field's edge.
+const FIELD_EDGE: f32 = 1.0;
+
+/// The area inside the edge [`field_surface`] draws around `bounds` with `corner_radius`, and
+/// that area's corner radius: where a field clips its text, so text scrolls through the
+/// padding up to the edge.
+pub fn field_interior(bounds: impl Into<Bounds>, corner_radius: f32) -> (Bounds, f32) {
+    let bounds = bounds.into().inset(FIELD_EDGE, FIELD_EDGE);
+    (bounds, (corner_radius - FIELD_EDGE).max(0.0))
+}
+
 /// How far toward black a pressed solid fill moves.
 const PRESS_DARK: f32 = 0.15;
 
@@ -193,6 +204,7 @@ pub fn lit_fill(base: Rgba, levels: Levels) -> Rgba {
 
 /// The well of a text field: the field fill with a faint edge that turns to the focus edge as
 /// `focus` rises from 0 to 1; `levels.hover` lightens it while it is not focused.
+/// [`field_interior`] gives the area inside its edge.
 pub fn field_surface(
     scene: &mut Scene,
     bounds: impl Into<Bounds>,
@@ -206,7 +218,7 @@ pub fn field_surface(
     let edge = crate::anim::lerp(theme.control_border, theme.focus, focus);
     scene.quad(
         Quad::filled(bounds, theme.field_fill)
-            .border(1.0, edge)
+            .border(FIELD_EDGE, edge)
             .rounded(corner_radius),
     );
     let hover = levels.hover.clamp(0.0, 1.0) * (1.0 - focus);
