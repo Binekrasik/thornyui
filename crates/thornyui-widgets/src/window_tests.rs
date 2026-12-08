@@ -256,7 +256,7 @@ fn the_default_title_bar_sits_above_the_content() {
     let close_button = window.bounds("title-bar.close");
     let maximize = window.bounds("title-bar.maximize");
     let minimize = window.bounds("title-bar.minimize");
-    assert_eq!(close_button, Bounds::new(360.0, 0.0, 40.0, 44.0));
+    assert_eq!(close_button, Bounds::new(354.0, 0.0, 46.0, 44.0));
     assert!(close(maximize.right(), close_button.x), "{maximize:?}");
     assert!(close(minimize.right(), maximize.x), "{minimize:?}");
     let title = window.bounds("title-bar.title");
@@ -542,12 +542,12 @@ fn custom_title_bars_hold_any_widget() {
         "the center replaces it"
     );
     let close_button = window.bounds("title-bar.close");
-    assert_eq!(close_button, Bounds::new(0.0, 0.0, 40.0, 48.0));
+    assert_eq!(close_button, Bounds::new(0.0, 0.0, 46.0, 48.0));
 
     let back = window.bounds("back");
     let search = window.bounds("search");
     let add = window.bounds("add");
-    assert!(close(back.x, 40.0 + 12.0), "{back:?}");
+    assert!(close(back.x, 46.0 + 12.0), "{back:?}");
     assert!(
         back.y > 0.0 && back.bottom() < 48.0,
         "items center: {back:?}"
@@ -646,7 +646,7 @@ fn right_to_left_languages_mirror_the_title_bar() {
     window.ui.layout(&mut window.text);
     assert_eq!(
         window.bounds("title-bar.close"),
-        Bounds::new(0.0, 0.0, 40.0, 44.0)
+        Bounds::new(0.0, 0.0, 46.0, 44.0)
     );
     let title = window.bounds("title-bar.title");
     assert!(close(title.right(), 400.0 - 12.0), "{title:?}");

@@ -94,8 +94,11 @@ pub struct Theme {
     pub text_disabled: Rgba,
     /// Flat overlay for hover.
     pub hover: Rgba,
-    /// Flat overlay for selection and press, distinct from hover.
+    /// Flat overlay for selection, distinct from hover.
     pub selected: Rgba,
+    /// Overlay for a control held down. It darkens the control, except in the dark
+    /// high-contrast scheme, whose black fills it lightens.
+    pub pressed: Rgba,
     /// The edge of a focused text field.
     pub focus: Rgba,
     /// Destructive hover fill, reserved for close actions.
@@ -154,6 +157,7 @@ struct Palette {
     title_bar_fill: Rgba,
     hover: Rgba,
     selected: Rgba,
+    pressed: Rgba,
     focus: Rgba,
     running_mark: Rgba,
     field_fill: Rgba,
@@ -180,6 +184,7 @@ impl Palette {
                 title_bar_fill: rgba(0xffff_ff08),
                 hover: rgba(0xffff_ff14),
                 selected: rgba(0xffff_ff26),
+                pressed: rgba(0x0000_0033),
                 focus: rgba(0xffff_ff1a),
                 running_mark: rgba(0xffff_ff7a),
                 field_fill: rgba(0x5050_5040),
@@ -202,6 +207,7 @@ impl Palette {
                 title_bar_fill: rgba(0x0000_00ff),
                 hover: rgba(0xffff_ff33),
                 selected: rgba(0xffff_ff4d),
+                pressed: rgba(0xffff_ff4d),
                 focus: rgba(0xffff_ffff),
                 running_mark: rgba(0xffff_ffff),
                 field_fill: rgba(0x0000_00ff),
@@ -224,6 +230,7 @@ impl Palette {
                 title_bar_fill: rgba(0xffff_ff80),
                 hover: rgba(0x0000_000f),
                 selected: rgba(0x0000_001f),
+                pressed: rgba(0x0000_001f),
                 focus: rgba(0x0000_0038),
                 running_mark: rgba(0x0000_0073),
                 field_fill: rgba(0xffff_ffb3),
@@ -246,6 +253,7 @@ impl Palette {
                 title_bar_fill: rgba(0xffff_ffff),
                 hover: rgba(0x0000_003d),
                 selected: rgba(0x0000_005c),
+                pressed: rgba(0x0000_005c),
                 focus: rgba(0x0000_00ff),
                 running_mark: rgba(0x0000_00ff),
                 field_fill: rgba(0xffff_ffff),
@@ -336,6 +344,7 @@ impl Theme {
             text_disabled: palette.text_disabled,
             hover: palette.hover,
             selected: palette.selected,
+            pressed: palette.pressed,
             focus: palette.focus,
             destructive: rgba(0xff00_00ff),
             running_mark: palette.running_mark,
@@ -475,19 +484,19 @@ pub const PADDING_COMPACT: u32 = 12;
 /// Panel padding.
 pub const PADDING: u32 = 16;
 /// Caption text size.
-pub const TEXT_CAPTION: f32 = 13.0;
+pub const TEXT_CAPTION: f32 = 12.0;
 /// Body and control label text size.
-pub const TEXT_CONTROL: f32 = 15.0;
+pub const TEXT_CONTROL: f32 = 14.0;
 /// Group heading text size.
-pub const TEXT_GROUP: f32 = 16.0;
+pub const TEXT_GROUP: f32 = 15.0;
 /// Major heading text size.
-pub const TEXT_MAJOR: f32 = 20.0;
+pub const TEXT_MAJOR: f32 = 19.0;
 /// First-level heading text size, for the title of a view.
-pub const TEXT_TITLE_1: f32 = 28.0;
+pub const TEXT_TITLE_1: f32 = 27.0;
 /// Second-level heading text size.
-pub const TEXT_TITLE_2: f32 = 24.0;
+pub const TEXT_TITLE_2: f32 = 23.0;
 /// Third-level heading text size, for sections and dialog titles.
-pub const TEXT_TITLE_3: f32 = 20.0;
+pub const TEXT_TITLE_3: f32 = 19.0;
 /// Outer corner radius of Start and preview panels and dialogs.
 pub const PANEL_RADIUS: u32 = 10;
 /// Corner radius of cards that group controls.
@@ -638,7 +647,7 @@ mod tests {
             text_percent: 150,
             ..ThemeOptions::default()
         });
-        assert!((theme.text(TEXT_CONTROL) - 22.5).abs() < f32::EPSILON);
+        assert!((theme.text(TEXT_CONTROL) - 21.0).abs() < f32::EPSILON);
         let small = Theme::new(ThemeOptions {
             text_percent: 10,
             ..ThemeOptions::default()
@@ -660,8 +669,8 @@ mod tests {
         });
         let line = large.line_height(TEXT_CONTROL);
         assert!(
-            line >= 39,
-            "30 px text needs a taller line than 36 px rows offer"
+            line >= 37,
+            "28 px text needs a taller line than 36 px rows offer"
         );
         assert!(large.control_height() >= line);
         assert!(large.field_height() >= line);

@@ -307,9 +307,9 @@ impl Gallery {
                     image(fallback_icon()).size(64.0, 64.0).rounded(32.0),
                     vstack![
                         text("Prism Launcher")
-                            .size(18.0)
+                            .size(17.0)
                             .weight(FontWeight::SEMIBOLD),
-                        text("/usr/bin/prismlauncher").size(14.0),
+                        text("/usr/bin/prismlauncher").size(13.0),
                     ]
                     .spacing(5.0),
                 ]
@@ -318,7 +318,7 @@ impl Gallery {
             )
             .align_x(Align::Center),
             multiline_text("The application wants to allow 2 connections and deny 1 connection.")
-                .size(14.0)
+                .size(13.0)
                 .align(TextAlign::Center),
             vstack![
                 container(

@@ -16,9 +16,6 @@ use thornyui::{
 
 /// Space between the bar's edge and its first item.
 const EDGE: f32 = 12.0;
-/// Extra width of the outermost window button's cell, which reaches the bar's edge, that its
-/// lit square keeps clear of.
-const CONTROLS_EDGE: f32 = 4.0;
 /// Space between neighboring leading or trailing items.
 const SPACING: f32 = 4.0;
 /// Space between the item groups and the title.
@@ -209,8 +206,8 @@ impl<M> TitleBar<M> {
         self
     }
 
-    /// The width of each window button's cell. The default is 36 logical pixels, around a
-    /// 32 pixel square that lights up under the pointer.
+    /// The width of each window button, which lights up whole under the pointer. The default is
+    /// 46 logical pixels.
     #[must_use]
     pub fn control_width(mut self, width: f32) -> Self {
         if width.is_finite() && width >= 0.0 {
@@ -241,18 +238,11 @@ impl<M: 'static> From<TitleBar<M>> for Element<M> {
             .name("title-bar.title")
         }));
         children.extend(bar.trailing);
-        let outermost = if bar.controls.at_start {
-            0
-        } else {
-            controls.len().saturating_sub(1)
-        };
-        children.extend(controls.iter().enumerate().map(|(index, &control)| {
-            let mut button = window_button(control);
-            if index == outermost {
-                button = button.outer_margin(CONTROLS_EDGE, !bar.controls.at_start);
-            }
-            Element::new(button).name(control.name())
-        }));
+        children.extend(
+            controls
+                .iter()
+                .map(|&control| Element::new(window_button(control)).name(control.name())),
+        );
         Element::new(TitleBarWidget {
             children,
             leading,
@@ -336,20 +326,12 @@ impl<M> Widget<M> for TitleBarWidget<M> {
         let proposal = Size::new(f32::INFINITY, height);
         let resizable = cx.window().resizable;
 
-        let outermost = if self.controls_at_start {
-            0
-        } else {
-            self.controls.len().saturating_sub(1)
-        };
         let widths: Vec<f32> = self
             .controls
             .iter()
-            .enumerate()
-            .map(|(index, &control)| {
+            .map(|&control| {
                 if control == WindowControl::Maximize && !resizable {
                     0.0
-                } else if index == outermost {
-                    self.control_width + CONTROLS_EDGE
                 } else {
                     self.control_width
                 }

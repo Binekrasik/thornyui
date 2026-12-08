@@ -7,7 +7,7 @@
 //! the scene's scale.
 //!
 //! Controls are flat, solid rounded tiles. They brighten under the pointer or keyboard focus, and
-//! brighten further while pressed.
+//! darken while pressed.
 use crate::{
     Glyph, Glyphs, Rgba,
     geometry::Bounds,
@@ -60,10 +60,10 @@ pub enum Tone {
     Destructive,
 }
 
-/// How far toward white a hovered accent or destructive surface moves.
+/// How far toward white a hovered solid fill moves.
 const HOVER_LIGHT: f32 = 0.1;
-/// How much further toward white a pressed accent or destructive surface moves.
-const PRESS_LIGHT: f32 = 0.08;
+/// How far toward black a pressed solid fill moves.
+const PRESS_DARK: f32 = 0.15;
 
 fn faded(mut color: Rgba, level: f32) -> Rgba {
     color.alpha *= level.clamp(0.0, 1.0);
@@ -120,7 +120,7 @@ pub fn focus_ring(scene: &mut Scene, bounds: impl Into<Bounds>, theme: &Theme) {
 }
 
 /// The surface of a button: a solid fill in `tone` with a faint edge for the neutral tone,
-/// brightening with the hover and press `levels`.
+/// brightening with `levels.hover` and darkening with `levels.press`.
 ///
 /// A disabled surface is a faint tile whatever its tone. Draw the label over it.
 pub fn button_surface(
@@ -157,15 +157,14 @@ pub fn button_surface(
             } else {
                 theme.destructive
             };
-            let light = HOVER_LIGHT * hover + PRESS_LIGHT * press;
-            let fill = mix(base, crate::color::rgba(0xffff_ffff), light);
+            let fill = lit_fill(base, Levels { hover, press });
             scene.quad(Quad::filled(bounds, fill).rounded(corner_radius));
         }
     }
 }
 
-/// The hover overlay `levels.hover` of the way in, and as much again `levels.press` of the way
-/// in, over a neutral control.
+/// The overlay over a neutral control: the hover overlay `levels.hover` of the way in, giving
+/// way to the pressed overlay as `levels.press` rises.
 pub fn highlight(
     scene: &mut Scene,
     bounds: impl Into<Bounds>,
@@ -174,11 +173,22 @@ pub fn highlight(
     levels: Levels,
 ) {
     let bounds = bounds.into();
-    for level in [levels.hover, levels.press] {
+    let press = levels.press.clamp(0.0, 1.0);
+    let hover = levels.hover.clamp(0.0, 1.0) * (1.0 - press);
+    for (color, level) in [(theme.hover, hover), (theme.pressed, press)] {
         if level > 0.0 {
-            scene.quad(Quad::filled(bounds, faded(theme.hover, level)).rounded(corner_radius));
+            scene.quad(Quad::filled(bounds, faded(color, level)).rounded(corner_radius));
         }
     }
+}
+
+/// A solid fill such as the accent, moved toward white `levels.hover` of the way into hover and
+/// toward black `levels.press` of the way into a press, which takes over from hover.
+pub fn lit_fill(base: Rgba, levels: Levels) -> Rgba {
+    let press = levels.press.clamp(0.0, 1.0);
+    let hover = levels.hover.clamp(0.0, 1.0) * (1.0 - press);
+    let lit = mix(base, crate::color::rgba(0xffff_ffff), HOVER_LIGHT * hover);
+    mix(lit, crate::color::rgba(0x0000_00ff), PRESS_DARK * press)
 }
 
 /// The well of a text field: the field fill with a faint edge that turns to the focus edge as

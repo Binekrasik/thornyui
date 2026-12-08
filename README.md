@@ -5,10 +5,11 @@ controls, panel materials, typography, glyphs, icon decoding, and analytic drop 
 
 Its look is flat and quiet, after the macOS, Fluent and libadwaita families:
 panels are a deep neutral tint with a hairline outline, controls are solid
-tiles with rounded corners that brighten under the pointer, under keyboard
-focus and while pressed, without shadows, gradients or focus rings, and the
-accent (`#415AD9` by default) marks only what is on, chosen or primary. Text is set in Instrument Sans: medium for labels and body text,
-semibold for headings and buttons. Light and high-contrast schemes follow the
+tiles with rounded corners that brighten under the pointer and keyboard focus
+and darken while pressed, without shadows, gradients or focus rings, and the
+accent (`#415AD9` by default) marks only what is on, chosen or primary. Text is
+set in Instrument Sans: medium for labels and body text, semibold for headings
+and buttons. Light and high-contrast schemes follow the
 same shapes.
 
 Controls paint into a `Scene`, a display list of boxes (per-corner radii,
@@ -143,8 +144,8 @@ Any widget can animate what it paints or lays out with `PaintCx::animate` and
 `LayoutCx::animate`, CSS `transition` for a single value. The built-in
 controls use it throughout:
 
-- Buttons, marks, tracks and thumbs fade their highlight in and out under the
-  pointer, under keyboard focus and while pressed. Window buttons fade their
+- Buttons, marks, tracks and thumbs fade a highlight in under the pointer and
+  keyboard focus, and darken while pressed. Window buttons fade their
   hover, the close button into red.
 - A checkbox fills with the accent and draws its tick in stroke first; a radio
   springs its dot into place; a switch springs its knob across, stretching it
@@ -298,9 +299,9 @@ on compositors that insist on drawing them.
 
 The built-in `title_bar()` is a faint band over the window background with a
 hairline along its bottom, showing the window title in semibold with thin
-minimize, maximize and close glyphs that light up a rounded square under the
-pointer; the outermost button's cell reaches the window's edge, so the corner of
-a maximized window still presses it. Its builder sets the height, the title
+minimize, maximize and close buttons that light up their whole full-height box
+under the pointer, the close button in red; the outermost button reaches the
+window's edge, so the corner of a maximized window still presses it. Its builder sets the height, the title
 text and alignment, items before and after the title, a widget in place of the
 title (such as a search field), which window buttons appear and on which side,
 and the background.

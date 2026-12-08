@@ -184,6 +184,23 @@ impl Bounds {
             height: (self.height - 2.0 * vertical).max(0.0),
         }
     }
+
+    /// The bounds with each edge moved to the nearest whole physical pixel at `scale`, so
+    /// translucent boxes that share an edge meet without a lighter or darker seam.
+    #[must_use]
+    pub fn snapped(self, scale: f32) -> Self {
+        let (left, top) = ((self.x * scale).round(), (self.y * scale).round());
+        let (right, bottom) = (
+            (self.right() * scale).round(),
+            (self.bottom() * scale).round(),
+        );
+        Self::new(
+            left / scale,
+            top / scale,
+            (right - left) / scale,
+            (bottom - top) / scale,
+        )
+    }
 }
 
 /// Converts a whole layout value to `f32`, exact for every coordinate a layout produces.
@@ -198,6 +215,26 @@ pub fn coordinate(value: u32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapped_neighbors_share_a_whole_pixel_edge() {
+        // Two 19.5 px lines of text, one under the other, at scale 1 and 1.5.
+        for scale in [1.0, 1.5] {
+            let first = Bounds::new(3.2, 10.0, 50.0, 19.5).snapped(scale);
+            let second = Bounds::new(3.2, 29.5, 50.0, 19.5).snapped(scale);
+            assert!(
+                (first.bottom() - second.y).abs() < 1e-4,
+                "{first:?} {second:?}"
+            );
+            for edge in [first.x, first.y, first.bottom(), second.bottom()] {
+                let physical = edge * scale;
+                assert!(
+                    (physical - physical.round()).abs() < 1e-4,
+                    "{edge} at {scale}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn containment_excludes_the_far_edges() {

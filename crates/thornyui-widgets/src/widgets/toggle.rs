@@ -14,9 +14,8 @@ use thornyui::{
     anim::{Easing, Transition, lerp},
     controls::{self, Levels},
     geometry::coordinate,
-    rgba,
     text::FontWeight,
-    theme::{CONTROL_RADIUS, TEXT_CONTROL, Theme, mix},
+    theme::{CONTROL_RADIUS, TEXT_CONTROL, Theme},
 };
 
 /// The side of a checkbox or radio mark, in logical pixels.
@@ -33,10 +32,6 @@ const KNOB_STRETCH: f32 = 4.0;
 const DRAG_SLOP: f32 = 3.0;
 /// The diameter of a chosen radio's dot.
 const DOT: f32 = 10.0;
-/// How far toward white an accent fill moves under the pointer.
-const HOVER_LIGHT: f32 = 0.1;
-/// How much further toward white an accent fill moves while pressed.
-const PRESS_LIGHT: f32 = 0.08;
 /// How a checkbox's tick draws itself in and wipes itself out.
 const TICK_MOTION: Transition = Transition::timed(Duration::from_millis(220), Easing::DECELERATE);
 /// The side of a disclosure's chevron.
@@ -150,10 +145,10 @@ fn toggle_levels(cx: &mut PaintCx<'_>, enabled: bool) -> Levels {
     }
 }
 
-/// A solid accent fill, `level` of the way faded in and brightened by `levels`.
+/// A solid accent fill, `level` of the way faded in, brightened by hover and darkened by a
+/// press.
 fn accent_fill(theme: &Theme, shape: Bounds, radius: f32, level: f32, levels: Levels) -> Quad {
-    let light = HOVER_LIGHT * levels.hover + PRESS_LIGHT * levels.press;
-    let fill = mix(theme.accent, rgba(0xffff_ffff), light);
+    let fill = controls::lit_fill(theme.accent, levels);
     Quad::filled(shape, faded(fill, level)).rounded(radius)
 }
 

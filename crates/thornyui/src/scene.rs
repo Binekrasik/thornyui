@@ -221,17 +221,7 @@ impl Primitive {
 
 /// `bounds` with its corners moved to whole physical pixels, as the renderers place images.
 pub(crate) fn snapped(bounds: Bounds, scale: f32) -> Bounds {
-    let (left, top) = ((bounds.x * scale).round(), (bounds.y * scale).round());
-    let (right, bottom) = (
-        (bounds.right() * scale).round(),
-        (bounds.bottom() * scale).round(),
-    );
-    Bounds::new(
-        left / scale,
-        top / scale,
-        (right - left) / scale,
-        (bottom - top) / scale,
-    )
+    bounds.snapped(scale)
 }
 
 /// The smallest bounds on whole physical pixels at `scale` that contain `bounds`.

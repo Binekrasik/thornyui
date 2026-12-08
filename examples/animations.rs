@@ -352,7 +352,7 @@ impl Tour {
         let note = card(
             container(
                 vstack![
-                    text("Drag me").size(18.0),
+                    text("Drag me").size(17.0),
                     multiline_text(
                         "I keep growing and shrinking and floating on my own while you hold me. \
                      Let go with a flick and I keep the speed.",
@@ -504,7 +504,7 @@ impl Tour {
         let cards = (1..=30).map(|id| {
             motion(card(
                 vstack![
-                    text(format!("Card {id}")).size(18.0),
+                    text(format!("Card {id}")).size(17.0),
                     text("Its pose follows its place in the viewport.").color(rgba(0xffff_ffcc)),
                 ]
                 .spacing(4.0),

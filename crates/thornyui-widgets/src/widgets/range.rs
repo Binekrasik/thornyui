@@ -34,8 +34,6 @@ const THUMB: f32 = 20.0;
 const THUMB_HOVER_SHADE: f32 = 0.06;
 /// How much further toward black a held slider's thumb moves.
 const THUMB_PRESS_SHADE: f32 = 0.06;
-/// How far toward white the filled part of a slider's track moves under the pointer.
-const FILL_HOVER_LIGHT: f32 = 0.1;
 /// The contrast a slider's thumb needs against the panel to be drawn in the knob color rather
 /// than the accent.
 const THUMB_CONTRAST: f32 = 2.0;
@@ -78,7 +76,7 @@ struct Dragging {
 /// A horizontal slider that picks a number in a range by dragging, clicking or the arrow keys.
 ///
 /// Under the pointer or keyboard focus the filled part of its track brightens and its thumb
-/// dims a little, and the thumb dims further while held.
+/// dims a little; while held, both darken.
 pub struct Slider<M> {
     value: f32,
     range: RangeInclusive<f32>,
@@ -209,11 +207,10 @@ impl<M: 'static> Widget<M> for Slider<M> {
             thornyui::controls::Levels::default()
         };
         let (track_fill, accent, knob) = if enabled {
-            let light = FILL_HOVER_LIGHT * levels.hover.max(levels.press);
             let shade = THUMB_HOVER_SHADE * levels.hover + THUMB_PRESS_SHADE * levels.press;
             (
                 theme.control_fill,
-                mix(theme.accent, rgba(0xffff_ffff), light),
+                thornyui::controls::lit_fill(theme.accent, levels),
                 mix(thumb_color(theme), rgba(0x0000_00ff), shade),
             )
         } else {

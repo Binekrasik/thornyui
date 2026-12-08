@@ -394,15 +394,16 @@ impl<M: Clone + 'static> TextArea<M> {
             if !range.is_empty() {
                 let fill = selection_fill(theme);
                 for rect in layout.selection_rects(range) {
-                    cx.scene().fill(
-                        Bounds::new(
-                            origin_x + rect.x,
-                            origin_y + rect.y,
-                            rect.width,
-                            rect.height,
-                        ),
-                        fill,
+                    // Lines can be a fractional number of pixels tall; whole pixels keep
+                    // the translucent fill from doubling up where two lines meet.
+                    let rect = Bounds::new(
+                        origin_x + rect.x,
+                        origin_y + rect.y,
+                        rect.width,
+                        rect.height,
                     );
+                    let scale = cx.scene().scale();
+                    cx.scene().fill(rect.snapped(scale), fill);
                 }
             }
         }

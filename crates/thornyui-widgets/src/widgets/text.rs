@@ -51,8 +51,8 @@ pub fn text(content: impl Into<String>) -> Text {
     }
 }
 
-/// A semibold heading at `level`: 1 for the title of a view (28 logical pixels), 2 for a
-/// section (24) and 3 for a subsection or a dialog's title (20). Levels past 3 stay at 3.
+/// A semibold heading at `level`: 1 for the title of a view (27 logical pixels), 2 for a
+/// section (23) and 3 for a subsection or a dialog's title (19). Levels past 3 stay at 3.
 pub fn heading(level: u8, content: impl Into<String>) -> Text {
     let size = match level {
         0 | 1 => TEXT_TITLE_1,
@@ -259,15 +259,16 @@ impl<M> Widget<M> for Text {
             if !range.is_empty() {
                 let fill = selection_fill(theme);
                 for rect in layout.selection_rects(range) {
-                    cx.scene().fill(
-                        Bounds::new(
-                            bounds.x + rect.x,
-                            origin_y + rect.y,
-                            rect.width,
-                            rect.height,
-                        ),
-                        fill,
+                    // Lines can be a fractional number of pixels tall; whole pixels keep
+                    // the translucent fill from doubling up where two lines meet.
+                    let rect = Bounds::new(
+                        bounds.x + rect.x,
+                        origin_y + rect.y,
+                        rect.width,
+                        rect.height,
                     );
+                    let scale = cx.scene().scale();
+                    cx.scene().fill(rect.snapped(scale), fill);
                 }
             }
         }

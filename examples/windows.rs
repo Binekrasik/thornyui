@@ -186,7 +186,7 @@ impl App for Windows {
                     hstack![
                         image(fallback_icon()).size(56.0, 56.0).rounded(28.0),
                         vstack![
-                            text("ThornyUI").size(18.0).weight(FontWeight::SEMIBOLD),
+                            text("ThornyUI").size(17.0).weight(FontWeight::SEMIBOLD),
                             text("The windows example").muted(),
                         ]
                         .spacing(4.0),
