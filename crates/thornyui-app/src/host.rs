@@ -92,6 +92,8 @@ pub(crate) struct HostWindow<M> {
     pub(crate) overflow: Overflow,
     pub(crate) icon: Option<Icon>,
     pub(crate) compositor_decorated: bool,
+    /// The radius the frame rounds the window's corners to; zero when they are square.
+    pub(crate) corner_radius: f32,
     /// Whether the platform reported a size yet.
     pub(crate) sized: bool,
 }
@@ -493,6 +495,14 @@ impl<A: App> AppHost<A> {
         self.windows.get(&window).map(|window| window.ui.theme())
     }
 
+    /// The radius `window`'s frame rounds its corners to, zero when they are square. A platform
+    /// leaves the surface transparent outside them.
+    pub fn corner_radius(&self, window: WindowId) -> f32 {
+        self.windows
+            .get(&window)
+            .map_or(0.0, |window| window.corner_radius)
+    }
+
     /// The window `window` belongs to, for popups.
     pub fn parent(&self, window: WindowId) -> Option<WindowId> {
         self.windows.get(&window).and_then(|window| window.parent)
@@ -514,6 +524,7 @@ impl<A: App> AppHost<A> {
             WindowSettings::Toplevel(toplevel) => {
                 state.title = self.app.title(id);
                 state.resizable = toplevel.resizable;
+                state.transparent = toplevel.transparent;
                 compositor_decorated = self.app.decorations(id, &state).is_compositor();
             }
             WindowSettings::Popup(popup) => {
@@ -544,6 +555,7 @@ impl<A: App> AppHost<A> {
                 overflow,
                 icon: None,
                 compositor_decorated,
+                corner_radius: 0.0,
                 sized: false,
             },
         );
@@ -752,6 +764,7 @@ impl<A: App> AppHost<A> {
         let root = match window.state.kind {
             WindowKind::Toplevel => {
                 let decorations = self.app.decorations(id, &window.state);
+                window.corner_radius = decorations.window_corner_radius(&window.state);
                 let compositor = decorations.is_compositor();
                 if compositor != window.compositor_decorated {
                     window.compositor_decorated = compositor;

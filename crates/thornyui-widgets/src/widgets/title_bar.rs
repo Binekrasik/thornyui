@@ -20,6 +20,8 @@ const EDGE: f32 = 12.0;
 const SPACING: f32 = 4.0;
 /// Space between the item groups and the title.
 const GAP: f32 = 8.0;
+/// The line along the bottom of the bar, which the window buttons stop above.
+const HAIRLINE: f32 = 1.0;
 
 /// Which window buttons a [`TitleBar`] shows.
 #[expect(
@@ -101,6 +103,7 @@ pub enum TitleAlign {
 /// buttons, over a strip that moves the window like a [`drag_area`](super::drag_area).
 ///
 /// The bar is a faint band over the window background with a hairline along its bottom edge.
+/// The window buttons fill the bar's height down to that hairline.
 ///
 /// Every part can change:
 ///
@@ -353,9 +356,10 @@ impl<M> Widget<M> for TitleBarWidget<M> {
         };
         let first_control = self.children.len() - self.controls.len();
         for (child, width) in self.children[first_control..].iter_mut().zip(widths) {
-            let size = Size::new(width, height);
+            let size = Size::new(width, (height - HAIRLINE).max(0.0));
             child.measure(cx, size);
-            child.arrange(cx, place(bounds, rtl, control_x, size));
+            let cell = place(bounds, rtl, control_x, size);
+            child.arrange(cx, Bounds::new(cell.x, bounds.y, cell.width, cell.height));
             control_x += width;
         }
 
@@ -410,7 +414,7 @@ impl<M> Widget<M> for TitleBarWidget<M> {
         let bounds = cx.bounds();
         cx.scene().fill(bounds, fill);
         cx.scene().fill(
-            Bounds::new(bounds.x, bounds.bottom() - 1.0, bounds.width, 1.0),
+            Bounds::new(bounds.x, bounds.bottom() - HAIRLINE, bounds.width, HAIRLINE),
             theme.control_border,
         );
         for child in &self.children {

@@ -165,6 +165,8 @@ pub(super) struct Window {
     pub(super) scale: Scale,
     pub(super) applied: Applied,
     pub(super) transparent: bool,
+    /// The corner radius and logical size the opaque region was last set for, once set.
+    pub(super) opaque_region: Option<(f32, Option<(u32, u32)>)>,
     /// Whether the compositor should blur what is behind the window.
     pub(super) blur: bool,
     /// The parts of the window that take pointer input, or `None` for all of it.

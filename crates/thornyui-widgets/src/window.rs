@@ -26,7 +26,7 @@ use crate::{
     ui::{Element, EventCx, LayoutCx, PaintCx, Size, Status, Widget, WidgetExt},
     widgets::scroll_view,
 };
-use thornyui::{Bounds, Quad, Rgba};
+use thornyui::{Bounds, Quad, Rgba, geometry::coordinate, theme::WINDOW_RADIUS};
 
 /// How far the pointer must move with the button held before a press on a drag area becomes a
 /// window move, in logical pixels. Shorter presses stay clicks.
@@ -68,6 +68,9 @@ pub struct WindowState {
     pub maximized: bool,
     /// Whether the window covers its whole output.
     pub fullscreen: bool,
+    /// Whether the compositor placed the window against a neighbor or a screen edge, as tiling
+    /// and window snapping do.
+    pub tiled: bool,
     /// Whether the user may resize the window. Popups and layer surfaces never resize
     /// interactively.
     pub resizable: bool,
@@ -75,6 +78,8 @@ pub struct WindowState {
     /// to draw its own. Some compositors always decorate windows; an application that draws its
     /// title bar regardless would show two.
     pub compositor_decorations: bool,
+    /// Whether the window's background is see-through where the view paints nothing.
+    pub transparent: bool,
 }
 
 impl Default for WindowState {
@@ -85,8 +90,10 @@ impl Default for WindowState {
             focused: false,
             maximized: false,
             fullscreen: false,
+            tiled: false,
             resizable: true,
             compositor_decorations: false,
+            transparent: false,
         }
     }
 }
@@ -200,6 +207,7 @@ pub struct Decorations<M> {
     kind: Kind<M>,
     resize_border: f32,
     outline: bool,
+    corner_radius: f32,
     overflow: Overflow,
 }
 
@@ -212,6 +220,7 @@ impl<M: 'static> Decorations<M> {
             kind: Kind::Compositor,
             resize_border: 0.0,
             outline: false,
+            corner_radius: 0.0,
             overflow: Overflow::Clip,
         }
     }
@@ -226,6 +235,7 @@ impl<M: 'static> Decorations<M> {
             kind: Kind::Client(Some(Box::new(title_bar.into()))),
             resize_border: RESIZE_BORDER,
             outline: true,
+            corner_radius: coordinate(WINDOW_RADIUS),
             overflow: Overflow::Clip,
         }
     }
@@ -237,6 +247,7 @@ impl<M: 'static> Decorations<M> {
             kind: Kind::Client(None),
             resize_border: RESIZE_BORDER,
             outline: true,
+            corner_radius: coordinate(WINDOW_RADIUS),
             overflow: Overflow::Clip,
         }
     }
@@ -275,6 +286,29 @@ impl<M: 'static> Decorations<M> {
         self
     }
 
+    /// The radius the frame rounds a floating, untiled client-decorated window's corners to.
+    /// Defaults to [`WINDOW_RADIUS`]; zero keeps the corners square.
+    #[must_use]
+    pub fn corner_radius(mut self, radius: f32) -> Self {
+        self.corner_radius = if radius.is_finite() {
+            radius.max(0.0)
+        } else {
+            0.0
+        };
+        self
+    }
+
+    /// The radius the window's corners are rounded to in `window`'s state: zero unless the
+    /// application draws the frame of a floating window that is not tiled.
+    pub fn window_corner_radius(&self, window: &WindowState) -> f32 {
+        let floating = window.is_floating() && !window.tiled;
+        if matches!(self.kind, Kind::Client(_)) && floating {
+            self.corner_radius
+        } else {
+            0.0
+        }
+    }
+
     /// How the window surface handles content taller than its viewport. Defaults to
     /// [`Overflow::Clip`]: the view fills the window. [`Overflow::Auto`] scrolls the whole view
     /// once it overflows.
@@ -309,6 +343,7 @@ pub fn decorate<M: 'static>(
     let mut children = Vec::new();
     let mut title_bar = false;
     let client = matches!(decorations.kind, Kind::Client(_));
+    let radius = decorations.window_corner_radius(window);
     if let Kind::Client(Some(bar)) = decorations.kind {
         let mut bar = *bar;
         if !bar.has_name() {
@@ -344,10 +379,16 @@ pub fn decorate<M: 'static>(
         edges,
         border,
         outline: client && decorations.outline && window.is_floating(),
+        radius,
+        background: radius > 0.0 && !window.transparent,
     })
 }
 
 /// The window's root: the title bar, the content and the resize handles over both.
+///
+/// With an outline, the title bar and content sit one pixel inside it. Rounded corners clip
+/// them, and an opaque window's rounded frame paints the panel background, because the host
+/// leaves the corners outside it transparent.
 struct Frame<M> {
     children: Vec<Element<M>>,
     title_bar: bool,
@@ -355,6 +396,27 @@ struct Frame<M> {
     edges: Vec<ResizeEdge>,
     border: f32,
     outline: bool,
+    /// The corner radius of the window's edge.
+    radius: f32,
+    /// Whether the frame paints the window's background.
+    background: bool,
+}
+
+impl<M> Frame<M> {
+    /// How far the title bar and content sit inside the window's edge.
+    fn inset(&self) -> f32 {
+        if self.outline { 1.0 } else { 0.0 }
+    }
+}
+
+/// `color` drawn over black, as an opaque window shows its translucent clear color.
+fn over_black(color: Rgba) -> Rgba {
+    Rgba {
+        red: color.red * color.alpha,
+        green: color.green * color.alpha,
+        blue: color.blue * color.alpha,
+        alpha: 1.0,
+    }
 }
 
 impl<M> Widget<M> for Frame<M> {
@@ -371,7 +433,9 @@ impl<M> Widget<M> for Frame<M> {
         Size::new(finite(available.width), finite(available.height))
     }
 
-    fn arrange(&mut self, cx: &mut LayoutCx<'_>, bounds: Bounds) {
+    fn arrange(&mut self, cx: &mut LayoutCx<'_>, outer: Bounds) {
+        let inset = self.inset();
+        let bounds = outer.inset(inset, inset);
         let mut top = bounds.y;
         let mut index = 0;
         if self.title_bar {
@@ -392,19 +456,37 @@ impl<M> Widget<M> for Frame<M> {
         let (border, corner) = (self.border, self.border * 2.5);
         for (handle, &edge) in self.children[index + 1..].iter_mut().zip(&self.edges) {
             handle.measure(cx, Size::ZERO);
-            handle.arrange(cx, edge_bounds(bounds, edge, border, corner));
+            handle.arrange(cx, edge_bounds(outer, edge, border, corner));
         }
     }
 
     fn paint(&self, cx: &mut PaintCx<'_>) {
+        let bounds = cx.bounds();
+        if self.background {
+            let fill = over_black(cx.theme().panel_fill);
+            cx.scene()
+                .quad(Quad::filled(bounds, fill).rounded(self.radius));
+        }
+        let inset = self.inset();
+        let clipped = inset > 0.0 || self.radius > 0.0;
+        if clipped {
+            let inner = bounds.inset(inset, inset);
+            cx.scene()
+                .push_rounded_clip(inner, (self.radius - inset).max(0.0));
+        }
         for child in &self.children {
             child.paint(cx);
         }
+        if clipped {
+            cx.scene().pop_clip();
+        }
         if self.outline {
             let outline = cx.theme().outline;
-            let bounds = cx.bounds();
-            cx.scene()
-                .quad(Quad::filled(bounds, Rgba::TRANSPARENT).border(1.0, outline));
+            cx.scene().quad(
+                Quad::filled(bounds, Rgba::TRANSPARENT)
+                    .border(1.0, outline)
+                    .rounded(self.radius),
+            );
         }
     }
 }

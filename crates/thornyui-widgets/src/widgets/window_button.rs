@@ -1,16 +1,9 @@
-use super::{faded, levels};
 use crate::{
     event::{Event, PointerButton},
     ui::{EventCx, LayoutCx, PaintCx, Size, Status, Widget},
     window::WindowRequest,
 };
-use thornyui::{
-    Glyph, Quad, Rgba, Theme,
-    anim::lerp,
-    controls::{Levels, glyph, highlight, lit_fill},
-    geometry::coordinate,
-    rgba,
-};
+use thornyui::{Glyph, Quad, Rgba, Theme, controls::glyph, geometry::coordinate, rgba};
 
 /// The width of a window button in a title bar.
 pub(crate) const CONTROL_WIDTH: f32 = 46.0;
@@ -57,7 +50,8 @@ impl WindowControl {
 ///
 /// It acts on a primary click released over it, like [`button`](super::button), but takes no
 /// keyboard focus and leaves focus where it was. It draws a thin glyph centered in whatever cell
-/// its parent gives it, and lights the whole cell up under the pointer.
+/// its parent gives it, and lights the whole cell up the moment the pointer enters it, with no
+/// fade and no separate pressed look.
 #[derive(Clone, Copy, Debug)]
 pub struct WindowButton {
     control: WindowControl,
@@ -118,27 +112,15 @@ impl<M> Widget<M> for WindowButton {
         }
         let window = cx.window();
         let enabled = self.control != WindowControl::Maximize || window.resizable;
-        let levels = if enabled {
-            levels(cx)
-        } else {
-            Levels::default()
-        };
+        let hovered = enabled && cx.is_hovered();
         let close = self.control == WindowControl::Close;
-        if close {
-            // Close lights up in the destructive color, darkening while held.
-            let strength = levels.hover.max(levels.press);
-            if strength > 0.0 {
-                let fill = lit_fill(
-                    theme.destructive,
-                    Levels {
-                        hover: 0.0,
-                        press: levels.press,
-                    },
-                );
-                cx.scene().quad(Quad::filled(bounds, faded(fill, strength)));
-            }
-        } else {
-            highlight(cx.scene(), bounds, theme, 0.0, levels);
+        if hovered {
+            let fill = if close {
+                theme.destructive
+            } else {
+                theme.hover
+            };
+            cx.scene().quad(Quad::filled(bounds, fill));
         }
         let shape = match self.control {
             WindowControl::Minimize => Glyph::Minimize,
@@ -146,10 +128,11 @@ impl<M> Widget<M> for WindowButton {
             WindowControl::Maximize => Glyph::Maximize,
             WindowControl::Close => Glyph::Close,
         };
-        let mut color = foreground(theme, window.focused || levels.hover > 0.5);
-        if close {
-            color = lerp(color, rgba(0xffff_ffff), levels.hover.max(levels.press));
-        }
+        let mut color = if close && hovered {
+            rgba(0xffff_ffff)
+        } else {
+            foreground(theme, window.focused || hovered)
+        };
         if !enabled {
             color.alpha *= 0.4;
         }

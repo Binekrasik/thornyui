@@ -43,6 +43,8 @@ pub(super) const MENU_FILL: u32 = 0x4030_4aff;
 pub(super) const PANEL_FILL: u32 = 0x102a_20ff;
 /// The overlay's fill, which it never paints because it is transparent.
 pub(super) const OVERLAY_FILL: u32 = 0x6020_20ff;
+/// The resizable window's background, which sets it apart from the main window behind it.
+pub(super) const RESIZE_FILL: u32 = 0x2a20_38ff;
 
 /// The decorations the main window asks for. Keys switch between them.
 #[derive(Clone, Copy, Debug, Default)]
@@ -687,6 +689,8 @@ impl App for Demo {
             themed(PANEL_FILL, None)
         } else if Some(window) == self.overlay {
             themed(OVERLAY_FILL, None)
+        } else if Some(window) == self.resizable {
+            themed(RESIZE_FILL, None)
         } else {
             Theme::new(ThemeOptions {
                 transparency: Transparency::Opaque,

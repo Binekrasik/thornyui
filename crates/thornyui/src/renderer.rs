@@ -21,8 +21,8 @@ use std::{
 };
 
 /// Floats per instance: bounds, clip, color, border color, texture coordinates, parameters,
-/// corner radii, gradient end color and gradient and shadow flags.
-const INSTANCE_FLOATS: usize = 36;
+/// corner radii, gradient end color, gradient and shadow flags and clip corner radii.
+const INSTANCE_FLOATS: usize = 40;
 const INSTANCE_BYTES: u64 = (INSTANCE_FLOATS * 4) as u64;
 const MIN_PAGE_SIZE: u32 = 2048;
 const KIND_BOX: f32 = 0.0;
@@ -451,7 +451,7 @@ impl Renderer {
         };
         let everything = crate::scene::Clip {
             bounds: Bounds::EVERYTHING,
-            radius: 0.0,
+            radii: crate::scene::Corners::all(0.0),
         };
         Some(textured(bounds, &everything, color, uv, KIND_IMAGE, scale))
     }
@@ -713,6 +713,7 @@ fn pipeline(
         6 => Float32x4,
         7 => Float32x4,
         8 => Float32x4,
+        9 => Float32x4,
     ];
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("thornyui pipeline"),
@@ -862,7 +863,7 @@ fn textured(
     Instance {
         bounds: Bounds::new(left, top, right - left, bottom - top),
         clip: clip.bounds,
-        clip_radius: clip.radius * scale,
+        clip_radii: clip.radii.scaled(scale),
         color,
         border_color: Rgba::TRANSPARENT,
         uv,
@@ -881,7 +882,7 @@ fn box_instance(quad: &crate::scene::Quad, clip: &crate::scene::Clip, scale: f32
     Instance {
         bounds: physical(quad.bounds, scale),
         clip: clip.bounds,
-        clip_radius: clip.radius * scale,
+        clip_radii: clip.radii.scaled(scale),
         color: quad.fill,
         border_color: quad.border_color,
         uv: [0.0; 4],
@@ -904,7 +905,7 @@ fn shadow_instance(shadow: &Shadow, clip: &crate::scene::Clip, scale: f32) -> In
     Instance {
         bounds,
         clip: clip.bounds,
-        clip_radius: clip.radius * scale,
+        clip_radii: clip.radii.scaled(scale),
         color: shadow.color,
         border_color: Rgba::TRANSPARENT,
         uv: [0.0; 4],
@@ -921,8 +922,8 @@ fn shadow_instance(shadow: &Shadow, clip: &crate::scene::Clip, scale: f32) -> In
 struct Instance {
     bounds: Bounds,
     clip: Bounds,
-    /// Physical corner radius of the clip.
-    clip_radius: f32,
+    /// Physical corner radii of the clip.
+    clip_radii: [f32; 4],
     color: Rgba,
     border_color: Rgba,
     uv: [f32; 4],
@@ -951,10 +952,11 @@ impl Instance {
         data.extend_from_slice(&self.color.to_array());
         data.extend_from_slice(&self.border_color.to_array());
         data.extend_from_slice(&self.uv);
-        data.extend_from_slice(&[self.border_width, self.kind, self.clip_radius, self.margin]);
+        data.extend_from_slice(&[self.border_width, self.kind, 0.0, self.margin]);
         data.extend_from_slice(&self.radii);
         data.extend_from_slice(&self.end_color.to_array());
         data.extend_from_slice(&self.extra);
+        data.extend_from_slice(&self.clip_radii);
     }
 }
 

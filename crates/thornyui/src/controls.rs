@@ -7,7 +7,7 @@
 //! the scene's scale.
 //!
 //! Controls are flat, solid rounded tiles. They brighten under the pointer or keyboard focus, and
-//! darken while pressed.
+//! dim while pressed.
 use crate::{
     Glyph, Glyphs, Rgba,
     geometry::Bounds,

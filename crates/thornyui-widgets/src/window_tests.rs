@@ -248,23 +248,30 @@ fn close(a: f32, b: f32) -> bool {
     (a - b).abs() < 0.01
 }
 
+/// How far a floating window's title bar and content sit inside its edge, inside the outline.
+const EDGE: f32 = 1.0;
+
 #[test]
 fn the_default_title_bar_sits_above_the_content() {
     let mut window = notes();
     let bar = window.bounds("title-bar");
-    assert_eq!(bar, Bounds::new(0.0, 0.0, 400.0, 44.0));
+    assert_eq!(bar, Bounds::new(EDGE, EDGE, 400.0 - 2.0 * EDGE, 44.0));
     let close_button = window.bounds("title-bar.close");
     let maximize = window.bounds("title-bar.maximize");
     let minimize = window.bounds("title-bar.minimize");
-    assert_eq!(close_button, Bounds::new(354.0, 0.0, 46.0, 44.0));
+    // The buttons stop above the bar's bottom hairline.
+    assert_eq!(close_button, Bounds::new(353.0, EDGE, 46.0, 43.0));
     assert!(close(maximize.right(), close_button.x), "{maximize:?}");
     assert!(close(minimize.right(), maximize.x), "{minimize:?}");
     let title = window.bounds("title-bar.title");
-    assert!(close(title.x, 12.0) && title.width > 20.0, "{title:?}");
-    assert!(title.y > 0.0 && title.bottom() < 44.0, "{title:?}");
+    assert!(
+        close(title.x, EDGE + 12.0) && title.width > 20.0,
+        "{title:?}"
+    );
+    assert!(title.y > EDGE && title.bottom() < EDGE + 44.0, "{title:?}");
     let count = window.bounds("count");
     assert!(
-        close(count.y, 44.0 + 10.0),
+        close(count.y, EDGE + 44.0 + 10.0),
         "the content starts below the bar: {count:?}"
     );
 }
@@ -489,6 +496,50 @@ fn the_content_keeps_its_state_when_the_decorations_change() {
 }
 
 #[test]
+fn only_floating_client_frames_round_their_corners() {
+    let state = WindowState::default();
+    let client = Decorations::<()>::client(title_bar());
+    assert!(close(client.window_corner_radius(&state), 10.0));
+    assert!(close(
+        Decorations::<()>::frameless().window_corner_radius(&state),
+        10.0
+    ));
+    assert!(close(
+        Decorations::<()>::client(title_bar())
+            .corner_radius(0.0)
+            .window_corner_radius(&state),
+        0.0
+    ));
+    assert!(close(
+        Decorations::<()>::compositor().window_corner_radius(&state),
+        0.0
+    ));
+    for change in [
+        |state: &mut WindowState| state.maximized = true,
+        |state: &mut WindowState| state.fullscreen = true,
+        |state: &mut WindowState| state.tiled = true,
+    ] {
+        let mut changed = state.clone();
+        change(&mut changed);
+        assert!(
+            close(client.window_corner_radius(&changed), 0.0),
+            "{changed:?}"
+        );
+    }
+    let mut window = notes();
+    window.set_window(|window| window.maximized = true);
+    assert_eq!(
+        window.bounds("title-bar"),
+        Bounds::new(0.0, 0.0, 400.0, 44.0),
+        "a maximized window has no outline to sit inside"
+    );
+    assert_eq!(
+        window.bounds("title-bar.close"),
+        Bounds::new(354.0, 0.0, 46.0, 43.0)
+    );
+}
+
+#[test]
 fn compositor_and_frameless_windows_have_no_title_bar() {
     let mut window = notes_with(Style::Compositor);
     assert_eq!(window.find("title-bar"), None);
@@ -502,7 +553,7 @@ fn compositor_and_frameless_windows_have_no_title_bar() {
 
     let mut window = notes_with(Style::Frameless);
     assert_eq!(window.find("title-bar"), None);
-    assert!(close(window.bounds("count").y, 10.0));
+    assert!(close(window.bounds("count").y, EDGE + 10.0));
     window.move_to(1.0, 150.0);
     assert_eq!(window.ui.cursor(), Cursor::Resize(ResizeEdge::Left));
 }
@@ -533,7 +584,7 @@ fn custom_title_bars_hold_any_widget() {
     let mut window = notes_with(Style::Custom);
     let bar = window.bounds("title-bar");
     assert!(close(bar.height, 48.0), "{bar:?}");
-    assert!(close(window.bounds("count").y, 48.0 + 10.0));
+    assert!(close(window.bounds("count").y, EDGE + 48.0 + 10.0));
     assert_eq!(window.find("title-bar.minimize"), None);
     assert_eq!(window.find("title-bar.maximize"), None);
     assert_eq!(
@@ -542,17 +593,17 @@ fn custom_title_bars_hold_any_widget() {
         "the center replaces it"
     );
     let close_button = window.bounds("title-bar.close");
-    assert_eq!(close_button, Bounds::new(0.0, 0.0, 46.0, 48.0));
+    assert_eq!(close_button, Bounds::new(EDGE, EDGE, 46.0, 47.0));
 
     let back = window.bounds("back");
     let search = window.bounds("search");
     let add = window.bounds("add");
-    assert!(close(back.x, 46.0 + 12.0), "{back:?}");
+    assert!(close(back.x, EDGE + 46.0 + 12.0), "{back:?}");
     assert!(
-        back.y > 0.0 && back.bottom() < 48.0,
+        back.y > EDGE && back.bottom() < EDGE + 48.0,
         "items center: {back:?}"
     );
-    assert!(close(add.right(), 400.0 - 12.0), "{add:?}");
+    assert!(close(add.right(), 400.0 - EDGE - 12.0), "{add:?}");
     assert!(
         close(search.x, back.right() + 8.0) && close(search.right(), add.x - 8.0),
         "a stretching center fills the gap: {search:?}"
@@ -572,7 +623,7 @@ fn title_bars_can_be_built_from_parts() {
     let mut window = notes_with(Style::Parts);
     let parts = window.bounds("parts");
     assert!(
-        close(parts.y, 0.0) && close(parts.width, 400.0),
+        close(parts.y, EDGE) && close(parts.width, 400.0 - 2.0 * EDGE),
         "{parts:?}"
     );
     let (x, y) = window.center("grab");
@@ -646,10 +697,10 @@ fn right_to_left_languages_mirror_the_title_bar() {
     window.ui.layout(&mut window.text);
     assert_eq!(
         window.bounds("title-bar.close"),
-        Bounds::new(0.0, 0.0, 46.0, 44.0)
+        Bounds::new(EDGE, EDGE, 46.0, 43.0)
     );
     let title = window.bounds("title-bar.title");
-    assert!(close(title.right(), 400.0 - 12.0), "{title:?}");
+    assert!(close(title.right(), 400.0 - EDGE - 12.0), "{title:?}");
 }
 
 #[test]

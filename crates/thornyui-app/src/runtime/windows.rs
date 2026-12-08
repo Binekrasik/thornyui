@@ -129,6 +129,7 @@ impl<A: App> State<A> {
             scale: Scale::Integer(1),
             applied: Applied::default(),
             transparent,
+            opaque_region: None,
             blur,
             input_region,
             compositor_decorated,
@@ -424,13 +425,51 @@ impl<A: App> State<A> {
         }
     }
 
+    /// Tells the compositor which part of `id` is opaque, which lets it skip drawing what is
+    /// behind: none of a transparent window, all of an opaque one but its rounded corners. The
+    /// region applies with the next commit.
+    pub(super) fn sync_opaque_region(&mut self, id: WindowId) {
+        let radius = self.host.corner_radius(id);
+        let Some(window) = self.windows.get_mut(&id) else {
+            return;
+        };
+        let key = (radius, window.size);
+        if window.opaque_region == Some(key) {
+            return;
+        }
+        window.opaque_region = Some(key);
+        let surface = window.role.wl_surface();
+        if window.transparent {
+            surface.set_opaque_region(None);
+            return;
+        }
+        let Ok(region) = smithay_client_toolkit::compositor::Region::new(&self.globals.compositor)
+        else {
+            return;
+        };
+        match window.size {
+            Some((width, height)) if radius > 0.0 => {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_possible_wrap,
+                    reason = "window sizes and corner radii are small"
+                )]
+                let (width, height, corner) = (width as i32, height as i32, radius.ceil() as i32);
+                region.add(0, corner, width, (height - 2 * corner).max(0));
+                region.add(corner, 0, (width - 2 * corner).max(0), height);
+            }
+            _ => region.add(0, 0, 1_000_000, 1_000_000),
+        }
+        surface.set_opaque_region(Some(region.wl_region()));
+    }
+
     /// The seat and serial of the last press, which grabs, moves and resizes need.
     pub(super) fn grab_serial(&self) -> Option<(&WlSeat, u32)> {
         let seat = self.seats.get(self.active_seat?)?;
         Some((&seat.handle, seat.serial?))
     }
 
-    /// Sets `id`'s input region, opaque region and background blur for its current size.
+    /// Sets `id`'s input region and background blur for its current size.
     pub(super) fn apply_regions(&mut self, id: WindowId) {
         let Some(window) = self.windows.get_mut(&id) else {
             return;
@@ -457,13 +496,7 @@ impl<A: App> State<A> {
                 }
             }
         }
-        // An opaque window tells the compositor so, which lets it skip drawing what is behind.
         let everything = [Bounds::new(0.0, 0.0, 1.0e6, 1.0e6)];
-        if window.transparent {
-            surface.set_opaque_region(None);
-        } else if let Some(region) = region(&everything) {
-            surface.set_opaque_region(Some(region.wl_region()));
-        }
         if window.blur && window.transparent {
             if window.background_effect.is_none()
                 && let Some(manager) = &self.globals.background_effect
@@ -629,10 +662,12 @@ impl<A: App> State<A> {
             window.suggested.1.map_or(height, std::num::NonZeroU32::get),
         );
         let compositor_decorated = window.compositor_decorated;
+        let tiled = window.tiled;
         let server = configure.decoration_mode == DecorationMode::Server;
         self.host.update_state(id, |state| {
             state.maximized = configure.is_maximized();
             state.fullscreen = configure.is_fullscreen();
+            state.tiled = tiled;
             if !compositor_decorated {
                 // The window asked to draw its own decorations; the compositor still decorates
                 // it if it refused. Asking for compositor decorations keeps the last answer, so

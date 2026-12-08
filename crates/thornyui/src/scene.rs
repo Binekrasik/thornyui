@@ -153,15 +153,20 @@ impl Quad {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Clip {
     pub(crate) bounds: Bounds,
-    /// Corner radius in logical pixels.
-    pub(crate) radius: f32,
+    /// Corner radii in logical pixels.
+    pub(crate) radii: Corners,
 }
 
 impl Clip {
     const EVERYTHING: Self = Self {
         bounds: Bounds::EVERYTHING,
-        radius: 0.0,
+        radii: Corners::all(0.0),
     };
+
+    /// Whether every corner is square.
+    pub(crate) fn is_square(&self) -> bool {
+        self.radii.scaled(1.0).iter().all(|&radius| radius <= 0.0)
+    }
 }
 
 /// One drawing command with the clip in force when it was added.
@@ -392,20 +397,25 @@ impl Scene {
     /// Limits later primitives to `bounds` with corners rounded to `radius`, within any clip
     /// already in force.
     ///
-    /// Only one rounded corner shape applies at a time: inside a rounded clip, a smaller clip
-    /// keeps the outer rounding only where its own `radius` is zero and its edges coincide with
-    /// the outer clip's; otherwise its own radius replaces the outer one.
+    /// Each corner of the new clip that sits on the same corner of the clip in force keeps the
+    /// larger of the two radii there, so a scroll view in a rounded window stays rounded where
+    /// it meets the window's corners. Elsewhere `radius` alone applies.
     pub fn push_rounded_clip(&mut self, bounds: impl Into<Bounds>, radius: f32) {
         let outer = self.current_clip();
         let bounds = outer.bounds.intersect(bounds.into());
-        let radius = if radius > 0.0 {
-            radius
-        } else if bounds == outer.bounds {
-            outer.radius
-        } else {
-            0.0
+        let radius = radius.max(0.0);
+        let (o, b) = (outer.bounds, bounds);
+        let same = |a: f32, b: f32| (a - b).abs() < 1.0e-3;
+        let (left, top) = (same(b.x, o.x), same(b.y, o.y));
+        let (right, bottom) = (same(b.right(), o.right()), same(b.bottom(), o.bottom()));
+        let corner = |shared: bool, outer: f32| if shared { radius.max(outer) } else { radius };
+        let radii = Corners {
+            top_left: corner(left && top, outer.radii.top_left),
+            top_right: corner(right && top, outer.radii.top_right),
+            bottom_right: corner(right && bottom, outer.radii.bottom_right),
+            bottom_left: corner(left && bottom, outer.radii.bottom_left),
         };
-        self.clips.push(Clip { bounds, radius });
+        self.clips.push(Clip { bounds, radii });
     }
 
     /// Restores the clip in force before the matching [`Scene::push_clip`].
@@ -600,6 +610,40 @@ mod tests {
         assert_eq!(scene.len(), 1);
         scene.clear();
         assert!(scene.is_empty());
+    }
+
+    #[test]
+    fn nested_clips_keep_the_rounding_of_corners_they_share() {
+        let mut scene = Scene::new(1.0);
+        scene.push_rounded_clip(Bounds::new(0.0, 0.0, 100.0, 100.0), 9.0);
+        // A scroll view below a title bar shares only the window's bottom corners.
+        scene.push_clip(Bounds::new(0.0, 40.0, 100.0, 60.0));
+        let clip = scene.current_clip();
+        assert_eq!(
+            clip.radii,
+            Corners {
+                top_left: 0.0,
+                top_right: 0.0,
+                bottom_right: 9.0,
+                bottom_left: 9.0,
+            }
+        );
+        // A smaller rounded clip in the corner keeps the larger radius there.
+        scene.push_rounded_clip(Bounds::new(50.0, 50.0, 50.0, 50.0), 4.0);
+        let clip = scene.current_clip();
+        assert_eq!(
+            clip.radii,
+            Corners {
+                top_left: 4.0,
+                top_right: 4.0,
+                bottom_right: 9.0,
+                bottom_left: 4.0,
+            }
+        );
+        scene.pop_clip();
+        scene.pop_clip();
+        scene.push_clip(Bounds::new(10.0, 10.0, 20.0, 20.0));
+        assert!(scene.current_clip().is_square(), "away from every corner");
     }
 
     #[test]

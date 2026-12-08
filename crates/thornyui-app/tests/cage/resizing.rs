@@ -7,8 +7,10 @@
 //! commits a new size every refresh interval or sooner.
 use super::{
     RESIZE_APP_ID,
+    child::RESIZE_FILL,
+    decorations::BACKGROUND,
     driver::Driver,
-    session::{Session, check, same, step},
+    session::{Session, check, rgb, same, step},
 };
 use std::time::{Duration, Instant};
 
@@ -108,15 +110,28 @@ fn check_mid_resize(session: &mut Session, window: u64) -> Result<(), String> {
     session.expect_any_frame(window)?;
     if let Some(shot) = session.screenshot("resizing")? {
         // Mid-resize, the window draws into part of larger buffers. The close button sits in the
-        // top-right corner of the part the compositor shows.
+        // top-right corner of the part the compositor shows, inside the window's outline.
         let close = close.offset(ORIGIN);
         check(
-            same(close.x + close.width, ORIGIN.0 + f64::from(END.0)),
+            same(close.x + close.width, ORIGIN.0 + f64::from(END.0) - 1.0),
             || format!("the close button is at {close:?} in a {end} window"),
         )?;
         check(shot.brightest(close) > 500, || {
             format!("the close glyph is missing from {close:?} while resizing")
         })?;
+        // The floating window's rounded corner leaves the main window behind it showing.
+        shot.expect(
+            "the main window behind the rounded corner",
+            (ORIGIN.0 + 0.5, ORIGIN.1 + 0.5),
+            BACKGROUND,
+            2,
+        )?;
+        shot.expect(
+            "the resizable window's background",
+            (ORIGIN.0 + 12.0, ORIGIN.1 + f64::from(END.1) - 3.0),
+            rgb(RESIZE_FILL),
+            2,
+        )?;
     }
     Ok(())
 }

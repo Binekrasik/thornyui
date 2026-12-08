@@ -906,6 +906,7 @@ impl<A: App> State<A> {
         self.sync_text_input();
         let mut presented = false;
         for id in ids {
+            self.sync_opaque_region(id);
             if self.draw(id, now) {
                 presented = true;
             }
@@ -934,7 +935,8 @@ impl<A: App> State<A> {
             window.frames.spare.clear();
         }
         self.host.paint(id, &mut window.frames.spare);
-        let clear = if window.transparent {
+        // A rounded frame paints its own background and leaves the corners clear.
+        let clear = if window.transparent || self.host.corner_radius(id) > 0.0 {
             Rgba::TRANSPARENT
         } else {
             self.host
@@ -949,7 +951,10 @@ impl<A: App> State<A> {
             return self.draw_software(id, physical, clear, animating);
         }
         if window.target.is_none() {
-            match gpu.create_target(window.wl_surface(), window.transparent, physical) {
+            // Toplevels blend with what is behind them in case their frame has rounded corners.
+            let blends =
+                window.transparent || window.role.kind() == crate::settings::WindowKind::Toplevel;
+            match gpu.create_target(window.wl_surface(), blends, physical) {
                 Ok(target) => window.target = Some(target),
                 Err(error) => {
                     log::error!("window {id} cannot draw with the GPU ({error}); using the CPU");

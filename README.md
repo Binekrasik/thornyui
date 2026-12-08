@@ -6,7 +6,7 @@ controls, panel materials, typography, glyphs, icon decoding, and analytic drop 
 Its look is flat and quiet, after the macOS, Fluent and libadwaita families:
 panels are a deep neutral tint with a hairline outline, controls are solid
 tiles with rounded corners that brighten under the pointer and keyboard focus
-and darken while pressed, without shadows, gradients or focus rings, and the
+and dim while pressed, without shadows, gradients or focus rings, and the
 accent (`#415AD9` by default) marks only what is on, chosen or primary. Text is
 set in Instrument Sans: medium for labels and body text, semibold for headings
 and buttons. Light and high-contrast schemes follow the
@@ -144,13 +144,16 @@ Any widget can animate what it paints or lays out with `PaintCx::animate` and
 `LayoutCx::animate`, CSS `transition` for a single value. The built-in
 controls use it throughout:
 
+The controls move on an exponential ease-out, which covers most of the way at
+once and settles in a short tail:
+
 - Buttons, marks, tracks and thumbs fade a highlight in under the pointer and
-  keyboard focus, and darken while pressed. Window buttons fade their
-  hover, the close button into red.
+  keyboard focus, and dim it while pressed. Window buttons light up at once
+  under the pointer, the close button in red, and have no pressed look.
 - A checkbox fills with the accent and draws its tick in stroke first; a radio
-  springs its dot into place; a switch springs its knob across, stretching it
+  grows its dot into place; a switch slides its knob across, stretching it
   toward the other end while held. A switch's knob also follows a drag, and
-  springs to the nearer end when let go.
+  slides to the nearer end when let go.
 - A focused text field fades its edge to the focus color. A password field's
   eye cross-fades between open and shut.
 - A slider's thumb glides to a value picked by a click or a key. Progress bars
@@ -293,15 +296,22 @@ fullscreen) and returns one of:
 - `Decorations::frameless()`: no title bar; the view fills the window.
 - `Decorations::compositor()`: the compositor draws the decorations.
 
+A floating window that draws its own frame has a hairline outline and corners
+rounded to 10 logical pixels (`Decorations::corner_radius` changes that); the
+title bar and view sit inside the outline and are clipped to the rounding, and
+the surface stays transparent outside it. Maximized, fullscreen and tiled
+windows have square corners and no outline.
+
 The default, `Decorations::adaptive(window, title_bar())`, draws the built-in
 title bar, hides it in fullscreen, and gives way to the compositor's decorations
 on compositors that insist on drawing them.
 
 The built-in `title_bar()` is a faint band over the window background with a
 hairline along its bottom, showing the window title in semibold with thin
-minimize, maximize and close buttons that light up their whole full-height box
-under the pointer, the close button in red; the outermost button reaches the
-window's edge, so the corner of a maximized window still presses it. Its builder sets the height, the title
+minimize, maximize and close buttons. Each button is a box from the top of the
+bar down to the hairline that lights up whole under the pointer, the close
+button in red; the outermost one reaches the window's edge, so the corner of a
+maximized window still presses it. Its builder sets the height, the title
 text and alignment, items before and after the title, a widget in place of the
 title (such as a search field), which window buttons appear and on which side,
 and the background.

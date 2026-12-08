@@ -208,7 +208,7 @@ impl Bounds {
     clippy::cast_precision_loss,
     reason = "layout values stay far below f32's 2^24 exact integer range"
 )]
-pub fn coordinate(value: u32) -> f32 {
+pub const fn coordinate(value: u32) -> f32 {
     value as f32
 }
 

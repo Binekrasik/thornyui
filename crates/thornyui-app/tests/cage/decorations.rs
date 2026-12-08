@@ -239,6 +239,7 @@ pub(super) fn client_decorations(session: &mut Session) -> Result<(), String> {
     // The title and buttons brighten with focus; wait for that frame before the screenshot.
     session.expect_any_frame(1)?;
 
+    // Cage maximizes the window, so the frame draws no outline and the bar meets the edges.
     let bar = session.named(1, "title-bar")?;
     check(
         same(bar.x, 0.0) && same(bar.y, 0.0) && same(bar.width, width) && same(bar.height, 44.0),
@@ -292,7 +293,7 @@ pub(super) fn client_decorations(session: &mut Session) -> Result<(), String> {
     driver.move_to(x, y)?;
     session.expect_any_frame(1)?;
     std::thread::sleep(HOVER_FADE);
-    // Window buttons light up a 32 pixel square centered in the first 36 pixels of their cell.
+    // Window buttons light up their whole cell.
     if let Some(shot) = session.screenshot("close-hovered")? {
         shot.expect(
             "the hovered close button",

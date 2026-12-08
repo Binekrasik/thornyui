@@ -27,7 +27,7 @@ struct Instance {
     @location(3) border_color: vec4<f32>,
     // left, top, right, bottom in atlas texture coordinates.
     @location(4) uv: vec4<f32>,
-    // border width, kind, clip corner radius, shadow margin.
+    // border width, kind, unused, shadow margin.
     @location(5) params: vec4<f32>,
     // corner radii: top left, top right, bottom right, bottom left.
     @location(6) radii: vec4<f32>,
@@ -35,6 +35,8 @@ struct Instance {
     @location(7) end_color: vec4<f32>,
     // gradient direction x and y, whether a gradient applies, whether a shadow is hollow.
     @location(8) extra: vec4<f32>,
+    // clip corner radii: top left, top right, bottom right, bottom left.
+    @location(9) clip_radii: vec4<f32>,
 }
 
 struct Varyings {
@@ -49,6 +51,7 @@ struct Varyings {
     @location(7) @interpolate(flat) radii: vec4<f32>,
     @location(8) @interpolate(flat) end_color: vec4<f32>,
     @location(9) @interpolate(flat) extra: vec4<f32>,
+    @location(10) @interpolate(flat) clip_radii: vec4<f32>,
 }
 
 @vertex
@@ -72,6 +75,7 @@ fn vs_main(@builtin(vertex_index) vertex: u32, instance: Instance) -> Varyings {
     out.radii = instance.radii;
     out.end_color = instance.end_color;
     out.extra = instance.extra;
+    out.clip_radii = instance.clip_radii;
     return out;
 }
 
@@ -157,11 +161,10 @@ fn fs_main(in: Varyings) -> @location(0) vec4<f32> {
         discard;
     }
     var clipped = 1.0;
-    let clip_radius = in.params.z;
-    if clip_radius > 0.0 {
+    if max(max(in.clip_radii.x, in.clip_radii.y), max(in.clip_radii.z, in.clip_radii.w)) > 0.0 {
         let clip_half = (in.clip.zw - in.clip.xy) * 0.5;
         let clip_point = pixel - (in.clip.xy + clip_half);
-        clipped = coverage(clip_point, clip_half, vec4<f32>(clip_radius));
+        clipped = coverage(clip_point, clip_half, in.clip_radii);
     }
     let kind = in.params.y;
     // Boxes and shadows sample nothing.

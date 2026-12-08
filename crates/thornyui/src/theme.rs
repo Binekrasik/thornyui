@@ -3,9 +3,9 @@
 //! [`Theme::new`] turns the user's appearance preferences into concrete values. It performs no
 //! I/O, and comparing two themes compares what they draw.
 //!
-//! The look is glassy and quiet: surfaces are a deep neutral tint over a blurred backdrop with a
-//! hairline outline, controls are translucent tiles with a faint edge and a soft sheen, and the
-//! accent marks only what is on or chosen.
+//! The look is flat and quiet: surfaces are a deep neutral tint, over a blurred backdrop where
+//! the window is transparent, with a hairline outline; controls are solid tiles that brighten
+//! under the pointer and dim while pressed; and the accent marks only what is on or chosen.
 use crate::color::{Rgba, rgba};
 use crate::text::Direction;
 
@@ -96,8 +96,8 @@ pub struct Theme {
     pub hover: Rgba,
     /// Flat overlay for selection, distinct from hover.
     pub selected: Rgba,
-    /// Overlay for a control held down. It darkens the control, except in the dark
-    /// high-contrast scheme, whose black fills it lightens.
+    /// Overlay for a control held down, which replaces the hover overlay: fainter than hover in
+    /// the dark schemes and darker than it in the light ones, so a press always dims.
     pub pressed: Rgba,
     /// The edge of a focused text field.
     pub focus: Rgba,
@@ -182,9 +182,9 @@ impl Palette {
                 outline: rgba(0x6060_6040),
                 card_fill: rgba(0xffff_ff05),
                 title_bar_fill: rgba(0xffff_ff08),
-                hover: rgba(0xffff_ff14),
-                selected: rgba(0xffff_ff26),
-                pressed: rgba(0x0000_0033),
+                hover: rgba(0xffff_ff10),
+                selected: rgba(0xffff_ff16),
+                pressed: rgba(0xffff_ff05),
                 focus: rgba(0xffff_ff1a),
                 running_mark: rgba(0xffff_ff7a),
                 field_fill: rgba(0x5050_5040),
@@ -205,9 +205,9 @@ impl Palette {
                 outline: rgba(0xffff_ffff),
                 card_fill: rgba(0x0000_00ff),
                 title_bar_fill: rgba(0x0000_00ff),
-                hover: rgba(0xffff_ff33),
-                selected: rgba(0xffff_ff4d),
-                pressed: rgba(0xffff_ff4d),
+                hover: rgba(0xffff_ff29),
+                selected: rgba(0xffff_ff38),
+                pressed: rgba(0xffff_ff0d),
                 focus: rgba(0xffff_ffff),
                 running_mark: rgba(0xffff_ffff),
                 field_fill: rgba(0x0000_00ff),
@@ -228,9 +228,9 @@ impl Palette {
                 outline: rgba(0x0000_0021),
                 card_fill: rgba(0xffff_ff99),
                 title_bar_fill: rgba(0xffff_ff80),
-                hover: rgba(0x0000_000f),
-                selected: rgba(0x0000_001f),
-                pressed: rgba(0x0000_001f),
+                hover: rgba(0x0000_0008),
+                selected: rgba(0x0000_0014),
+                pressed: rgba(0x0000_0014),
                 focus: rgba(0x0000_0038),
                 running_mark: rgba(0x0000_0073),
                 field_fill: rgba(0xffff_ffb3),
@@ -251,9 +251,9 @@ impl Palette {
                 outline: rgba(0x0000_00ff),
                 card_fill: rgba(0xffff_ffff),
                 title_bar_fill: rgba(0xffff_ffff),
-                hover: rgba(0x0000_003d),
-                selected: rgba(0x0000_005c),
-                pressed: rgba(0x0000_005c),
+                hover: rgba(0x0000_0020),
+                selected: rgba(0x0000_003c),
+                pressed: rgba(0x0000_003c),
                 focus: rgba(0x0000_00ff),
                 running_mark: rgba(0x0000_00ff),
                 field_fill: rgba(0xffff_ffff),
@@ -499,6 +499,8 @@ pub const TEXT_TITLE_2: f32 = 23.0;
 pub const TEXT_TITLE_3: f32 = 19.0;
 /// Outer corner radius of Start and preview panels and dialogs.
 pub const PANEL_RADIUS: u32 = 10;
+/// Corner radius of floating windows that draw their own frame.
+pub const WINDOW_RADIUS: u32 = 10;
 /// Corner radius of cards that group controls.
 pub const CARD_RADIUS: u32 = 15;
 /// Corner radius of buttons, text fields, checkboxes and hover overlays.

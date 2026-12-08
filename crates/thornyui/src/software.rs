@@ -354,7 +354,8 @@ impl<'a> Canvas<'a> {
     /// premultiplied color to draw over the pixel.
     fn each(&mut self, bounds: Bounds, clip: Clip, mut paint: impl FnMut(f32, f32) -> [f32; 4]) {
         let scale = self.scale;
-        let clip_radius = clip.radius * scale;
+        let clip_radii = clip.radii.scaled(scale);
+        let rounded = !clip.is_square();
         let clip_half = (
             clip.bounds.width * scale * 0.5,
             clip.bounds.height * scale * 0.5,
@@ -374,9 +375,9 @@ impl<'a> Canvas<'a> {
             for (x, pixel) in columns.clone().zip(row) {
                 let center_x = crate::geometry::coordinate(x) + 0.5;
                 let mut color = paint(center_x - left, center_y - top);
-                if clip_radius > 0.0 && color[3] > 0.0 {
+                if rounded && color[3] > 0.0 {
                     let offset = (center_x - clip_center.0, center_y - clip_center.1);
-                    let inside = coverage(offset, clip_half, [clip_radius; 4]);
+                    let inside = coverage(offset, clip_half, clip_radii);
                     color = color.map(|channel| channel * inside);
                 }
                 blend(pixel, color, order);
@@ -429,7 +430,7 @@ impl<'a> Canvas<'a> {
                 ring[3] + filled[3] * keep,
             ]
         };
-        if self.fast && quad.gradient.is_none() && clip.radius <= 0.0 {
+        if self.fast && quad.gradient.is_none() && clip.is_square() {
             self.solid_quad(quad.bounds, clip, (fill, border.max(0.0), radii), paint);
         } else {
             self.each(quad.bounds, clip, paint);
@@ -537,7 +538,7 @@ impl<'a> Canvas<'a> {
         let unscaled =
             |extent: f32, pixels: u32| (extent - crate::geometry::coordinate(pixels)).abs() < 0.01;
         if self.fast
-            && clip.radius <= 0.0
+            && clip.is_square()
             && unscaled(size.0, image.width())
             && unscaled(size.1, image.height())
         {

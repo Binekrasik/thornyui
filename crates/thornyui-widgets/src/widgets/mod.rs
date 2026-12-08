@@ -42,20 +42,26 @@ pub use window_button::{WindowButton, WindowControl, window_button};
 use crate::ui::{Element, PaintCx};
 use thornyui::{
     Bounds, FontWeight, Glyphs, Icon, Rgba, Scene, TextAlign as LayoutAlign, TextStyle, TextWrap,
-    anim::{Easing, Spring, Transition},
+    anim::{Curve, Easing, Transition},
     controls::Levels,
     theme::LINE_HEIGHT,
 };
 
+/// The built-in controls' curve: an exponential ease-out that covers most of the way at once
+/// and settles in a short tail.
+pub(crate) const EMPHASIZED: Easing = Easing::Out(Curve::Expo);
+
 /// How the built-in controls' hover and press overlays fade in and out.
-pub(crate) const HOVER_FADE: Transition = Transition::millis(120);
+pub(crate) const HOVER_FADE: Transition =
+    Transition::timed(std::time::Duration::from_millis(150), EMPHASIZED);
 
 /// How the built-in toggles move between on and off.
-pub(crate) const TOGGLE_MOTION: Transition = Transition::spring(Spring::SNAPPY);
+pub(crate) const TOGGLE_MOTION: Transition =
+    Transition::timed(std::time::Duration::from_millis(350), EMPHASIZED);
 
 /// How a focused text field's edge and a disclosure's chevrons fade.
 pub(crate) const FOCUS_FADE: Transition =
-    Transition::timed(std::time::Duration::from_millis(180), Easing::DECELERATE);
+    Transition::timed(std::time::Duration::from_millis(250), EMPHASIZED);
 
 /// `color` with its alpha scaled by `level`, from 0 to 1.
 pub(crate) fn faded(mut color: Rgba, level: f32) -> Rgba {

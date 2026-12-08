@@ -3,7 +3,9 @@
 //!
 //! Each activates on a primary click released over it and on Space or Enter while focused, and
 //! is disabled until it has a message to send.
-use super::{FOCUS_FADE, HOVER_FADE, TOGGLE_MOTION, TextAlign, draw_line, faded, levels};
+use super::{
+    EMPHASIZED, FOCUS_FADE, HOVER_FADE, TOGGLE_MOTION, TextAlign, draw_line, faded, levels,
+};
 use crate::{
     event::{Event, Key, PointerButton},
     ui::{EventCx, LayoutCx, PaintCx, Size, Status, Widget},
@@ -11,7 +13,7 @@ use crate::{
 use std::{rc::Rc, time::Duration};
 use thornyui::{
     Bounds, Glyph, Quad,
-    anim::{Easing, Transition, lerp},
+    anim::{Transition, lerp},
     controls::{self, Levels},
     geometry::coordinate,
     text::FontWeight,
@@ -33,7 +35,7 @@ const DRAG_SLOP: f32 = 3.0;
 /// The diameter of a chosen radio's dot.
 const DOT: f32 = 10.0;
 /// How a checkbox's tick draws itself in and wipes itself out.
-const TICK_MOTION: Transition = Transition::timed(Duration::from_millis(220), Easing::DECELERATE);
+const TICK_MOTION: Transition = Transition::timed(Duration::from_millis(300), EMPHASIZED);
 /// The side of a disclosure's chevron.
 const CHEVRON: f32 = 20.0;
 /// The space between a disclosure's label and its chevron.
@@ -131,7 +133,7 @@ fn paint_label(cx: &mut PaintCx<'_>, bounds: Bounds, label: &str, enabled: bool)
     );
 }
 
-/// How far a toggle is between off (0) and on (1), springing to each new state.
+/// How far a toggle is between off (0) and on (1), easing out to each new state.
 fn toggle_level(cx: &mut PaintCx<'_>, on: bool) -> f32 {
     cx.animate("on", f32::from(u8::from(on)), &TOGGLE_MOTION)
 }
@@ -264,7 +266,7 @@ impl<M: 'static> Widget<M> for Checkbox<M> {
 /// One choice of several, with a label. Show a group of radios for the same setting and mark
 /// the chosen one as selected.
 ///
-/// Choosing it fills the circle with the accent and springs a dot into its middle.
+/// Choosing it fills the circle with the accent and grows a dot into its middle.
 pub struct Radio<M> {
     label: String,
     selected: bool,
@@ -310,7 +312,7 @@ impl<M: Clone + 'static> Widget<M> for Radio<M> {
         if shown > 0.0 {
             cx.scene()
                 .quad(accent_fill(theme, mark, round, shown * alpha, levels));
-            // The dot grows into place, overshooting a little on the spring.
+            // The dot grows into place.
             let inset = (MARK - DOT * level.max(0.0)) / 2.0;
             let dot = faded(theme.on_accent, alpha * shown);
             cx.scene()
@@ -353,7 +355,7 @@ impl<M: Clone + 'static> Widget<M> for Radio<M> {
 
 /// A switch that turns a setting on or off at once, with a label.
 ///
-/// A click flips it, and its knob springs across the track, stretching toward the other end
+/// A click flips it, and its knob slides across the track, stretching toward the other end
 /// while it is held. The knob can also be dragged: it follows the pointer, and letting go past
 /// the middle of the track flips the switch.
 pub struct Switch<M> {
@@ -412,7 +414,7 @@ impl<M: 'static> Widget<M> for Switch<M> {
         let drag = cx.state::<SwitchDrag>();
         let held = enabled && drag.is_some_and(|drag| drag.held);
         let dragged = drag.filter(|drag| drag.held && drag.dragged);
-        // A dragged knob follows the pointer exactly, and springs on from there when let go.
+        // A dragged knob follows the pointer exactly, and slides on from there when let go.
         let level = match dragged {
             Some(drag) => cx.animate("on", drag.level, &Transition::Instant),
             None => toggle_level(cx, self.on),
