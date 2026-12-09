@@ -178,6 +178,7 @@ pub(crate) fn draw_line(
     let style = TextStyle {
         size: theme.text(size),
         weight,
+        family: thornyui::FontFamily::Sans,
         wrap: TextWrap::None,
         align: match align {
             TextAlign::Start => LayoutAlign::Start,

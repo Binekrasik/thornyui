@@ -31,8 +31,8 @@ pub use images::Image;
 pub use renderer::{Headless, Renderer};
 pub use scene::{Corners, LinearGradient, Quad, Scene, Shadow};
 pub use text::{
-    Affinity, Direction, FontWeight, LineMetrics, TextAlign, TextLayout, TextStyle, TextSystem,
-    TextWrap,
+    Affinity, Direction, FontFamily, FontWeight, LineMetrics, TextAlign, TextLayout, TextStyle,
+    TextSystem, TextWrap,
 };
 pub use theme::{Accent, ColorScheme, Theme, ThemeOptions, Transparency};
 pub use wgpu;

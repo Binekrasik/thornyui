@@ -134,6 +134,7 @@ impl<M: 'static> TextArea<M> {
         TextStyle {
             size: theme.text(self.size),
             weight: FontWeight::MEDIUM,
+            family: thornyui::FontFamily::Sans,
             wrap: self.wrap,
             align: TextAlign::Start,
             direction: theme.direction,

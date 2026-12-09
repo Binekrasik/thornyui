@@ -9,8 +9,9 @@ tiles with rounded corners that brighten under the pointer and keyboard focus
 and dim while pressed, without shadows, gradients or focus rings, and the
 accent (`#415AD9` by default) marks only what is on, chosen or primary. Text is
 set in Instrument Sans: medium for labels and body text, semibold for headings
-and buttons. Light and high-contrast schemes follow the
-same shapes.
+and buttons. `FontFamily::Monospace` sets text in the system's monospace
+typeface instead, with ligatures off, for code and plain text. Light and
+high-contrast schemes follow the same shapes.
 
 Controls paint into a `Scene`, a display list of boxes (per-corner radii,
 borders and linear gradients), soft shadows, images, icons and text, clipped

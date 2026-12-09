@@ -154,6 +154,7 @@ impl Text {
         TextStyle {
             size: theme.text(self.size),
             weight: self.weight,
+            family: thornyui::FontFamily::Sans,
             wrap: if self.multiline {
                 self.wrap
             } else {

@@ -314,6 +314,7 @@ impl<M: 'static> TextInput<M> {
         TextStyle {
             size: theme.text(TEXT_CONTROL),
             weight: FontWeight::MEDIUM,
+            family: thornyui::FontFamily::Sans,
             wrap: TextWrap::None,
             align: TextAlign::Start,
             direction: theme.direction,

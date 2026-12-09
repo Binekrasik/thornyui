@@ -1,8 +1,8 @@
 //! Single-line and multi-line text shaping, layout, hit-testing and glyph rasterization.
 use crate::{Bounds, fonts, images::Image, theme::LINE_HEIGHT};
 use cosmic_text::{
-    Align, Attrs, Buffer, CacheKey, Cursor as CosmicCursor, Family, FontSystem, Metrics, Shaping,
-    SwashCache, SwashContent, Weight, Wrap, fontdb,
+    Align, Attrs, Buffer, CacheKey, Cursor as CosmicCursor, Family, FeatureTag, FontFeatures,
+    FontSystem, Metrics, Shaping, SwashCache, SwashContent, Weight, Wrap, fontdb,
 };
 use std::{
     collections::HashMap,
@@ -106,6 +106,21 @@ impl TextAlign {
     }
 }
 
+/// The typeface text is set in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FontFamily {
+    /// The bundled typeface, [`FONT_FAMILY`](crate::FONT_FAMILY).
+    #[default]
+    Sans,
+    /// The system's monospace typeface, the first that fontconfig's `monospace` alias prefers,
+    /// or else the first installed monospaced family by name. Ligatures and contextual
+    /// alternates are off, so every character draws as itself, as source code and plain text
+    /// editors need. The first text set in it scans the system's fonts. A
+    /// [`TextSystem::bundled_only`] system has no monospace typeface and sets it in the
+    /// bundled one.
+    Monospace,
+}
+
 /// Which side of a soft line wrap a caret at the wrap boundary belongs to.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Affinity {
@@ -132,6 +147,8 @@ pub struct TextStyle {
     pub size: f32,
     /// Font weight.
     pub weight: FontWeight,
+    /// Typeface.
+    pub family: FontFamily,
     /// Line-wrapping rule.
     pub wrap: TextWrap,
     /// Horizontal alignment.
@@ -150,6 +167,7 @@ impl TextStyle {
         Self {
             size,
             weight,
+            family: FontFamily::Sans,
             wrap: TextWrap::None,
             align: TextAlign::Start,
             direction: Direction::LeftToRight,
@@ -163,6 +181,7 @@ impl TextStyle {
         Self {
             size,
             weight,
+            family: FontFamily::Sans,
             wrap: TextWrap::WordOrGlyph,
             align: TextAlign::Start,
             direction: Direction::LeftToRight,
@@ -225,6 +244,7 @@ struct LayoutKey {
     size_bits: u32,
     line_height_bits: u32,
     weight: FontWeight,
+    family: FontFamily,
     wrap: TextWrap,
     align: TextAlign,
     direction: Direction,
@@ -344,6 +364,7 @@ impl TextSystem {
         );
         let (locale, mut db) = std::mem::replace(&mut self.fonts, placeholder).into_locale_and_db();
         db.load_system_fonts();
+        choose_monospace(&mut db);
         self.fonts =
             FontSystem::new_with_locale_and_db_and_fallback(locale, db, fonts::ShellFallback);
     }
@@ -510,7 +531,7 @@ impl TextSystem {
             text,
             physical_size,
             physical_line_height,
-            style.weight,
+            (style.weight, style.family),
             style.wrap.to_cosmic(),
             cosmic_align,
             physical_width,
@@ -537,7 +558,7 @@ impl TextSystem {
                 &clipped,
                 physical_size,
                 physical_line_height,
-                style.weight,
+                (style.weight, style.family),
                 style.wrap.to_cosmic(),
                 cosmic_align,
                 physical_width,
@@ -704,20 +725,32 @@ impl TextSystem {
         text: &str,
         physical_size: f32,
         physical_line_height: f32,
-        weight: FontWeight,
+        (weight, family): (FontWeight, FontFamily),
         wrap: Wrap,
         align: Align,
         physical_width: Option<f32>,
     ) -> Buffer {
+        let attrs = Attrs::new().weight(Weight(weight.0));
+        let attrs = match family {
+            FontFamily::Monospace if self.system_fonts != SystemFonts::Never => {
+                self.load_system_fonts();
+                let mut features = FontFeatures::new();
+                features
+                    .disable(FeatureTag::STANDARD_LIGATURES)
+                    .disable(FeatureTag::CONTEXTUAL_LIGATURES)
+                    .disable(FeatureTag::CONTEXTUAL_ALTERNATES);
+                attrs.family(Family::Monospace).font_features(features)
+            }
+            FontFamily::Sans | FontFamily::Monospace => {
+                attrs.family(Family::Name(crate::FONT_FAMILY))
+            }
+        };
         let mut buffer = Buffer::new(
             &mut self.fonts,
             Metrics::new(physical_size, physical_line_height),
         );
         buffer.set_wrap(wrap);
         buffer.set_size(physical_width, None);
-        let attrs = Attrs::new()
-            .family(Family::Name(crate::FONT_FAMILY))
-            .weight(Weight(weight.0));
         buffer.set_text(text, &attrs, Shaping::Advanced, Some(align));
         buffer.shape_until_scroll(&mut self.fonts, false);
         let missing = || {
@@ -732,7 +765,7 @@ impl TextSystem {
                 text,
                 physical_size,
                 physical_line_height,
-                weight,
+                (weight, family),
                 wrap,
                 align,
                 physical_width,
@@ -747,7 +780,7 @@ impl TextSystem {
             text,
             size,
             size * LINE_HEIGHT,
-            weight,
+            (weight, FontFamily::Sans),
             Wrap::None,
             Align::Left,
             None,
@@ -1134,6 +1167,26 @@ fn compute_line_starts(buffer: &Buffer) -> Vec<usize> {
     starts
 }
 
+/// Points the database's monospace family at an installed monospaced family, when the one
+/// fontconfig's aliases named is missing.
+fn choose_monospace(db: &mut fontdb::Database) {
+    let named = db.family_name(&Family::Monospace).to_owned();
+    let has = |face: &fontdb::FaceInfo, name: &str| {
+        face.families.iter().any(|(family, _)| family == name)
+    };
+    if db.faces().any(|face| has(face, &named)) {
+        return;
+    }
+    let first = db
+        .faces()
+        .filter(|face| face.monospaced)
+        .filter_map(|face| face.families.first().map(|(family, _)| family.clone()))
+        .min();
+    if let Some(family) = first {
+        db.set_monospace_family(family);
+    }
+}
+
 fn layout_key(
     text: &str,
     size: f32,
@@ -1150,6 +1203,7 @@ fn layout_key(
         size_bits: size.to_bits(),
         line_height_bits: line_mult.to_bits(),
         weight: style.weight,
+        family: style.family,
         wrap: style.wrap,
         align: style.align,
         direction: style.direction,
@@ -1205,6 +1259,45 @@ mod tests {
 
     fn char_width(text: &str) -> f32 {
         f32::from(u16::try_from(text.chars().count()).expect("short test text"))
+    }
+
+    #[test]
+    fn monospace_gives_every_character_the_same_advance_without_ligatures() {
+        let mut text = TextSystem::new();
+        let has_monospace = text
+            .font_system_mut()
+            .db()
+            .faces()
+            .any(|face| face.monospaced);
+        if !has_monospace {
+            return;
+        }
+        let style = TextStyle {
+            family: FontFamily::Monospace,
+            ..TextStyle::single_line(14.0, FontWeight::NORMAL)
+        };
+        let width = |text: &mut TextSystem, content: &str| {
+            text.layout_text(content, &style, None, 1.0).width()
+        };
+        let narrow = width(&mut text, "iiii");
+        assert!(narrow > 0.0);
+        assert!((narrow - width(&mut text, "WWWW")).abs() < 0.5);
+        // `->` and `fi` take a cell per character, as `ab` does.
+        assert!((width(&mut text, "->") - width(&mut text, "ab")).abs() < 0.5);
+        assert!((width(&mut text, "fi") - width(&mut text, "ab")).abs() < 0.5);
+    }
+
+    #[test]
+    fn bundled_only_sets_monospace_in_the_bundled_typeface() {
+        let mut text = TextSystem::bundled_only();
+        let sans = TextStyle::single_line(14.0, FontWeight::NORMAL);
+        let mono = TextStyle {
+            family: FontFamily::Monospace,
+            ..sans
+        };
+        let sans_width = text.layout_text("iiii", &sans, None, 1.0).width();
+        let mono_width = text.layout_text("iiii", &mono, None, 1.0).width();
+        assert!((sans_width - mono_width).abs() < 0.01);
     }
 
     #[test]
