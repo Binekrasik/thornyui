@@ -109,7 +109,9 @@ impl fmt::Debug for Image {
 }
 
 /// Largest icon file read from disk, in bytes.
-pub const FILE_LIMIT: u64 = 1_048_576;
+pub const FILE_LIMIT: u64 = 8 * 1_048_576;
+/// Largest side of a PNG icon file, in pixels.
+const PNG_MAX_SIDE: u32 = 2048;
 /// Largest decoded icon side, in physical pixels.
 pub const MAX_ICON_SIZE: u32 = 512;
 
@@ -177,43 +179,191 @@ fn png_pixels(bytes: &[u8], physical_size: u32) -> Option<Vec<u8>> {
     let mut decoder = png::Decoder::new_with_limits(
         std::io::Cursor::new(bytes),
         png::Limits {
-            bytes: 8 * 1024 * 1024,
+            bytes: 4 * 4 * usize::try_from(PNG_MAX_SIDE * PNG_MAX_SIDE).ok()?,
         },
     );
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().ok()?;
     let (width, height) = (reader.info().width, reader.info().height);
-    if width == 0 || height == 0 || width > 1024 || height > 1024 {
+    if width == 0 || height == 0 || width > PNG_MAX_SIDE || height > PNG_MAX_SIDE {
         return None;
     }
     let mut raster = vec![0; reader.output_buffer_size()?];
     let info = reader.next_frame(&mut raster).ok()?;
+    if info.color_type == png::ColorType::Indexed {
+        return None;
+    }
     let channels = info.color_type.samples();
-    let size = physical_size;
-    let mut pixels = vec![0; usize::try_from(size * size * 4).ok()?];
-    let target_w = (size * width / width.max(height)).max(1);
-    let target_h = (size * height / width.max(height)).max(1);
-    for y in 0..target_h {
-        for x in 0..target_w {
-            let source = usize::try_from((y * height / target_h) * width + x * width / target_w)
-                .ok()?
-                * channels;
-            let color = raster.get(source..source + channels)?;
+    let source: Vec<[f32; 4]> = raster
+        .get(..info.buffer_size())?
+        .chunks_exact(channels)
+        .take(usize::try_from(u64::from(width) * u64::from(height)).ok()?)
+        .map(|color| {
             let rgba = match info.color_type {
                 png::ColorType::Rgba => [color[0], color[1], color[2], color[3]],
                 png::ColorType::Rgb => [color[0], color[1], color[2], 255],
                 png::ColorType::GrayscaleAlpha => [color[0], color[0], color[0], color[1]],
-                png::ColorType::Grayscale => [color[0], color[0], color[0], 255],
-                png::ColorType::Indexed => return None,
+                png::ColorType::Grayscale | png::ColorType::Indexed => {
+                    [color[0], color[0], color[0], 255]
+                }
             };
+            premultiply(rgba)
+        })
+        .collect();
+    let size = physical_size;
+    let target_w = (size * width / width.max(height)).max(1);
+    let target_h = (size * height / width.max(height)).max(1);
+    let rows = resample_rows(&source, width, height, target_w)?;
+    let scaled = resample_columns(&rows, target_w, height, target_h)?;
+    let mut pixels = vec![0; usize::try_from(size * size * 4).ok()?];
+    for y in 0..target_h {
+        for x in 0..target_w {
+            let color = scaled.get(usize::try_from(y * target_w + x).ok()?)?;
             let target = usize::try_from(
                 ((y + (size - target_h) / 2) * size + x + (size - target_w) / 2) * 4,
             )
             .ok()?;
-            pixels[target..target + 4].copy_from_slice(&rgba);
+            pixels[target..target + 4].copy_from_slice(&straight(*color));
         }
     }
     Some(pixels)
+}
+
+/// Straight-alpha 8-bit RGBA as premultiplied channels from 0 to 1.
+fn premultiply(rgba: [u8; 4]) -> [f32; 4] {
+    let alpha = f32::from(rgba[3]) / 255.0;
+    [
+        f32::from(rgba[0]) / 255.0 * alpha,
+        f32::from(rgba[1]) / 255.0 * alpha,
+        f32::from(rgba[2]) / 255.0 * alpha,
+        alpha,
+    ]
+}
+
+/// Premultiplied channels from 0 to 1 as straight-alpha 8-bit RGBA.
+fn straight(color: [f32; 4]) -> [u8; 4] {
+    let byte = |value: f32| {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "the value is clamped to 0..=255 first"
+        )]
+        let byte = (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+        byte
+    };
+    let alpha = color[3].clamp(0.0, 1.0);
+    let unpremultiply = |value: f32| if alpha > 0.0 { value / alpha } else { 0.0 };
+    [
+        byte(unpremultiply(color[0])),
+        byte(unpremultiply(color[1])),
+        byte(unpremultiply(color[2])),
+        byte(alpha),
+    ]
+}
+
+/// The weights of `from` source samples for each of `to` target samples along one axis.
+///
+/// Shrinking averages the source pixels each target pixel covers, weighted by how much of each
+/// it covers, so detail blends instead of dropping out. Growing interpolates linearly between
+/// the two nearest source pixels.
+fn axis_weights(from: u32, to: u32) -> Vec<Vec<(usize, f32)>> {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "image sides are at most a few thousand pixels"
+    )]
+    let (from_f, to_f) = (from as f32, to as f32);
+    let ratio = from_f / to_f;
+    let last = usize::try_from(from.saturating_sub(1)).unwrap_or(0);
+    (0..to)
+        .map(|index| {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "image sides are at most a few thousand pixels"
+            )]
+            let index = index as f32;
+            if ratio > 1.0 {
+                let (start, end) = (index * ratio, (index + 1.0) * ratio);
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "the span lies inside the source row"
+                )]
+                let (first, past) = (start.floor() as usize, (end.ceil() as usize).min(last + 1));
+                (first..past)
+                    .map(|source| {
+                        #[expect(
+                            clippy::cast_precision_loss,
+                            reason = "image sides are at most a few thousand pixels"
+                        )]
+                        let left = source as f32;
+                        let covered = end.min(left + 1.0) - start.max(left);
+                        (source, covered / ratio)
+                    })
+                    .filter(|(_, weight)| *weight > 0.0)
+                    .collect()
+            } else {
+                let center = ((index + 0.5) * ratio - 0.5).clamp(0.0, from_f - 1.0);
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "the centre lies inside the source row"
+                )]
+                let left = center.floor() as usize;
+                let right = (left + 1).min(last);
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "image sides are at most a few thousand pixels"
+                )]
+                let fraction = center - left as f32;
+                vec![(left, 1.0 - fraction), (right, fraction)]
+            }
+        })
+        .collect()
+}
+
+/// Resizes every row of a `width` × `height` premultiplied image to `to` pixels.
+fn resample_rows(source: &[[f32; 4]], width: u32, height: u32, to: u32) -> Option<Vec<[f32; 4]>> {
+    let weights = axis_weights(width, to);
+    let width = usize::try_from(width).ok()?;
+    let mut out = Vec::with_capacity(weights.len() * usize::try_from(height).ok()?);
+    for row in source.chunks_exact(width) {
+        for taps in &weights {
+            out.push(blend(
+                taps.iter().map(|(index, weight)| (row[*index], *weight)),
+            ));
+        }
+    }
+    Some(out)
+}
+
+/// Resizes every column of a `width` × `height` premultiplied image to `to` pixels.
+fn resample_columns(
+    source: &[[f32; 4]],
+    width: u32,
+    height: u32,
+    to: u32,
+) -> Option<Vec<[f32; 4]>> {
+    let weights = axis_weights(height, to);
+    let width = usize::try_from(width).ok()?;
+    let mut out = Vec::with_capacity(weights.len() * width);
+    for taps in &weights {
+        for x in 0..width {
+            out.push(blend(
+                taps.iter()
+                    .map(|(index, weight)| (source[index * width + x], *weight)),
+            ));
+        }
+    }
+    Some(out)
+}
+
+fn blend(taps: impl Iterator<Item = ([f32; 4], f32)>) -> [f32; 4] {
+    taps.fold([0.0; 4], |mut sum, (color, weight)| {
+        for (total, channel) in sum.iter_mut().zip(color) {
+            *total += channel * weight;
+        }
+        sum
+    })
 }
 
 /// The generic window icon, drawn until an application icon is available.
@@ -259,6 +409,65 @@ mod tests {
             &[0, 0, 255, 255]
         );
         assert!(png_pixels(b"invalid image", 26).is_none());
+    }
+
+    fn encode_rgba(width: u32, height: u32, pixels: &[u8]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        let mut writer = encoder.write_header().expect("png header");
+        writer.write_image_data(pixels).expect("png data");
+        writer.finish().expect("png end");
+        bytes
+    }
+
+    #[test]
+    fn shrunk_png_icons_average_what_each_pixel_covers() {
+        // Alternating opaque white and transparent columns halve into half-transparent white,
+        // where sampling one source pixel per target pixel would keep only one of them.
+        let pixels: Vec<u8> = (0..4 * 4)
+            .flat_map(|index| {
+                if index % 2 == 0 {
+                    [255, 255, 255, 255]
+                } else {
+                    [0, 0, 0, 0]
+                }
+            })
+            .collect();
+        let shrunk = png_pixels(&encode_rgba(4, 4, &pixels), 2).expect("decoded png");
+        for pixel in shrunk.as_chunks::<4>().0 {
+            assert_eq!(pixel, &[255, 255, 255, 128]);
+        }
+        // A 3 → 2 shrink weighs the middle source column a third into each target pixel.
+        let row = [255, 0, 0, 255, 0, 0, 255, 255, 0, 255, 0, 255];
+        let shrunk = png_pixels(&encode_rgba(3, 1, &row), 2).expect("decoded png");
+        assert_eq!(&shrunk[..4], &[170, 0, 85, 255]);
+        assert_eq!(&shrunk[4..8], &[0, 170, 85, 255]);
+    }
+
+    #[test]
+    fn icon_files_larger_than_a_mebibyte_load() {
+        let size = 1024;
+        let mut state = 0x9e37_79b9_u32;
+        let pixels: Vec<u8> = (0..size * size)
+            .flat_map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                let noise = state.to_le_bytes();
+                [noise[0], noise[1], noise[2], 255]
+            })
+            .collect();
+        let bytes = encode_rgba(size, size, &pixels);
+        assert!(bytes.len() > 1_048_576);
+        let path = std::env::temp_dir().join(format!("thornyui-icon-{}.png", std::process::id()));
+        std::fs::write(&path, bytes).expect("write test icon");
+        let icon = load_icon(&path, 24);
+        std::fs::remove_file(path).expect("remove test icon");
+        assert_eq!(
+            icon.map(|icon| (icon.width(), icon.height())),
+            Some((24, 24))
+        );
     }
 
     #[test]
