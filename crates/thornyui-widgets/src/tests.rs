@@ -871,6 +871,68 @@ fn surface_scrolling_is_opt_in_and_activates_only_on_overflow() {
 }
 
 #[test]
+fn growing_the_window_pulls_a_scrolled_view_back_inside_its_content() {
+    let mut text_sys = TextSystem::bundled_only();
+    let window = WindowState {
+        focused: true,
+        ..WindowState::default()
+    };
+    let mut stack = vstack![].padding(10.0).spacing(8.0);
+    for i in 0..30 {
+        stack = stack.push(button(format!("Row {i}")).name(format!("row-{i}")));
+    }
+    let root: Element<()> = stack.into();
+    let mut ui = Ui::new(Theme::new(ThemeOptions::default()));
+    ui.resize(Size::new(300.0, 200.0), 1.0);
+    ui.set_root(decorate(
+        Decorations::frameless().overflow(Overflow::Auto),
+        root,
+        &window,
+    ));
+    ui.layout(&mut text_sys);
+    let t0 = Instant::now();
+    ui.input_at(
+        Input::PointerMoved { x: 100.0, y: 100.0 },
+        t0,
+        &mut text_sys,
+    );
+    ui.input_at(
+        Input::Scroll {
+            delta_x: 0.0,
+            delta_y: 1000.0,
+            unit: ScrollUnit::Lines,
+            source: ScrollSource::Wheel,
+            stop_x: false,
+            stop_y: false,
+            time_ms: 10,
+        },
+        t0,
+        &mut text_sys,
+    );
+    let mut t = t0;
+    for _ in 0..40 {
+        t += Duration::from_millis(16);
+        ui.animate_at(t, &mut text_sys);
+    }
+    let bottom = |ui: &Ui<()>| {
+        let row = ui.find_named("row-29").expect("row-29").1;
+        row.y + row.height
+    };
+    let gap = 200.0 - bottom(&ui);
+    assert!(gap > 0.0 && gap < 20.0, "scrolled to the end: {gap}");
+
+    // Growing the window shrinks the scroll range; the next layout must use the new end
+    // without waiting for another scroll event.
+    ui.resize(Size::new(300.0, 600.0), 1.0);
+    ui.layout(&mut text_sys);
+    assert!(
+        close(bottom(&ui), 600.0 - gap),
+        "the last row sits at the new bottom edge, not past it: {}",
+        bottom(&ui)
+    );
+}
+
+#[test]
 fn surfaces_fill_the_window_without_scrolling_by_default() {
     let mut text_sys = TextSystem::bundled_only();
     let window = WindowState {

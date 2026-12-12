@@ -1,5 +1,5 @@
 //! A scrolling list that builds only the rows it shows.
-use super::scroll_view::{handle_scroll_widget_event, scrollbar_captures_pointer};
+use super::scroll_view::{arranged_offset, handle_scroll_widget_event, scrollbar_captures_pointer};
 use crate::{
     event::Event,
     scroll::{ScrollAxes, ScrollPolicy, ScrollState, ScrollbarVisibility},
@@ -232,9 +232,7 @@ impl<M> Widget<M> for VirtualList<M> {
     fn arrange(&mut self, cx: &mut LayoutCx<'_>, bounds: Bounds) {
         self.content_size = Size::new(bounds.width, self.content_height());
         self.viewport_size = Size::new(bounds.width, bounds.height);
-        let offset = cx
-            .state::<ScrollState>()
-            .map_or(0.0, |state| state.snapped_offset(cx.scale()).1);
+        let offset = arranged_offset(cx, self.content_size, self.viewport_size).1;
         let wanted = self.visible(offset, bounds.height);
         self.build_rows(wanted, cx.id().raw(), cx.states);
         let proposal = Size::new(bounds.width, self.row_height);

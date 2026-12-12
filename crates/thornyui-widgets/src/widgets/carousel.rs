@@ -1,6 +1,6 @@
 use super::{
     Align,
-    scroll_view::{handle_scroll_widget_event, scrollbar_captures_pointer},
+    scroll_view::{arranged_offset, handle_scroll_widget_event, scrollbar_captures_pointer},
 };
 use crate::ui::StateView;
 use crate::{
@@ -177,9 +177,7 @@ impl<M> Widget<M> for Carousel<M> {
         self.content_size = Size::new(total_w, bounds.height);
         self.viewport_size = Size::new(bounds.width, bounds.height);
 
-        let ox = cx
-            .state::<ScrollState>()
-            .map_or(0.0, |state| state.snapped_offset(cx.scale()).0);
+        let ox = arranged_offset(cx, self.content_size, self.viewport_size).0;
 
         let mut x = bounds.x + self.padding - ox;
         let y_start = bounds.y + self.padding;

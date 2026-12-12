@@ -1,6 +1,6 @@
 use super::{
     Align,
-    scroll_view::{handle_scroll_widget_event, scrollbar_captures_pointer},
+    scroll_view::{arranged_offset, handle_scroll_widget_event, scrollbar_captures_pointer},
 };
 use crate::ui::StateView;
 use crate::{
@@ -162,9 +162,7 @@ impl<M> Widget<M> for ListView<M> {
         self.content_size = Size::new(bounds.width, total_h);
         self.viewport_size = Size::new(bounds.width, bounds.height);
 
-        let oy = cx
-            .state::<ScrollState>()
-            .map_or(0.0, |state| state.snapped_offset(cx.scale()).1);
+        let oy = arranged_offset(cx, self.content_size, self.viewport_size).1;
 
         let mut y = bounds.y + self.padding - oy;
         let x_start = bounds.x + self.padding;

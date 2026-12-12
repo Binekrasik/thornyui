@@ -192,18 +192,13 @@ impl<M> Widget<M> for ScrollView<M> {
         self.content_size = Size::new(child_w, child_h);
         self.viewport_size = viewport;
 
-        let (ox, oy) = cx.state::<ScrollState>().map_or((0.0, 0.0), |state| {
-            let (sx, sy) = state.snapped_offset(cx.scale());
-            let allow_x =
-                self.axes.horizontal() && (self.policy == ScrollPolicy::Always || overflow_x);
-            let allow_y =
-                self.axes.vertical() && (self.policy == ScrollPolicy::Always || overflow_y);
-            let max_x = (child_w - viewport.width).max(0.0);
-            let max_y = (child_h - viewport.height).max(0.0);
-            let ox = if allow_x { sx } else { sx.clamp(0.0, max_x) };
-            let oy = if allow_y { sy } else { sy.clamp(0.0, max_y) };
-            (ox, oy)
-        });
+        let (sx, sy) = arranged_offset(cx, self.content_size, viewport);
+        let allow_x = self.axes.horizontal() && (self.policy == ScrollPolicy::Always || overflow_x);
+        let allow_y = self.axes.vertical() && (self.policy == ScrollPolicy::Always || overflow_y);
+        let max_x = (child_w - viewport.width).max(0.0);
+        let max_y = (child_h - viewport.height).max(0.0);
+        let ox = if allow_x { sx } else { sx.clamp(0.0, max_x) };
+        let oy = if allow_y { sy } else { sy.clamp(0.0, max_y) };
 
         cx.arrange_scrolled(
             &mut self.child[0],
@@ -293,6 +288,25 @@ impl<M> Widget<M> for ScrollView<M> {
             self.viewport_size,
         )
     }
+}
+
+/// The scroll offset a container lays its content out at, snapped to physical pixels. It first
+/// gives the stored [`ScrollState`] this layout's extents, which pulls a resting offset back
+/// inside content that a resize shrank or a viewport that a resize grew. Without stored state
+/// the content is unscrolled.
+pub(crate) fn arranged_offset(cx: &mut LayoutCx<'_>, content: Size, viewport: Size) -> (f32, f32) {
+    if cx.state::<ScrollState>().is_none() {
+        return (0.0, 0.0);
+    }
+    let scale = cx.scale();
+    let state = cx.state_mut::<ScrollState>();
+    state.set_bounds(
+        content.width,
+        content.height,
+        viewport.width,
+        viewport.height,
+    );
+    state.snapped_offset(scale)
 }
 
 /// Shared hit-testing helper for overlay scrollbars.
