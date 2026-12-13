@@ -1,28 +1,32 @@
-//! Context menus: a floating panel of actions, toggles and submenus, with one highlight that
-//! glides from row to row.
+//! Context menus: a floating panel of actions, toggles and submenus whose rows light up under
+//! the pointer or keyboard.
 //!
 //! This module describes, lays out and paints a menu; the application owns its surface, input
 //! and actions. Size the panel with [`width`] and [`Layout::new`], hit test with
 //! [`Layout::row_at`] and move the keyboard selection with [`Layout::step`]. Keep one [`Motion`]
-//! per open menu, point it at the hovered or selected row with [`Motion::track`], and [`paint`]
-//! the rows every frame while [`Motion::settle`] reports motion. [`surface`] draws a plain panel
-//! under them; applications with their own material draw that instead.
+//! per open menu, point it at the hovered or selected row with [`Motion::track`] every frame,
+//! and [`paint`] the rows every frame while [`Motion::settle`] reports motion. [`surface`] draws
+//! a plain panel under them; applications with their own material draw that instead.
 //!
 //! # Look
 //!
 //! Rows sit [`PADDING`] inside the panel on every side, and their corners run concentric with
-//! the panel's: a row's radius is [`PANEL_RADIUS`] less the padding. A row is the theme's control
-//! height. A separator is a hairline with [`SEPARATOR_SPACE`] above and below it. Leading icons
-//! are [`ICON`] logical pixels square and outlined: 16-unit SVGs with 1-unit strokes and round
-//! caps and joins, like the submenu chevron drawn here. A toggle ends in a small switch that
-//! shows its state either way.
+//! the panel's: a row's radius is [`PANEL_RADIUS`] less the padding. Rows are compact: shorter
+//! than the theme's controls, with slightly smaller text. A separator is a hairline with
+//! [`SEPARATOR_SPACE`] above and below it. Leading icons are [`ICON`] logical pixels square and
+//! outlined: 16-unit SVGs with 1-unit strokes and round caps and joins, like the submenu chevron
+//! drawn here. A toggle ends in a switch like the library's switch control, a little smaller,
+//! that shows its state either way. A destructive row lights up a deep, muted red rather than
+//! the theme's pure destructive color, so it reads as serious without glaring.
 //!
 //! # Motion
 //!
-//! Rows fade and rise into place one after another as the menu opens. The highlight springs to
-//! the row under the pointer or keyboard instead of jumping there, turns the destructive color
-//! over a destructive row, darkens while pressed, and nudges a submenu's chevron toward the side
-//! the submenu opens on. With reduced motion every change is immediate.
+//! Rows fade and rise into place one after another as the menu opens. Each row fades its own
+//! highlight in and out where it stands, so moving from row to row cross-fades instead of
+//! sliding one highlight along. A held press darkens the row, the keyboard's row is outlined,
+//! a lit submenu row's chevron leans toward the side the submenu opens on, and a toggle's knob
+//! slides across when its state changes while the menu stays open. With reduced motion every
+//! change is immediate.
 use crate::{
     Glyphs, Icon, Rgba,
     anim::{Animated, Curve, Easing, Spring, Transition, lerp},
@@ -32,7 +36,7 @@ use crate::{
     images::Image,
     scene::{Quad, Scene},
     text::{FontWeight, TextSystem},
-    theme::{LINE_HEIGHT, PANEL_RADIUS, TEXT_CAPTION, TEXT_CONTROL, Theme},
+    theme::{LINE_HEIGHT, PANEL_RADIUS, TEXT_CAPTION, Theme},
 };
 use std::{
     sync::Arc,
@@ -40,43 +44,52 @@ use std::{
 };
 
 /// Space between the panel's edge and its rows, on every side.
-pub const PADDING: f32 = 5.0;
+pub const PADDING: f32 = 4.0;
 /// Space above and below a separator's hairline.
-pub const SEPARATOR_SPACE: f32 = 4.0;
-/// Side of a leading icon, a submenu chevron and a toggle tick.
+pub const SEPARATOR_SPACE: f32 = 3.0;
+/// Side of a leading icon and a submenu chevron.
 pub const ICON: f32 = 16.0;
+/// Base text size of a row's label, slightly smaller than a control's.
+const TEXT: f32 = 13.0;
 /// Space between a row's edge and its content.
-const ROW_INSET: f32 = 10.0;
+const ROW_INSET: f32 = 8.0;
 /// Space between a row's icon, label and trailing mark.
-const CONTENT_GAP: f32 = 10.0;
+const CONTENT_GAP: f32 = 8.0;
 /// The weight of a row's detail text.
 const DETAIL_WEIGHT: FontWeight = FontWeight::NORMAL;
-/// A toggle's switch: its track and the knob inside it, a small copy of the switch control.
-const SWITCH_WIDTH: f32 = 28.0;
-const SWITCH_HEIGHT: f32 = 16.0;
-const SWITCH_KNOB: f32 = 10.0;
+/// A toggle's switch: its track and the knob inside it, two pixels smaller each way than the
+/// library's switch control.
+const SWITCH_WIDTH: f32 = 38.0;
+const SWITCH_HEIGHT: f32 = 18.0;
+const SWITCH_KNOB: f32 = 13.0;
 /// Narrowest and widest panel at the default text size; both grow with the text size.
-const MIN_WIDTH: u32 = 176;
-const MAX_WIDTH: u32 = 360;
-/// How far a highlighted row's chevron leans toward its submenu.
+const MIN_WIDTH: u32 = 156;
+const MAX_WIDTH: u32 = 320;
+/// How far a lit row's chevron leans toward its submenu.
 const NUDGE: f32 = 2.0;
 /// How far a row rises while it fades in as the menu opens.
 const ENTRY_RISE: f32 = 4.0;
 /// How long one row takes to fade in, and how much later each row starts than the one above.
-const ENTRY: Duration = Duration::from_millis(170);
-const ENTRY_STAGGER: Duration = Duration::from_millis(18);
+const ENTRY: Duration = Duration::from_millis(180);
+const ENTRY_STAGGER: Duration = Duration::from_millis(16);
 /// Rows past this many start together, so long menus don't trickle in.
 const ENTRY_STAGGERED_ROWS: u32 = 6;
+/// The highlight of a destructive row.
+const DANGER: Rgba = rgba(0xc4_3e_3e_ff);
+/// The darkening of a pressed destructive row.
+const DANGER_PRESSED: Rgba = rgba(0x0000_0024);
 
-const GLIDE: Transition = Transition::spring(Spring::from_response(0.2, 0.86));
-const FADE_IN: Transition = Transition::timed(Duration::from_millis(90), Easing::Out(Curve::Cubic));
-const FADE_OUT: Transition =
-    Transition::timed(Duration::from_millis(160), Easing::Out(Curve::Cubic));
-const TINT: Transition = Transition::timed(Duration::from_millis(140), Easing::STANDARD);
+const LIGHT_UP: Transition =
+    Transition::timed(Duration::from_millis(90), Easing::Out(Curve::Cubic));
+const LIGHT_DOWN: Transition =
+    Transition::timed(Duration::from_millis(200), Easing::Out(Curve::Cubic));
 const PRESS_DOWN: Transition =
     Transition::timed(Duration::from_millis(60), Easing::Out(Curve::Cubic));
-const PRESS_UP: Transition = Transition::spring(Spring::from_response(0.22, 0.9));
-const NUDGE_SPRING: Transition = Transition::spring(Spring::from_response(0.26, 0.55));
+const PRESS_UP: Transition = Transition::spring(Spring::from_response(0.24, 1.0));
+const NUDGE_MOTION: Transition = Transition::spring(Spring::from_response(0.28, 0.9));
+/// How a toggle's knob slides to its new state, as the library's switch control does.
+const TOGGLE_MOTION: Transition =
+    Transition::timed(Duration::from_millis(350), Easing::Out(Curve::Expo));
 
 const CHEVRON_RIGHT: Icon = Icon::new(
     "menu-chevron-right",
@@ -87,12 +100,22 @@ const CHEVRON_LEFT: Icon = Icon::new(
     include_bytes!("../assets/glyphs/menu-chevron-left.svg"),
 );
 
+/// The height of one selectable row under `theme`: shorter than a control, with room for the
+/// label's line.
+fn row_height(theme: &Theme) -> f32 {
+    let compact = theme
+        .control_height()
+        .saturating_sub(6)
+        .max(theme.line_height(TEXT) + 6);
+    coordinate(compact)
+}
+
 /// What a row is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     /// Runs something and closes the menu.
     Action,
-    /// Turns a setting on or off; a small switch shows which.
+    /// Turns a setting on or off; a switch shows which.
     Toggle(bool),
     /// Opens another menu beside this one; a chevron points to it.
     Submenu,
@@ -170,7 +193,7 @@ impl<'a> Item<'a> {
         Self::new(Kind::Action, label)
     }
 
-    /// A toggle row, ticked while `on`.
+    /// A toggle row, switched on while `on`.
     pub fn toggle(label: &'a str, on: bool) -> Self {
         Self::new(Kind::Toggle(on), label)
     }
@@ -220,7 +243,7 @@ impl<'a> Item<'a> {
 /// The panel width that fits every label of `items` at `theme`'s text size, without cutting any
 /// short until the widest allowed panel.
 pub fn width(theme: &Theme, text: &mut TextSystem, items: &[Item<'_>]) -> u32 {
-    let size = theme.text(TEXT_CONTROL);
+    let size = theme.text(TEXT);
     let detail_size = theme.text(TEXT_CAPTION);
     let widest = items
         .iter()
@@ -281,7 +304,7 @@ impl Layout {
         scroll: usize,
     ) -> Self {
         let kinds: Vec<Kind> = kinds.into_iter().collect();
-        let row_height = coordinate(theme.control_height());
+        let row_height = row_height(theme);
         let row_width = (coordinate(width) - PADDING * 2.0).max(0.0);
         let mut y = PADDING;
         let rows = kinds
@@ -421,19 +444,55 @@ fn layout_pixels(length: f32) -> u32 {
     length.max(0.0).ceil() as u32
 }
 
-/// The motion of one open menu: its rows' entrance and the highlight that follows the pointer
-/// or keyboard.
+/// The motion of one open menu: its rows' entrance, and each row's highlight, press, outline,
+/// chevron and switch.
 #[derive(Clone, Debug)]
 pub struct Motion {
     opened: Instant,
     reduced: bool,
     target: Option<usize>,
-    top: Animated<f32>,
-    height: Animated<f32>,
-    alpha: Animated<f32>,
-    danger: Animated<f32>,
+    keyboard: bool,
+    pressed: bool,
+    rows: Vec<RowMotion>,
+}
+
+/// What moves in one row.
+#[derive(Clone, Debug, Default)]
+struct RowMotion {
+    /// The highlight, from 0 dark to 1 lit.
+    lit: Animated<f32>,
+    /// The darkening of a held press.
     press: Animated<f32>,
+    /// The keyboard's outline.
+    outline: Animated<f32>,
+    /// How far the submenu chevron leans, from 0 to 1.
     nudge: Animated<f32>,
+    /// The switch's knob, from 0 off to 1 on; `None` until the row first shows a toggle.
+    on: Option<Animated<f32>>,
+}
+
+impl RowMotion {
+    fn values(&mut self) -> impl Iterator<Item = &mut Animated<f32>> {
+        [
+            &mut self.lit,
+            &mut self.press,
+            &mut self.outline,
+            &mut self.nudge,
+        ]
+        .into_iter()
+        .chain(self.on.as_mut())
+    }
+}
+
+/// How one row draws in one frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct RowLevels {
+    lit: f32,
+    press: f32,
+    outline: f32,
+    nudge: f32,
+    /// The switch's knob, if the row has shown a toggle.
+    on: Option<f32>,
 }
 
 impl Motion {
@@ -443,115 +502,76 @@ impl Motion {
             opened: now,
             reduced: reduced_motion,
             target: None,
-            top: Animated::new(0.0),
-            height: Animated::new(0.0),
-            alpha: Animated::new(0.0),
-            danger: Animated::new(0.0),
-            press: Animated::new(0.0),
-            nudge: Animated::new(0.0),
+            keyboard: false,
+            pressed: false,
+            rows: Vec::new(),
         }
     }
 
-    /// The row the highlight is on or heading for.
+    /// The row lit, if any.
     pub const fn target(&self) -> Option<usize> {
         self.target
     }
 
-    /// Sends the highlight to row `target` of `layout`, or fades it out for `None`.
+    /// Lights row `target` of `layout` and lets every other row fade out; `None` lights none.
     ///
-    /// Call it with the current row every frame: the same row leaves the motion running, and a
-    /// row that moved, such as after a scroll, is followed. `destructive` tints the highlight.
-    pub fn track(
-        &mut self,
-        layout: &Layout,
-        target: Option<usize>,
-        destructive: bool,
-        submenu: bool,
-        now: Instant,
-    ) {
-        let row = target.and_then(|index| layout.row(index));
-        let Some(row) = row else {
-            self.target = None;
-            self.fade(0.0, now);
-            self.move_nudge(0.0, now);
-            self.set_pressed(false, now);
-            return;
-        };
-        let changed = self.target != target;
-        // From nothing, the highlight appears where it is needed instead of flying in.
-        if self.alpha.value(now) <= 0.01 || self.reduced {
-            self.top.snap(row.y);
-            self.height.snap(row.height);
-            self.danger.snap(f32::from(u8::from(destructive)));
-        } else {
-            self.top.animate_to(row.y, &GLIDE, now);
-            self.height.animate_to(row.height, &GLIDE, now);
-            self.tint(f32::from(u8::from(destructive)), now);
-        }
-        if changed {
-            self.press.snap(0.0);
-            self.nudge.snap(0.0);
-        }
+    /// Call it every frame with the current row and layout: the same row leaves its motion
+    /// running, and a toggle whose state changed in the layout slides its knob over. `keyboard`
+    /// says the keyboard moved to the row last, which outlines it for keyboard users.
+    pub fn track(&mut self, layout: &Layout, target: Option<usize>, keyboard: bool, now: Instant) {
+        let target = target.filter(|&index| layout.row(index).is_some());
         self.target = target;
-        self.fade(1.0, now);
-        self.move_nudge(f32::from(u8::from(submenu)), now);
+        self.keyboard = keyboard;
+        self.rows.resize_with(layout.len(), RowMotion::default);
+        let (reduced, pressed) = (self.reduced, self.pressed);
+        for (index, (row, kind)) in self.rows.iter_mut().zip(&layout.kinds).enumerate() {
+            let lit = target == Some(index);
+            let light = if lit { &LIGHT_UP } else { &LIGHT_DOWN };
+            move_to(&mut row.lit, level(lit), light, reduced, now);
+            let press = if lit && pressed {
+                &PRESS_DOWN
+            } else {
+                &PRESS_UP
+            };
+            move_to(&mut row.press, level(lit && pressed), press, reduced, now);
+            move_to(
+                &mut row.outline,
+                level(lit && keyboard),
+                &LIGHT_UP,
+                reduced,
+                now,
+            );
+            let leaning = lit && *kind == Kind::Submenu;
+            move_to(&mut row.nudge, level(leaning), &NUDGE_MOTION, reduced, now);
+            if let Kind::Toggle(on) = *kind {
+                match &mut row.on {
+                    Some(knob) => move_to(knob, level(on), &TOGGLE_MOTION, reduced, now),
+                    None => row.on = Some(Animated::new(level(on))),
+                }
+            }
+        }
     }
 
-    /// Darkens the highlight while the pointer holds it down.
+    /// Darkens the lit row while the pointer holds it down.
     pub fn set_pressed(&mut self, pressed: bool, now: Instant) {
-        let target = f32::from(u8::from(pressed));
-        if self.reduced {
-            self.press.snap(target);
-        } else {
+        self.pressed = pressed;
+        let reduced = self.reduced;
+        if let Some(row) = self.target.and_then(|index| self.rows.get_mut(index)) {
             let transition = if pressed { &PRESS_DOWN } else { &PRESS_UP };
-            self.press.animate_to(target, transition, now);
+            move_to(&mut row.press, level(pressed), transition, reduced, now);
         }
     }
 
     /// Drops finished motion; returns whether anything is still moving at `now`.
     pub fn settle(&mut self, now: Instant) -> bool {
         let mut active = false;
-        for value in [
-            &mut self.top,
-            &mut self.height,
-            &mut self.alpha,
-            &mut self.danger,
-            &mut self.press,
-            &mut self.nudge,
-        ] {
-            active |= value.settle(now);
+        for row in &mut self.rows {
+            for value in row.values() {
+                active |= value.settle(now);
+            }
         }
         let entrance = ENTRY + ENTRY_STAGGER * ENTRY_STAGGERED_ROWS;
         active || (!self.reduced && now.saturating_duration_since(self.opened) < entrance)
-    }
-
-    fn fade(&mut self, target: f32, now: Instant) {
-        if self.reduced {
-            self.alpha.snap(target);
-        } else {
-            let transition = if target > self.alpha.target() {
-                &FADE_IN
-            } else {
-                &FADE_OUT
-            };
-            self.alpha.animate_to(target, transition, now);
-        }
-    }
-
-    fn tint(&mut self, target: f32, now: Instant) {
-        if self.reduced {
-            self.danger.snap(target);
-        } else {
-            self.danger.animate_to(target, &TINT, now);
-        }
-    }
-
-    fn move_nudge(&mut self, target: f32, now: Instant) {
-        if self.reduced {
-            self.nudge.snap(target);
-        } else {
-            self.nudge.animate_to(target, &NUDGE_SPRING, now);
-        }
     }
 
     /// Row `index`'s entrance at `now`: its opacity and how far below its place it still is.
@@ -570,38 +590,36 @@ impl Motion {
         (eased, (1.0 - eased) * ENTRY_RISE)
     }
 
-    fn highlight(&self, now: Instant) -> Highlight {
-        Highlight {
-            top: self.top.value(now),
-            height: self.height.value(now).max(0.0),
-            alpha: self.alpha.value(now).clamp(0.0, 1.0),
-            danger: self.danger.value(now).clamp(0.0, 1.0),
-            press: self.press.value(now).clamp(0.0, 1.0),
-            nudge: self.nudge.value(now),
-        }
+    /// Row `index`'s levels at `now`; a row never tracked is dark.
+    fn levels(&self, index: usize, now: Instant) -> RowLevels {
+        self.rows
+            .get(index)
+            .map_or_else(RowLevels::default, |row| RowLevels {
+                lit: row.lit.value(now).clamp(0.0, 1.0),
+                press: row.press.value(now).clamp(0.0, 1.0),
+                outline: row.outline.value(now).clamp(0.0, 1.0),
+                nudge: row.nudge.value(now),
+                on: row.on.as_ref().map(|knob| knob.value(now)),
+            })
     }
 }
 
-/// The highlight as sampled for one frame.
-#[derive(Clone, Copy, Debug)]
-struct Highlight {
-    top: f32,
-    height: f32,
-    alpha: f32,
-    danger: f32,
-    press: f32,
-    nudge: f32,
+fn level(on: bool) -> f32 {
+    f32::from(u8::from(on))
 }
 
-impl Highlight {
-    /// How much of `row` the highlight covers, from 0 to 1, times its opacity.
-    fn coverage(&self, row: Bounds) -> f32 {
-        if row.height <= 0.0 {
-            return 0.0;
-        }
-        let overlap =
-            (row.bottom().min(self.top + self.height) - row.y.max(self.top)).clamp(0.0, row.height);
-        overlap / row.height * self.alpha
+/// Moves `value` toward `target` along `transition`, or straight there with `reduced` motion.
+fn move_to(
+    value: &mut Animated<f32>,
+    target: f32,
+    transition: &Transition,
+    reduced: bool,
+    now: Instant,
+) {
+    if reduced {
+        value.snap(target);
+    } else {
+        value.animate_to(target, transition, now);
     }
 }
 
@@ -621,13 +639,11 @@ pub struct Frame<'a> {
     pub layout: &'a Layout,
     /// The menu's motion.
     pub motion: &'a Motion,
-    /// Whether the keyboard moved the highlight last, which outlines it for keyboard users.
-    pub keyboard: bool,
     /// The frame's time.
     pub now: Instant,
 }
 
-/// Paints `items`, laid out by `frame.layout`, and the highlight over them.
+/// Paints `items`, laid out by `frame.layout`, each with its own highlight.
 ///
 /// Draw the panel first. Rows past the end of `items` are left empty.
 pub fn paint(
@@ -642,10 +658,8 @@ pub fn paint(
         origin: (ox, oy),
         layout,
         motion,
-        keyboard,
         now,
     } = frame;
-    let highlight = motion.highlight(now);
     let leading_column = items.iter().any(|item| item.leading != Leading::None);
     let rtl = theme.is_rtl();
     let viewport = layout.viewport();
@@ -655,31 +669,6 @@ pub fn paint(
         viewport.width,
         viewport.height,
     ));
-
-    if highlight.alpha > 0.0 {
-        let bounds = Bounds::new(
-            ox + viewport.x,
-            oy + highlight.top,
-            viewport.width,
-            highlight.height,
-        );
-        let radius = coordinate(PANEL_RADIUS) - PADDING;
-        let fill = lerp(theme.hover, theme.destructive, highlight.danger);
-        scene.quad(Quad::filled(bounds, faded(fill, highlight.alpha)).rounded(radius));
-        if highlight.press > 0.0 {
-            let pressed = faded(theme.pressed, highlight.press * highlight.alpha);
-            scene.quad(Quad::filled(bounds, pressed).rounded(radius));
-        }
-        if keyboard {
-            let edge = faded(theme.focus, highlight.alpha);
-            scene.quad(
-                Quad::filled(bounds, Rgba::TRANSPARENT)
-                    .border(1.0, edge)
-                    .rounded(radius),
-            );
-        }
-    }
-
     for (index, local) in layout.visible() {
         let Some(item) = items.get(index) else {
             break;
@@ -702,12 +691,8 @@ pub fn paint(
             );
             scene.fill(line, theme.outline);
         } else {
-            let lit = highlight.coverage(local);
-            let on_danger = if item.destructive {
-                lit * highlight.danger
-            } else {
-                0.0
-            };
+            let levels = motion.levels(index, now);
+            paint_highlight(scene, theme, item, row, levels);
             paint_row(
                 scene,
                 text,
@@ -718,13 +703,7 @@ pub fn paint(
                 RowLook {
                     leading_column,
                     rtl,
-                    lit,
-                    on_danger,
-                    nudge: if motion.target == Some(index) {
-                        highlight.nudge * NUDGE
-                    } else {
-                        0.0
-                    },
+                    levels,
                 },
             );
         }
@@ -740,12 +719,43 @@ pub fn paint(
 struct RowLook {
     leading_column: bool,
     rtl: bool,
-    /// How much the highlight covers the row.
-    lit: f32,
-    /// How much of that is the destructive highlight.
-    on_danger: f32,
-    /// How far the chevron leans toward the submenu.
-    nudge: f32,
+    levels: RowLevels,
+}
+
+/// `row`'s highlight, press and keyboard outline at `levels`.
+fn paint_highlight(
+    scene: &mut Scene,
+    theme: &Theme,
+    item: &Item<'_>,
+    row: Bounds,
+    levels: RowLevels,
+) {
+    let RowLevels {
+        lit,
+        press,
+        outline,
+        ..
+    } = levels;
+    if lit <= 0.0 {
+        return;
+    }
+    let radius = coordinate(PANEL_RADIUS) - PADDING;
+    let (fill, pressed) = if item.destructive {
+        (DANGER, DANGER_PRESSED)
+    } else {
+        (theme.hover, theme.pressed)
+    };
+    scene.quad(Quad::filled(row, faded(fill, lit)).rounded(radius));
+    if press > 0.0 {
+        scene.quad(Quad::filled(row, faded(pressed, press * lit)).rounded(radius));
+    }
+    if outline > 0.0 {
+        scene.quad(
+            Quad::filled(row, Rgba::TRANSPARENT)
+                .border(1.0, faded(theme.focus, outline))
+                .rounded(radius),
+        );
+    }
 }
 
 fn paint_row(
@@ -757,12 +767,14 @@ fn paint_row(
     row: Bounds,
     look: RowLook,
 ) {
+    let lit = look.levels.lit;
+    let on_danger = if item.destructive { lit } else { 0.0 };
     let white = rgba(0xffff_ffff);
-    let label_color = lerp(theme.text_primary, white, look.on_danger);
+    let label_color = lerp(theme.text_primary, white, on_danger);
     let icon_color = lerp(
-        lerp(theme.text_secondary, theme.text_primary, look.lit),
+        lerp(theme.text_secondary, theme.text_primary, lit),
         white,
-        look.on_danger,
+        on_danger,
     );
     let mut start = row.x + ROW_INSET;
     let mut end = row.right() - ROW_INSET;
@@ -792,17 +804,19 @@ fn paint_row(
     match item.kind {
         Kind::Submenu => {
             let slot = take(false, ICON);
+            let nudge = look.levels.nudge * NUDGE;
             let (icon, lean) = if look.rtl {
-                (CHEVRON_LEFT, -look.nudge)
+                (CHEVRON_LEFT, -nudge)
             } else {
-                (CHEVRON_RIGHT, look.nudge)
+                (CHEVRON_RIGHT, nudge)
             };
             let slot = Bounds::new(slot.x + lean, slot.y, slot.width, slot.height);
             draw_icon(scene, glyphs, icon, slot, icon_color);
         }
         Kind::Toggle(on) => {
             let slot = take(false, SWITCH_WIDTH);
-            paint_switch(scene, theme, slot, on, look.rtl);
+            let knob = look.levels.on.unwrap_or(level(on));
+            paint_switch(scene, theme, slot, knob, look.rtl);
         }
         Kind::Action | Kind::Separator => {}
     }
@@ -812,7 +826,7 @@ fn paint_row(
         let slot = take(false, width);
         let shaped = text.shape(item.detail, size, DETAIL_WEIGHT, scene.scale());
         let y = slot.y + (slot.height - size * LINE_HEIGHT) / 2.0;
-        let color = lerp(theme.text_secondary, white, look.on_danger);
+        let color = lerp(theme.text_secondary, white, on_danger);
         scene.text(&shaped, slot.right() - shaped.width(), y, color);
     }
     let label_bounds = Bounds::new(start, row.y, (end - start).max(0.0), row.height);
@@ -822,14 +836,14 @@ fn paint_row(
         theme,
         label_bounds,
         item.label,
-        TEXT_CONTROL,
+        TEXT,
         label_color,
     );
 }
 
-/// A toggle's switch, centred in `slot`: an outlined track with a muted knob at the start while
-/// off, an accent track with the knob at the end while on.
-fn paint_switch(scene: &mut Scene, theme: &Theme, slot: Bounds, on: bool, rtl: bool) {
+/// A toggle's switch, centred in `slot` with its knob `on` of the way from off to on: the
+/// control fill while off, filling with the accent as the knob slides to the end.
+fn paint_switch(scene: &mut Scene, theme: &Theme, slot: Bounds, on: f32, rtl: bool) {
     let track = Bounds::new(
         slot.x + (slot.width - SWITCH_WIDTH) / 2.0,
         slot.y + (slot.height - SWITCH_HEIGHT) / 2.0,
@@ -837,24 +851,23 @@ fn paint_switch(scene: &mut Scene, theme: &Theme, slot: Bounds, on: bool, rtl: b
         SWITCH_HEIGHT,
     );
     let round = SWITCH_HEIGHT / 2.0;
-    if on {
-        scene.quad(Quad::filled(track, theme.accent).rounded(round));
-    } else {
-        scene.quad(
-            Quad::filled(track, Rgba::TRANSPARENT)
-                .border(1.0, theme.control_border)
-                .rounded(round),
-        );
+    let shown = on.clamp(0.0, 1.0);
+    if shown < 1.0 {
+        scene.quad(Quad::filled(track, theme.control_fill).rounded(round));
     }
+    if shown > 0.0 {
+        scene.quad(Quad::filled(track, faded(theme.accent, shown)).rounded(round));
+    }
+    // The knob sits at the end edge when on, which is the left in right-to-left text.
     let inset = (SWITCH_HEIGHT - SWITCH_KNOB) / 2.0;
-    let at_end = on != rtl;
-    let knob_x = if at_end {
-        track.right() - inset - SWITCH_KNOB
+    let travel = SWITCH_WIDTH - 2.0 * inset - SWITCH_KNOB;
+    let knob_x = if rtl {
+        track.right() - inset - SWITCH_KNOB - travel * on
     } else {
-        track.x + inset
+        track.x + inset + travel * on
     };
     let knob = Bounds::new(knob_x, track.y + inset, SWITCH_KNOB, SWITCH_KNOB);
-    let color = if on { theme.knob } else { theme.knob_off };
+    let color = lerp(theme.knob_off, theme.knob, shown);
     scene.quad(Quad::filled(knob, color).rounded(SWITCH_KNOB / 2.0));
 }
 
@@ -906,7 +919,8 @@ mod tests {
     #[test]
     fn rows_stack_inside_an_even_padding_and_separators_are_thin() {
         let theme = theme();
-        let row = coordinate(theme.control_height());
+        let row = row_height(&theme);
+        assert!(row < coordinate(theme.control_height()), "rows are compact");
         let layout = Layout::new(&theme, kinds(), 200, 1000, 0);
         let separator = SEPARATOR_SPACE * 2.0 + 1.0;
         let natural = PADDING * 2.0 + row * 4.0 + separator;
@@ -951,7 +965,7 @@ mod tests {
     #[test]
     fn tall_menus_scroll_by_whole_rows_and_reveal_the_selection() {
         let theme = theme();
-        let row = theme.control_height();
+        let row = layout_pixels(row_height(&theme));
         let height = row * 3 + 10;
         let layout = Layout::new(&theme, vec![Kind::Action; 10], 200, height, 0);
         assert_eq!(layout.size().1, height);
@@ -992,28 +1006,69 @@ mod tests {
     }
 
     #[test]
-    fn the_highlight_appears_in_place_then_glides_and_fades_out() {
+    fn each_row_fades_its_own_highlight_in_and_out() {
         let theme = theme();
         let layout = Layout::new(&theme, kinds(), 200, 1000, 0);
         let start = Instant::now();
         let mut motion = Motion::new(start, false);
-        motion.track(&layout, Some(0), false, false, start);
-        let first = layout.row(0).expect("row");
-        assert!((motion.highlight(start).top - first.y).abs() < f32::EPSILON);
-        let later = start + Duration::from_millis(300);
-        motion.track(&layout, Some(3), true, true, later);
-        let midway = motion.highlight(later + Duration::from_millis(40));
-        let fourth = layout.row(3).expect("row");
-        assert!(midway.top > first.y && midway.top < fourth.y, "{midway:?}");
-        assert!(midway.danger > 0.0 && midway.danger < 1.0);
-        let settled = later + Duration::from_millis(900);
+        motion.track(&layout, Some(0), false, start);
+        let lit = start + Duration::from_millis(300);
+        motion.track(&layout, Some(0), false, lit);
+        assert!((motion.levels(0, lit).lit - 1.0).abs() < 0.01);
+        motion.track(&layout, Some(3), true, lit);
+        let midway = lit + Duration::from_millis(40);
+        let (left, arriving) = (motion.levels(0, midway), motion.levels(3, midway));
+        assert!(left.lit > 0.0 && left.lit < 1.0, "{left:?}");
+        assert!(arriving.lit > 0.0 && arriving.lit < 1.0, "{arriving:?}");
+        assert!(motion.levels(1, midway).lit.abs() < f32::EPSILON);
+        let settled = lit + Duration::from_millis(900);
         assert!(!motion.settle(settled));
-        let rest = motion.highlight(settled);
-        assert!((rest.top - fourth.y).abs() < 0.5);
-        assert!((rest.nudge - 1.0).abs() < 0.01);
-        motion.track(&layout, None, false, false, settled);
+        let rest = motion.levels(3, settled);
+        assert!((rest.lit - 1.0).abs() < 0.01 && (rest.outline - 1.0).abs() < 0.01);
+        assert!((rest.nudge - 1.0).abs() < 0.01, "the chevron leans");
+        assert!(motion.levels(0, settled).lit.abs() < 0.01);
+        motion.track(&layout, None, false, settled);
         assert!(motion.settle(settled + Duration::from_millis(50)));
-        assert!(motion.highlight(settled + Duration::from_millis(400)).alpha <= 0.0);
+        assert!(motion.levels(3, settled + Duration::from_millis(400)).lit <= 0.0);
+    }
+
+    #[test]
+    fn a_press_darkens_only_the_lit_row() {
+        let theme = theme();
+        let layout = Layout::new(&theme, kinds(), 200, 1000, 0);
+        let start = Instant::now();
+        let mut motion = Motion::new(start, true);
+        motion.track(&layout, Some(1), false, start);
+        motion.set_pressed(true, start);
+        assert!((motion.levels(1, start).press - 1.0).abs() < f32::EPSILON);
+        motion.track(&layout, Some(3), false, start);
+        assert!(motion.levels(1, start).press.abs() < f32::EPSILON);
+        assert!((motion.levels(3, start).press - 1.0).abs() < f32::EPSILON);
+        motion.set_pressed(false, start);
+        assert!(motion.levels(3, start).press.abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn a_toggled_switch_slides_its_knob_across() {
+        let theme = theme();
+        let off = Layout::new(&theme, [Kind::Toggle(false)], 200, 1000, 0);
+        let on = Layout::new(&theme, [Kind::Toggle(true)], 200, 1000, 0);
+        let start = Instant::now();
+        let mut motion = Motion::new(start, false);
+        motion.track(&off, Some(0), false, start);
+        assert_eq!(motion.levels(0, start).on, Some(0.0), "starts in place");
+        let flipped = start + Duration::from_millis(500);
+        motion.track(&on, Some(0), false, flipped);
+        let knob = motion.levels(0, flipped + Duration::from_millis(60)).on;
+        assert!(
+            knob.is_some_and(|knob| knob > 0.0 && knob < 1.0),
+            "{knob:?}"
+        );
+        let knob = motion.levels(0, flipped + Duration::from_secs(1)).on;
+        assert!(
+            knob.is_some_and(|knob| (knob - 1.0).abs() < 0.01),
+            "{knob:?}"
+        );
     }
 
     #[test]
@@ -1032,7 +1087,7 @@ mod tests {
     }
 
     #[test]
-    fn painting_draws_the_highlight_under_the_rows() {
+    fn painting_lights_the_row_under_its_content() {
         let theme = theme();
         let mut text = TextSystem::bundled_only();
         let mut glyphs = Glyphs::new();
@@ -1046,7 +1101,7 @@ mod tests {
         let layout = Layout::new(&theme, items.iter().map(|item| item.kind), 200, 1000, 0);
         let start = Instant::now();
         let mut motion = Motion::new(start, true);
-        motion.track(&layout, Some(2), false, false, start);
+        motion.track(&layout, Some(2), false, start);
         paint(
             &mut scene,
             &mut text,
@@ -1057,21 +1112,32 @@ mod tests {
                 origin: (10.0, 20.0),
                 layout: &layout,
                 motion: &motion,
-                keyboard: false,
                 now: start,
             },
         );
         let row = layout.row(2).expect("row");
-        let first = scene
+        let quads: Vec<_> = scene
             .primitives()
             .iter()
-            .find_map(|primitive| match primitive {
+            .filter_map(|primitive| match primitive {
                 Primitive::Quad { quad, .. } => Some(quad),
                 _ => None,
             })
-            .expect("the highlight is a box");
-        assert_eq!(first.fill, theme.hover);
-        assert!((first.bounds.y - (20.0 + row.y)).abs() < f32::EPSILON);
+            .collect();
+        let highlight = quads
+            .iter()
+            .position(|quad| quad.fill == theme.hover)
+            .expect("the lit row has a highlight");
+        assert!((quads[highlight].bounds.y - (20.0 + row.y)).abs() < f32::EPSILON);
+        let track = quads
+            .iter()
+            .position(|quad| quad.fill == theme.accent)
+            .expect("the switch is on");
+        assert!(track > highlight, "the switch draws over the highlight");
+        assert!(
+            (quads[track].bounds.width - SWITCH_WIDTH).abs() < f32::EPSILON
+                && (quads[track].bounds.height - SWITCH_HEIGHT).abs() < f32::EPSILON
+        );
         let masks = scene
             .primitives()
             .iter()
