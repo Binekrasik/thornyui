@@ -648,6 +648,8 @@ impl<M: 'static> Widget<M> for Motion<M> {
                 appear.animate_to(Pose::REST, &enter.transition, now);
             }
             state.appear = Some(appear);
+        } else if reduce_motion && let Some(appear) = &mut state.appear {
+            appear.snap(Pose::REST);
         }
         let (pose, posing) = self.pose_at(&mut state, cx, slot, presence);
         moving |= posing;
@@ -681,8 +683,10 @@ impl<M: 'static> Widget<M> for Motion<M> {
             slot.width + snap_to_pixels(shown.width - layout.width, scale),
             slot.height + snap_to_pixels(shown.height - layout.height, scale),
         );
+        let needs_exit_report =
+            self.hidden && self.on_hidden.is_some() && !state.exited && !presence_moving;
         *cx.state_mut::<MotionState>() = state;
-        if moving {
+        if moving || needs_exit_report {
             cx.request_animation_frame();
         }
         if presence_moving && self.collapse {
@@ -1412,5 +1416,48 @@ mod tests {
             Some([0xe0, 0x40, 0x40, 0xff]),
             "ListView must not cull a Motion item whose animated reach is inside the viewport"
         );
+    }
+
+    #[test]
+    fn on_hidden_fires_with_reduced_motion_and_instant_presence() {
+        let mut rig = Rig::new(rows(false), 1.0);
+        rig.ui.set_reduce_motion(true);
+        rig.rebuild(rows(true));
+        rig.at(16);
+        assert_eq!(rig.ui.take_messages(), [Message::Hidden]);
+        rig.at(32);
+        assert_eq!(rig.ui.take_messages(), Vec::<Message>::new());
+        assert!(!rig.ui.is_animating());
+
+        // Instant presence without reduced motion also reports once.
+        let instant = |hidden: bool| -> Element<Message> {
+            motion(text("Gone"))
+                .hidden(hidden)
+                .presence(Transition::Instant)
+                .on_hidden(|| Message::Hidden)
+                .into()
+        };
+        let mut rig = Rig::new(instant(false), 1.0);
+        rig.rebuild(instant(true));
+        rig.at(16);
+        assert_eq!(rig.ui.take_messages(), [Message::Hidden]);
+        rig.at(32);
+        assert!(!rig.ui.is_animating());
+    }
+
+    #[test]
+    fn reduced_motion_mid_entrance_snaps_appear() {
+        let view = || -> Element<Message> {
+            motion(text("Hello"))
+                .enter(Enter::fade(Transition::millis(200)))
+                .name("hello")
+        };
+        let mut rig = Rig::new(view(), 1.0);
+        rig.at(50);
+        assert!(rig.painted_opacity("hello") < 0.9);
+        rig.ui.set_reduce_motion(true);
+        rig.at(66);
+        assert_eq!(rig.painted_opacity("hello"), 1.0);
+        assert!(!rig.ui.is_animating());
     }
 }

@@ -904,12 +904,31 @@ struct Layer<V> {
     start: Instant,
     from: V,
     velocity: V,
+    /// Whether this layer holds back a target change from [`Animated::animate_to`], rather than
+    /// an independent [`Animated::displace`] or [`Animated::impulse`].
+    retarget: bool,
     motion: LayerMotion,
 }
 
 impl<V: Vector> Layer<V> {
     fn seconds(&self, now: Instant) -> f64 {
         now.saturating_duration_since(self.start).as_secs_f64()
+    }
+
+    fn delay(&self) -> f64 {
+        match &self.motion {
+            LayerMotion::Timed { delay, .. } | LayerMotion::Spring { delay, .. } => *delay,
+        }
+    }
+
+    /// Whether this layer holds back a retarget that has not started moving yet, so a newer
+    /// retarget can cancel it and fold its offset into the new jump.
+    fn is_pending_retarget(&self, now: Instant) -> bool {
+        if !self.retarget || self.velocity.max_abs() != 0.0 {
+            return false;
+        }
+        let elapsed = self.seconds(now);
+        elapsed < self.delay() || elapsed == 0.0
     }
 
     fn end(&self) -> f64 {
@@ -1069,14 +1088,19 @@ impl<T: Animatable> Animated<T> {
     }
 
     /// Heads for `target` with `transition`, starting from the value and velocity at `now`. A
-    /// target equal to the current one changes nothing, so calling this with the same target
-    /// every frame lets the motion run to the end.
+    /// target equal to the current one changes nothing unless `transition` is
+    /// [`Transition::Instant`], so calling this with the same target every frame lets the motion
+    /// run to the end.
     pub fn animate_to(&mut self, target: T, transition: &Transition, now: Instant) {
+        if transition.is_instant() {
+            self.snap(target);
+            return;
+        }
         if target == self.target {
             return;
         }
-        let jump = self.target.to_vector() - target.to_vector();
-        if jump.max_abs() < T::TOLERANCE * 0.5 {
+        let raw_jump = self.target.to_vector() - target.to_vector();
+        if raw_jump.max_abs() < T::TOLERANCE * 0.5 {
             self.target = target;
             return;
         }
@@ -1088,11 +1112,16 @@ impl<T: Animatable> Animated<T> {
                 easing,
                 delay,
             } => {
+                let jump = raw_jump + self.cancel_pending_retargets(now);
                 self.target = target;
+                if jump.max_abs() < T::TOLERANCE * 0.5 {
+                    return;
+                }
                 self.push(Layer {
                     start: now,
                     from: jump,
                     velocity: T::Vector::default(),
+                    retarget: true,
                     motion: LayerMotion::Timed {
                         delay: delay.as_secs_f64(),
                         duration: duration.as_secs_f64(),
@@ -1101,7 +1130,11 @@ impl<T: Animatable> Animated<T> {
                 });
             }
             Transition::Spring { spring, delay } if !delay.is_zero() => {
+                let jump = raw_jump + self.cancel_pending_retargets(now);
                 self.target = target;
+                if jump.max_abs() < T::TOLERANCE * 0.5 {
+                    return;
+                }
                 self.push(spring_layer(
                     now,
                     jump,
@@ -1109,6 +1142,7 @@ impl<T: Animatable> Animated<T> {
                     *spring,
                     *delay,
                     T::TOLERANCE,
+                    true,
                 ));
             }
             Transition::Spring { spring, .. } => {
@@ -1116,6 +1150,20 @@ impl<T: Animatable> Animated<T> {
                 self.retarget_spring(target, *spring, velocity, now);
             }
         }
+    }
+
+    /// Drops retarget layers that have not started moving yet and returns their combined offset.
+    fn cancel_pending_retargets(&mut self, now: Instant) -> T::Vector {
+        let mut cancelled = T::Vector::default();
+        self.layers.retain(|layer| {
+            if layer.is_pending_retarget(now) {
+                cancelled = cancelled + layer.from;
+                false
+            } else {
+                true
+            }
+        });
+        cancelled
     }
 
     /// Heads for `target` on `spring`, starting from the value at `now` with `velocity`, such as
@@ -1138,6 +1186,7 @@ impl<T: Animatable> Animated<T> {
             spring,
             Duration::ZERO,
             T::TOLERANCE,
+            true,
         ));
     }
 
@@ -1155,6 +1204,7 @@ impl<T: Animatable> Animated<T> {
                 start: now,
                 from: offset,
                 velocity: T::Vector::default(),
+                retarget: false,
                 motion: LayerMotion::Timed {
                     delay: delay.as_secs_f64(),
                     duration: duration.as_secs_f64(),
@@ -1168,6 +1218,7 @@ impl<T: Animatable> Animated<T> {
                 *spring,
                 *delay,
                 T::TOLERANCE,
+                false,
             )),
         }
     }
@@ -1182,6 +1233,7 @@ impl<T: Animatable> Animated<T> {
             spring,
             Duration::ZERO,
             T::TOLERANCE,
+            false,
         ));
     }
 
@@ -1211,6 +1263,7 @@ fn spring_layer<V: Vector>(
     spring: Spring,
     delay: Duration,
     tolerance: f32,
+    retarget: bool,
 ) -> Layer<V> {
     let settle = spring.settle_seconds(
         f64::from(from.max_abs()),
@@ -1221,6 +1274,7 @@ fn spring_layer<V: Vector>(
         start,
         from,
         velocity,
+        retarget,
         motion: LayerMotion::Spring {
             delay: delay.as_secs_f64(),
             spring,
@@ -1768,6 +1822,93 @@ mod tests {
             "holds"
         );
         assert_eq!(delayed.value(start + Duration::from_millis(150)), 1.0);
+    }
+
+    #[test]
+    fn interrupting_a_delayed_retarget_cancels_the_unstarted_layer() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+
+        // Reversing back to the starting value before a delayed timed transition starts leaves
+        // no stale layer and never overshoots.
+        let mut timed = Animated::new(0.0_f32);
+        timed.animate_to(100.0, &Transition::millis(160).delay(ms(420)), start);
+        timed.animate_to(0.0, &Transition::millis(140), start + ms(100));
+        assert!(!timed.is_animating(start + ms(100)));
+        assert_eq!(timed.settles_at(), None);
+        for offset in [100, 170, 240, 420, 500, 600] {
+            assert_eq!(timed.value(start + ms(offset)), 0.0, "at {offset} ms");
+        }
+
+        // Same when reversing a delayed spring with a timed fade (as on an exiting taskbar pill).
+        let mut spring = Animated::new(0.0_f32);
+        spring.animate_to(
+            16.0,
+            &Transition::spring(Spring::SNAPPY).delay(ms(420)),
+            start,
+        );
+        spring.animate_to(0.0, &Transition::millis(140), start + ms(100));
+        assert!(!spring.is_animating(start + ms(100)));
+        assert_eq!(spring.settles_at(), None);
+        assert_eq!(spring.value(start + ms(450)), 0.0);
+
+        // Retargeting to a third value while delayed moves straight there without going backwards.
+        let mut redirected = Animated::new(0.0_f32);
+        redirected.animate_to(100.0, &Transition::millis(100).delay(ms(500)), start);
+        redirected.animate_to(50.0, &Transition::millis(100), start + ms(100));
+        for offset in (100..=600).step_by(20) {
+            let v = redirected.value(start + ms(offset));
+            assert!(
+                (0.0..=50.0).contains(&v),
+                "stays between 0 and 50 at {offset} ms: {v}"
+            );
+        }
+        assert!(!redirected.is_animating(start + ms(200)));
+        assert_eq!(redirected.value(start + ms(200)), 50.0);
+
+        // An in-flight layer stays continuous when a later delayed retarget on top of it is
+        // cancelled.
+        let mut layered = Animated::new(0.0_f32);
+        layered.animate_to(50.0, &Transition::millis(200), start);
+        let at_50 = layered.value(start + ms(50));
+        layered.animate_to(
+            100.0,
+            &Transition::millis(200).delay(ms(300)),
+            start + ms(50),
+        );
+        assert!(close(layered.value(start + ms(50)), at_50, 1e-4));
+        let at_100 = layered.value(start + ms(100));
+        layered.animate_to(50.0, &Transition::millis(200), start + ms(100));
+        assert!(close(layered.value(start + ms(100)), at_100, 1e-4));
+        assert!(!layered.is_animating(start + ms(200)));
+        assert_eq!(layered.value(start + ms(200)), 50.0);
+
+        // Same-instant retargeting replaces the unstarted target cleanly.
+        let mut instant_flip = Animated::new(0.0_f32);
+        instant_flip.animate_to(100.0, &Transition::millis(300), start);
+        instant_flip.animate_to(0.0, &Transition::millis(100), start);
+        assert!(!instant_flip.is_animating(start));
+        assert_eq!(instant_flip.value(start + ms(100)), 0.0);
+
+        // A delayed displacement is independent and survives a retarget.
+        let mut displaced = Animated::new(0.0_f32);
+        displaced.displace(10.0, &Transition::millis(100).delay(ms(200)), start);
+        displaced.animate_to(50.0, &Transition::millis(100), start + ms(50));
+        assert!(close(displaced.value(start + ms(50)), 10.0, 1e-4));
+        assert!(close(displaced.value(start + ms(150)), 60.0, 1e-4));
+        assert!(close(displaced.value(start + ms(300)), 50.0, 1e-4));
+    }
+
+    #[test]
+    fn instant_transition_snaps_even_when_target_is_unchanged() {
+        let start = Instant::now();
+        let mut value = Animated::new(0.0_f32);
+        value.animate_to(1.0, &Transition::millis(200), start);
+        let mid = start + Duration::from_millis(50);
+        assert!(value.value(mid) < 0.9);
+        value.animate_to(1.0, &Transition::Instant, mid);
+        assert_eq!(value.value(mid), 1.0);
+        assert!(!value.is_animating(mid));
     }
 
     #[test]
