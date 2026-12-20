@@ -30,6 +30,8 @@ const PROGRESS_MOTION: Transition = Transition::spring(Spring::SMOOTH);
 const THUMB_MOTION: Transition = Transition::spring(Spring::from_response(0.22, 0.9));
 /// The diameter of a slider's thumb.
 const THUMB: f32 = 20.0;
+/// The diameter of a compact slider's thumb.
+const COMPACT_THUMB: f32 = 12.0;
 /// How far toward black a slider's thumb moves under the pointer.
 const THUMB_HOVER_SHADE: f32 = 0.06;
 /// How much further toward black a held slider's thumb moves.
@@ -81,6 +83,7 @@ pub struct Slider<M> {
     value: f32,
     range: RangeInclusive<f32>,
     step: f32,
+    compact: bool,
     on_change: Option<Rc<dyn Fn(f32) -> M>>,
 }
 
@@ -97,6 +100,7 @@ pub fn slider<M>(range: RangeInclusive<f32>, value: f32) -> Slider<M> {
         value: value.clamp(*range.start(), *range.end()),
         step: (range.end() - range.start()) / 100.0,
         range,
+        compact: false,
         on_change: None,
     }
 }
@@ -119,6 +123,18 @@ impl<M> Slider<M> {
         self
     }
 
+    /// Makes the slider shorter and its thumb smaller, for dense panels.
+    #[must_use]
+    pub const fn compact(mut self) -> Self {
+        self.compact = true;
+        self
+    }
+
+    /// The diameter of the thumb.
+    const fn thumb(&self) -> f32 {
+        if self.compact { COMPACT_THUMB } else { THUMB }
+    }
+
     /// The value `fraction` of the way along the range, snapped to the step.
     fn value_at(&self, fraction: f32) -> f32 {
         let (start, end) = (*self.range.start(), *self.range.end());
@@ -135,9 +151,10 @@ impl<M> Slider<M> {
 
     /// The fraction of the track under `x`, in a slider at `bounds` laid out in the theme's
     /// direction.
-    fn fraction_at(bounds: Bounds, x: f32, rtl: bool) -> f32 {
-        let usable = (bounds.width - THUMB).max(1.0);
-        let along = ((x - bounds.x - THUMB / 2.0) / usable).clamp(0.0, 1.0);
+    fn fraction_at(&self, bounds: Bounds, x: f32, rtl: bool) -> f32 {
+        let thumb = self.thumb();
+        let usable = (bounds.width - thumb).max(1.0);
+        let along = ((x - bounds.x - thumb / 2.0) / usable).clamp(0.0, 1.0);
         if rtl { 1.0 - along } else { along }
     }
 
@@ -157,9 +174,15 @@ impl<M> Slider<M> {
 
 impl<M: 'static> Widget<M> for Slider<M> {
     fn measure(&mut self, cx: &mut LayoutCx<'_>, available: Size) -> Size {
+        let narrowest = self.thumb() * 2.0;
+        let theme = cx.theme();
         Size::new(
-            200.0_f32.clamp(THUMB * 2.0, available.width.max(THUMB * 2.0)),
-            coordinate(cx.theme().control_height()),
+            200.0_f32.clamp(narrowest, available.width.max(narrowest)),
+            coordinate(if self.compact {
+                theme.compact_control_height()
+            } else {
+                theme.control_height()
+            }),
         )
     }
 
@@ -170,6 +193,7 @@ impl<M: 'static> Widget<M> for Slider<M> {
     fn paint(&self, cx: &mut PaintCx<'_>) {
         let theme = cx.theme();
         let bounds = cx.bounds();
+        let side = self.thumb();
         let enabled = self.on_change.is_some();
         let rtl = theme.direction.is_rtl();
         let moved = cx.state::<Dragging>().is_some_and(|drag| drag.moved);
@@ -182,22 +206,17 @@ impl<M: 'static> Widget<M> for Slider<M> {
         let fraction = cx
             .animate("value", self.fraction(), &motion)
             .clamp(0.0, 1.0);
-        let usable = (bounds.width - THUMB).max(0.0);
+        let usable = (bounds.width - side).max(0.0);
         let along = fraction * usable;
         let center_y = (bounds.y + bounds.height / 2.0).round();
-        let track = Bounds::new(
-            bounds.x + THUMB / 2.0,
-            center_y - TRACK / 2.0,
-            usable,
-            TRACK,
-        );
+        let track = Bounds::new(bounds.x + side / 2.0, center_y - TRACK / 2.0, usable, TRACK);
         let thumb_x = if rtl {
-            bounds.right() - THUMB - along
+            bounds.right() - side - along
         } else {
             bounds.x + along
         };
         let filled = if rtl {
-            Bounds::new(thumb_x + THUMB / 2.0, track.y, along, TRACK)
+            Bounds::new(thumb_x + side / 2.0, track.y, along, TRACK)
         } else {
             Bounds::new(track.x, track.y, along, TRACK)
         };
@@ -224,9 +243,9 @@ impl<M: 'static> Widget<M> for Slider<M> {
             .quad(Quad::filled(track, track_fill).rounded(TRACK / 2.0));
         cx.scene()
             .quad(Quad::filled(filled, accent).rounded(TRACK / 2.0));
-        let thumb = Bounds::new(thumb_x, center_y - THUMB / 2.0, THUMB, THUMB);
+        let thumb = Bounds::new(thumb_x, center_y - side / 2.0, side, side);
         cx.scene()
-            .quad(Quad::filled(thumb, knob).rounded(THUMB / 2.0));
+            .quad(Quad::filled(thumb, knob).rounded(side / 2.0));
     }
 
     fn event(&mut self, cx: &mut EventCx<'_, M>, event: &Event) -> Status {
@@ -245,7 +264,7 @@ impl<M: 'static> Widget<M> for Slider<M> {
                     held: true,
                     moved: false,
                 };
-                let value = self.value_at(Self::fraction_at(cx.bounds(), *x, rtl));
+                let value = self.value_at(self.fraction_at(cx.bounds(), *x, rtl));
                 self.change(cx, value);
                 cx.request_paint();
                 Status::Handled
@@ -254,7 +273,7 @@ impl<M: 'static> Widget<M> for Slider<M> {
                 if cx.state::<Dragging>().is_some_and(|drag| drag.held) =>
             {
                 cx.state_mut::<Dragging>().moved = true;
-                let value = self.value_at(Self::fraction_at(cx.bounds(), *x, rtl));
+                let value = self.value_at(self.fraction_at(cx.bounds(), *x, rtl));
                 self.change(cx, value);
                 Status::Handled
             }

@@ -58,6 +58,8 @@ pub enum Tone {
     Accent,
     /// The destructive color, for actions that cannot be undone.
     Destructive,
+    /// No fill or edge until hovered, for icons in a dense panel.
+    Plain,
 }
 
 /// How far toward white a hovered solid fill moves.
@@ -133,7 +135,7 @@ pub fn focus_ring(scene: &mut Scene, bounds: impl Into<Bounds>, theme: &Theme) {
 /// The surface of a button: a solid fill in `tone` with a faint edge for the neutral tone,
 /// brightening with `levels.hover` and darkening with `levels.press`.
 ///
-/// A disabled surface is a faint tile whatever its tone. Draw the label over it.
+/// A disabled surface is a faint tile whatever its tone, except [`Tone::Plain`], which has none. Draw the label over it.
 pub fn button_surface(
     scene: &mut Scene,
     bounds: impl Into<Bounds>,
@@ -145,6 +147,9 @@ pub fn button_surface(
 ) {
     let bounds = bounds.into();
     if !enabled {
+        if tone == Tone::Plain {
+            return;
+        }
         scene.quad(
             Quad::filled(bounds, theme.disabled_fill)
                 .border(1.0, theme.control_border)
@@ -154,6 +159,7 @@ pub fn button_surface(
     }
     let (hover, press) = (levels.hover.clamp(0.0, 1.0), levels.press.clamp(0.0, 1.0));
     match tone {
+        Tone::Plain => highlight(scene, bounds, theme, corner_radius, Levels { hover, press }),
         Tone::Neutral => {
             scene.quad(
                 Quad::filled(bounds, theme.field_fill)

@@ -3,8 +3,8 @@
 use crate::{
     Element, Input, Key, KeyEvent, PointerButton, Size, Ui, WidgetExt, vstack,
     widgets::{
-        canvas, checkbox, grid, icon, image, progress_bar, radio, slider, spinner, switch, text,
-        zstack,
+        button, canvas, checkbox, grid, icon, icon_button, image, progress_bar, radio, slider,
+        spinner, switch, text, zstack,
     },
 };
 use std::sync::Arc;
@@ -50,6 +50,7 @@ enum Message {
     Picked(u8),
     Switched(bool),
     Value(f32),
+    Pressed,
 }
 
 #[test]
@@ -172,6 +173,41 @@ fn sliders_follow_drags_and_keys_within_their_range() {
             Message::Value(9.0),
             Message::Value(0.0),
         ]
+    );
+}
+
+#[test]
+fn compact_controls_are_smaller_and_still_reach_both_ends() {
+    let root: Element<Message> = vstack![
+        button("Wide").on_press(Message::Pressed).name("button"),
+        icon_button(Glyph::Close)
+            .plain()
+            .compact()
+            .on_press(Message::Pressed)
+            .name("compact button"),
+        slider(0.0..=10.0, 5.0)
+            .compact()
+            .on_change(Message::Value)
+            .name("compact slider"),
+    ]
+    .into();
+    let (mut ui, mut text) = ui(root);
+    let full = bounds(&ui, "button");
+    let small = bounds(&ui, "compact button");
+    let track = bounds(&ui, "compact slider");
+    assert!(small.height < full.height && track.height < full.height);
+    assert!((small.width - small.height).abs() < 0.01, "square");
+    for (x, y) in [
+        (small.x + small.width / 2.0, small.y + small.height / 2.0),
+        (track.x + 1.0, track.y + track.height / 2.0),
+        (track.right() - 1.0, track.y + track.height / 2.0),
+    ] {
+        press_at(&mut ui, &mut text, x, y, true);
+        press_at(&mut ui, &mut text, x, y, false);
+    }
+    assert_eq!(
+        ui.take_messages(),
+        [Message::Pressed, Message::Value(0.0), Message::Value(10.0)]
     );
 }
 

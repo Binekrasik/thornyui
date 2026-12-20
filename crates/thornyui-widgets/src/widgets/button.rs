@@ -17,6 +17,8 @@ const PADDING: f32 = 16.0;
 const MIN_WIDTH: f32 = 64.0;
 /// The side of a button's icon.
 const ICON: f32 = 20.0;
+/// The side of a compact button's icon.
+const COMPACT_ICON: f32 = 16.0;
 /// Space between a button's icon and its label.
 const ICON_GAP: f32 = 10.0;
 
@@ -31,6 +33,7 @@ pub struct Button<M> {
     icon: Option<Icon>,
     on_press: Option<M>,
     tone: Tone,
+    compact: bool,
 }
 
 /// A disabled button labeled `label`; give it a message with [`Button::on_press`].
@@ -40,6 +43,7 @@ pub fn button<M>(label: impl Into<String>) -> Button<M> {
         icon: None,
         on_press: None,
         tone: Tone::Neutral,
+        compact: false,
     }
 }
 
@@ -52,6 +56,7 @@ pub fn icon_button<M>(icon: impl Into<Icon>) -> Button<M> {
         icon: Some(icon.into()),
         on_press: None,
         tone: Tone::Neutral,
+        compact: false,
     }
 }
 
@@ -77,6 +82,20 @@ impl<M> Button<M> {
         self
     }
 
+    /// Draws no fill or edge until the button is hovered or focused, for icons in a dense panel.
+    #[must_use]
+    pub const fn plain(mut self) -> Self {
+        self.tone = Tone::Plain;
+        self
+    }
+
+    /// Makes the button shorter and its icon smaller, for dense panels.
+    #[must_use]
+    pub const fn compact(mut self) -> Self {
+        self.compact = true;
+        self
+    }
+
     /// Shows `icon` before the label.
     #[must_use]
     pub fn icon(mut self, icon: impl Into<Icon>) -> Self {
@@ -88,13 +107,17 @@ impl<M> Button<M> {
         self.on_press.is_some()
     }
 
+    const fn icon_side(&self) -> f32 {
+        if self.compact { COMPACT_ICON } else { ICON }
+    }
+
     /// The colors of the label and icon.
     fn foreground(&self, theme: &thornyui::Theme) -> Rgba {
         if !self.enabled() {
             return theme.text_disabled;
         }
         match self.tone {
-            Tone::Neutral => theme.text_primary,
+            Tone::Neutral | Tone::Plain => theme.text_primary,
             Tone::Accent => theme.on_accent,
             Tone::Destructive => thornyui::rgba(0xffff_ffff),
         }
@@ -104,7 +127,11 @@ impl<M> Button<M> {
 impl<M: Clone + 'static> Widget<M> for Button<M> {
     fn measure(&mut self, cx: &mut LayoutCx<'_>, available: Size) -> Size {
         let theme = cx.theme();
-        let height = coordinate(theme.control_height());
+        let height = coordinate(if self.compact {
+            theme.compact_control_height()
+        } else {
+            theme.control_height()
+        });
         if self.label.is_empty() {
             return Size::new(height.min(available.width), height);
         }
@@ -113,7 +140,7 @@ impl<M: Clone + 'static> Widget<M> for Button<M> {
             .measure(&self.label, theme.text(TEXT_CONTROL), FontWeight::SEMIBOLD)
             .ceil();
         let icon = if self.icon.is_some() {
-            ICON + ICON_GAP
+            self.icon_side() + ICON_GAP
         } else {
             0.0
         };
@@ -130,6 +157,7 @@ impl<M: Clone + 'static> Widget<M> for Button<M> {
         let bounds = cx.bounds();
         let enabled = self.enabled();
         let levels = levels(cx);
+        let side = self.icon_side();
         let radius = coordinate(CONTROL_RADIUS);
         button_surface(
             cx.scene(),
@@ -145,27 +173,27 @@ impl<M: Clone + 'static> Widget<M> for Button<M> {
         match (self.icon, self.label.is_empty()) {
             (Some(icon), true) => {
                 let (scene, glyphs) = cx.scene_and_glyphs();
-                draw_icon(scene, glyphs, icon, bounds, ICON, color);
+                draw_icon(scene, glyphs, icon, bounds, side, color);
             }
             (Some(icon), false) => {
                 let label = cx
                     .text()
                     .measure(&self.label, theme.text(TEXT_CONTROL), FontWeight::SEMIBOLD)
                     .ceil();
-                let width = (ICON + ICON_GAP + label).min(content.width);
+                let width = (side + ICON_GAP + label).min(content.width);
                 let start = content.x + (content.width - width) / 2.0;
                 let (icon_x, label_x) = if theme.is_rtl() {
-                    (start + width - ICON, start)
+                    (start + width - side, start)
                 } else {
-                    (start, start + ICON + ICON_GAP)
+                    (start, start + side + ICON_GAP)
                 };
                 let (scene, glyphs) = cx.scene_and_glyphs();
-                let icon_box = Bounds::new(icon_x, bounds.y, ICON, bounds.height);
-                draw_icon(scene, glyphs, icon, icon_box, ICON, color);
+                let icon_box = Bounds::new(icon_x, bounds.y, side, bounds.height);
+                draw_icon(scene, glyphs, icon, icon_box, side, color);
                 let label_box = Bounds::new(
                     label_x,
                     bounds.y,
-                    (width - ICON - ICON_GAP).max(0.0),
+                    (width - side - ICON_GAP).max(0.0),
                     bounds.height,
                 );
                 draw_line(

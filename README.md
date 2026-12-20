@@ -100,7 +100,8 @@ thornyui-widgets = { path = "../thornyui/crates/thornyui-widgets" }
 The widgets are single- and multi-line text labels (selection off by default,
 opt-in via `.selectable(true)`, `.muted()` for hints) and `heading`s at three
 levels, buttons with a label, an icon or both (`icon_button`), in the neutral,
-primary or destructive tone, single-line `text_input` boxes, which
+primary or destructive tone or `.plain()` with no fill at rest (buttons and
+sliders also come in a smaller `.compact()` size), single-line `text_input` boxes, which
 `.password()` turns into password fields that hide their text behind dots with
 an eye button to show it, multi-line `text_area` boxes, `scroll_view`, `list_view`, `virtual_list` (which
 builds only the rows in view), `carousel`, `container` (padding, size limits,

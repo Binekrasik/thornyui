@@ -404,6 +404,12 @@ impl Theme {
         self.fitted(base, TEXT_CONTROL, 12)
     }
 
+    /// Height of a compact button or slider in a dense panel, growing with the text size.
+    pub fn compact_control_height(&self) -> u32 {
+        let base = if self.large_targets { 40 } else { 28 };
+        self.fitted(base, TEXT_CONTROL, 6)
+    }
+
     /// Height of a single-line text field, growing with the text size.
     pub fn field_height(&self) -> u32 {
         let base = if self.large_targets { 48 } else { 42 };
