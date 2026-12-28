@@ -1582,8 +1582,9 @@ impl ScrollState {
             if !show {
                 continue;
             }
-            let Some(ScrollbarGeometry { track, thumb, .. }) =
-                self.scrollbar_geometry(viewport, axis, both)
+            let Some(ScrollbarGeometry {
+                track, mut thumb, ..
+            }) = self.scrollbar_geometry(viewport, axis, both)
             else {
                 continue;
             };
@@ -1592,6 +1593,20 @@ impl ScrollState {
             if active {
                 let radius = track.width.min(track.height) * 0.5;
                 scene.quad(Quad::filled(track, faded(theme.control_fill, opacity)).rounded(radius));
+                // The wide thumb is as far from one side of the track as from the other.
+                let inside = scene.inset(track, radius, SCROLLBAR_TRACK_PAD);
+                thumb = match axis {
+                    Axis::Vertical => Bounds {
+                        x: inside.x,
+                        width: inside.width,
+                        ..thumb
+                    },
+                    Axis::Horizontal => Bounds {
+                        y: inside.y,
+                        height: inside.height,
+                        ..thumb
+                    },
+                };
             }
             // A solid thumb, part of the way from the panel's tint to the text color.
             let mut panel = theme.panel_fill;

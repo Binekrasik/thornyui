@@ -12,7 +12,7 @@ use thornyui::{
     TextWrap, Theme,
     anim::lerp,
     controls::{self, field_surface},
-    geometry::coordinate,
+    geometry::{coordinate, whole_pixels},
     theme::{CONTROL_RADIUS, LINE_HEIGHT, TEXT_CONTROL},
 };
 use unicode_segmentation::UnicodeSegmentation;
@@ -97,7 +97,7 @@ struct Dots {
 }
 
 impl Dots {
-    fn new(value: &str, size: f32) -> Self {
+    fn new(value: &str, size: f32, scale: f32) -> Self {
         let stops = value
             .grapheme_indices(true)
             .map(|(index, _)| index)
@@ -105,8 +105,9 @@ impl Dots {
             .collect();
         Self {
             stops,
-            advance: (size * DOT_ADVANCE).round(),
-            diameter: (size * DOT).round(),
+            // Whole physical pixels, so every dot is the same distance from the last.
+            advance: whole_pixels((size * DOT_ADVANCE).round(), scale),
+            diameter: whole_pixels((size * DOT).round(), scale),
             line_height: size * LINE_HEIGHT,
         }
     }
@@ -284,8 +285,15 @@ impl<M: 'static> TextInput<M> {
 
     /// Where the text is cut off, with that area's corner radius: at the field's edge, so text
     /// scrolls through the padding, or where a password field's eye begins.
-    fn text_clip(&self, bounds: Bounds, content: Bounds, rtl: bool) -> (Bounds, f32) {
-        let (interior, radius) = controls::field_interior(bounds, coordinate(CONTROL_RADIUS));
+    fn text_clip(
+        &self,
+        scene: &thornyui::Scene,
+        bounds: Bounds,
+        content: Bounds,
+        rtl: bool,
+    ) -> (Bounds, f32) {
+        let (interior, radius) =
+            controls::field_interior(scene, bounds, coordinate(CONTROL_RADIUS));
         let (left, right) = match (self.password, rtl) {
             (true, false) => (interior.x, content.right()),
             (true, true) => (content.x, interior.right()),
@@ -341,7 +349,7 @@ impl<M: 'static> TextInput<M> {
         hidden: bool,
     ) -> Shown {
         if hidden {
-            Shown::Dots(Dots::new(content, theme.text(TEXT_CONTROL)))
+            Shown::Dots(Dots::new(content, theme.text(TEXT_CONTROL), scale))
         } else {
             Shown::Text(Self::layout_value(text, theme, content, scale))
         }
@@ -544,7 +552,7 @@ impl<M: Clone + 'static> Widget<M> for TextInput<M> {
         let offset = scroll_offset(saved_scroll, caret_x, content.width, shown.width());
         let text_x = content.x - offset;
 
-        let (clip, radius) = self.text_clip(bounds, content, theme.is_rtl());
+        let (clip, radius) = self.text_clip(cx.scene(), bounds, content, theme.is_rtl());
         cx.scene().push_rounded_clip(clip, radius);
         if focused && preedit.is_empty() {
             let range = sel.range();
@@ -806,7 +814,7 @@ mod tests {
     fn hidden_text_shows_a_dot_per_grapheme_and_maps_offsets_both_ways() {
         // "e" with a combining accent is one grapheme of three bytes.
         let value = "ae\u{301}b";
-        let dots = Dots::new(value, 15.0);
+        let dots = Dots::new(value, 15.0, 1.0);
         assert_eq!(dots.count(), 3);
         assert!((dots.advance - 14.0).abs() < f32::EPSILON);
         assert!((dots.x(0)).abs() < f32::EPSILON);
@@ -817,6 +825,6 @@ mod tests {
         assert_eq!(dots.hit(dots.advance * 1.4), 1);
         assert_eq!(dots.hit(dots.advance * 1.6), 4);
         assert_eq!(dots.hit(1000.0), value.len());
-        assert_eq!(Dots::new("", 15.0).count(), 0);
+        assert_eq!(Dots::new("", 15.0, 1.0).count(), 0);
     }
 }

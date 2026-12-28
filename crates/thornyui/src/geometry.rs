@@ -187,12 +187,15 @@ impl Bounds {
 
     /// The bounds with each edge moved to the nearest whole physical pixel at `scale`, so
     /// translucent boxes that share an edge meet without a lighter or darker seam.
+    ///
+    /// Boxes of one size can end up a pixel apart this way. [`Bounds::sized_whole`] keeps them
+    /// equal, for boxes that nothing meets.
     #[must_use]
     pub fn snapped(self, scale: f32) -> Self {
-        let (left, top) = ((self.x * scale).round(), (self.y * scale).round());
+        let (left, top) = (nearest_pixel(self.x * scale), nearest_pixel(self.y * scale));
         let (right, bottom) = (
-            (self.right() * scale).round(),
-            (self.bottom() * scale).round(),
+            nearest_pixel(self.right() * scale),
+            nearest_pixel(self.bottom() * scale),
         );
         Self::new(
             left / scale,
@@ -201,6 +204,47 @@ impl Bounds {
             (bottom - top) / scale,
         )
     }
+}
+
+impl Bounds {
+    /// The bounds with their size rounded to whole physical pixels at `scale` by itself and
+    /// their middle kept as close as that allows, so boxes of one size stay equal wherever they
+    /// are and circles stay round.
+    #[must_use]
+    pub fn sized_whole(self, scale: f32) -> Self {
+        let axis = |start: f32, length: f32| {
+            let size = whole_pixels(length, scale) * scale;
+            let start = nearest_pixel((start + length * 0.5) * scale - size * 0.5);
+            (start / scale, size / scale)
+        };
+        let (x, width) = axis(self.x, self.width);
+        let (y, height) = axis(self.y, self.height);
+        Self::new(x, y, width, height)
+    }
+}
+
+/// The whole pixel nearest to a physical position. Halves go up, as compositors round the edges
+/// of surfaces, and so do positions that floating point left just below one.
+pub(crate) fn nearest_pixel(position: f32) -> f32 {
+    (position + 0.501).floor()
+}
+
+/// `length` in logical pixels rounded to whole physical pixels at `scale`, but at least one.
+/// Halves go down, so a hairline at 1.5x is one pixel rather than two.
+pub fn whole_pixels(length: f32, scale: f32) -> f32 {
+    (length * scale - 0.501).ceil().max(1.0) / scale
+}
+
+/// The side in physical pixels that a square picture `logical` pixels wide is drawn with at
+/// `scale`. Rasterize icons at this size, or they are resampled and look soft.
+pub fn physical_side(logical: f32, scale: f32) -> u32 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "whole, positive and saturating"
+    )]
+    let side = (whole_pixels(logical, scale) * scale).round() as u32;
+    side
 }
 
 /// Converts a whole layout value to `f32`, exact for every coordinate a layout produces.

@@ -313,10 +313,12 @@ impl<M: Clone + 'static> Widget<M> for Radio<M> {
             cx.scene()
                 .quad(accent_fill(theme, mark, round, shown * alpha, levels));
             // The dot grows into place.
-            let inset = (MARK - DOT * level.max(0.0)) / 2.0;
-            let dot = faded(theme.on_accent, alpha * shown);
-            cx.scene()
-                .quad(Quad::filled(mark.inset(inset, inset), dot).rounded(round));
+            let scene = cx.scene();
+            let grown = scene.inset(mark, round, (MARK - DOT) / 2.0);
+            let short = grown.width * (1.0 - level.max(0.0)) / 2.0;
+            let color = faded(theme.on_accent, alpha * shown);
+            let dot = Quad::filled(grown.inset(short, short), color).rounded(round);
+            scene.gliding(level < 1.0, |scene| scene.quad(dot));
         }
         paint_label(cx, label, &self.label, enabled);
     }
@@ -431,21 +433,27 @@ impl<M: 'static> Widget<M> for Switch<M> {
                 .quad(accent_fill(theme, track, round, shown * alpha, levels));
         }
         // The knob sits at the end edge when on, which is the left in right-to-left text.
-        let width = KNOB + KNOB_STRETCH * stretch;
-        let travel = TRACK.width - 2.0 * inset - width;
-        let knob_x = if theme.direction.is_rtl() {
-            track.right() - inset - width - travel * level
+        let room = cx.scene().inset(track, round, inset);
+        let width = room.height + cx.scene().line_width(KNOB_STRETCH) * stretch;
+        let along = if theme.direction.is_rtl() {
+            1.0 - level
         } else {
-            track.x + inset + travel * level
+            level
         };
-        let knob = Bounds::new(knob_x, track.y + inset, width, KNOB);
+        let knob = Bounds {
+            x: room.x + (room.width - width) * along,
+            width,
+            ..room
+        };
         let color = if enabled {
             lerp(theme.knob_off, theme.knob, shown)
         } else {
             lerp(theme.knob_disabled, faded(theme.knob, 0.6), shown)
         };
-        cx.scene()
-            .quad(Quad::filled(knob, color).rounded(KNOB / 2.0));
+        let knob = Quad::filled(knob, color).rounded(room.height / 2.0);
+        let rests = |at: f32| at <= 0.0 || at >= 1.0;
+        let moves = !(rests(level) && rests(stretch));
+        cx.scene().gliding(moves, |scene| scene.quad(knob));
         paint_label(cx, label, &self.label, enabled);
     }
 

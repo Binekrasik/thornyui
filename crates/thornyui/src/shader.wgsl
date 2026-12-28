@@ -1,4 +1,4 @@
-// One pipeline for every primitive: rounded boxes are signed-distance shapes with optional
+// One pipeline for every primitive: rounded boxes are the shapes of shape.rs with optional
 // gradients, shadows are an analytic Gaussian blur of a rounded box, glows are light in a rounded
 // box that fades out around a point, images sample the RGBA atlas and masks tint the coverage of
 // the single-channel atlas. Every primitive can be clipped to a rounded rectangle. Output is
@@ -19,6 +19,11 @@ const KIND_IMAGE: f32 = 1.0;
 const KIND_MASK: f32 = 2.0;
 const KIND_SHADOW: f32 = 3.0;
 const KIND_GLOW: f32 = 4.0;
+
+// shape.rs says what these are.
+const SMOOTH_REACH: f32 = 1.6;
+const SMOOTH_EXPONENT: f32 = 3.0;
+const CURVE_SOFTNESS: f32 = 0.5;
 
 struct Instance {
     // x, y, width, height in physical pixels.
@@ -90,25 +95,67 @@ fn corner_radius(point: vec2<f32>, radii: vec4<f32>) -> f32 {
     return select(radii.z, radii.y, point.y < 0.0);
 }
 
-fn rounded_box(point: vec2<f32>, half_size: vec2<f32>, radius: f32) -> f32 {
-    let q = abs(point) - half_size + vec2<f32>(radius);
-    return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - radius;
+// Where the pixel at `point`, from the center of a box of `half_size` with `radii`, lies on its
+// edge: the distance to it, negative inside, the absolute components of its normal, the larger one
+// first, and how sharp it is. RoundedBox in shape.rs explains the corners' curve.
+fn edge(point: vec2<f32>, half_size: vec2<f32>, radii: vec4<f32>) -> vec4<f32> {
+    let limit = max(min(half_size.x, half_size.y), 0.0);
+    let radius = clamp(corner_radius(point, radii), 0.0, limit);
+    let reach = min(radius * SMOOTH_REACH, limit);
+    let q = abs(point) - half_size + vec2<f32>(reach);
+    let longer = max(q.x, q.y);
+    let shorter = min(q.x, q.y);
+    if shorter <= 0.0 {
+        return vec4<f32>(longer - reach, 1.0, 0.0, 0.0);
+    }
+    var smoothing = 0.0;
+    if radius > 0.0 {
+        smoothing = (reach / radius - 1.0) / (SMOOTH_REACH - 1.0);
+    }
+    let exponent = mix(2.0, SMOOTH_EXPONENT, smoothing);
+    let t = shorter / longer;
+    let slope = pow(t, exponent - 1.0);
+    let sum = 1.0 + slope * t;
+    let steepness = sqrt(1.0 + slope * slope);
+    let gradient = steepness / pow(sum, 1.0 - 1.0 / exponent);
+    let from_center = longer * pow(sum, 1.0 / exponent);
+    let near = min(from_center / max(reach, 0.001), 1.0);
+    return vec4<f32>(
+        (from_center - reach) / mix(1.0, gradient, near),
+        1.0 / steepness,
+        slope / steepness,
+        smoothing,
+    );
+}
+
+// How much of a pixel counts as on the inner side of `edge` moved `inward`: the area of a unit
+// square cut by a straight line, or less of a fade the sharper the edge is.
+fn covered(edge: vec4<f32>, inward: f32) -> f32 {
+    let distance = edge.x + inward;
+    let away = abs(distance);
+    let reach = (edge.y + edge.z) * 0.5;
+    var outside = 0.0;
+    if away < reach {
+        let left = reach - away;
+        if away <= (edge.y - edge.z) * 0.5 {
+            outside = 0.5 - away / edge.y;
+        } else {
+            outside = left * left / (2.0 * edge.y * edge.z);
+        }
+    }
+    let area = select(1.0 - outside, outside, distance > 0.0);
+    let sharp = clamp(0.5 - distance / CURVE_SOFTNESS, 0.0, 1.0);
+    return mix(area, sharp, edge.w);
+}
+
+// `edge` as an outline's, which is equally sharp along every curve.
+fn outlined(edge: vec4<f32>) -> vec4<f32> {
+    return vec4<f32>(edge.xyz, select(0.0, 1.0, edge.z > 0.0));
 }
 
 // How much of the pixel at `point` a box of `half_size` with `radii` covers.
 fn coverage(point: vec2<f32>, half_size: vec2<f32>, radii: vec4<f32>) -> f32 {
-    let limit = min(half_size.x, half_size.y);
-    let radius = clamp(corner_radius(point, radii), 0.0, limit);
-    return clamp(0.5 - rounded_box(point, half_size, radius), 0.0, 1.0);
-}
-
-// `coverage` of what a border of `width` leaves inside the box.
-fn inner_coverage(point: vec2<f32>, half_size: vec2<f32>, radii: vec4<f32>, width: f32) -> f32 {
-    let inner = half_size - vec2<f32>(width);
-    if inner.x <= 0.0 || inner.y <= 0.0 {
-        return 0.0;
-    }
-    return coverage(point, inner, max(radii - vec4<f32>(width), vec4<f32>(0.0)));
+    return covered(edge(point, half_size, radii), 0.0);
 }
 
 fn premultiply(color: vec4<f32>) -> vec4<f32> {
@@ -183,13 +230,17 @@ fn fs_main(in: Varyings) -> @location(0) vec4<f32> {
     if kind > KIND_GLOW - 0.5 {
         let half_size = in.size * 0.5;
         let point = in.local - half_size;
-        var covered = coverage(point, half_size, in.radii);
+        var at = edge(point, half_size, in.radii);
         if in.params.x > 0.0 {
-            covered = max(covered - inner_coverage(point, half_size, in.radii, in.params.x), 0.0);
+            at = outlined(at);
+        }
+        var lit = covered(at, 0.0);
+        if in.params.x > 0.0 {
+            lit -= covered(at, in.params.x);
         }
         let offset = (in.local - in.extra.xy) / in.extra.z;
         let level = max(1.0 - dot(offset, offset), 0.0);
-        return encode(premultiply(in.color) * (level * level * covered * clipped));
+        return encode(premultiply(in.color) * (level * level * lit * clipped));
     }
     if kind > KIND_SHADOW - 0.5 {
         let margin = in.params.w;
@@ -219,7 +270,11 @@ fn fs_main(in: Varyings) -> @location(0) vec4<f32> {
         let edges = clamp(half_size - abs(point) + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));
         return encode(premultiply(in.color) * (edges.x * edges.y * clipped));
     }
-    let outer = coverage(point, half_size, in.radii) * clipped;
+    var at = edge(point, half_size, in.radii);
+    if border_width > 0.0 {
+        at = outlined(at);
+    }
+    let outer = covered(at, 0.0);
     var fill_color = premultiply(in.color);
     if in.extra.z > 0.5 {
         let direction = in.extra.xy;
@@ -227,11 +282,12 @@ fn fs_main(in: Varyings) -> @location(0) vec4<f32> {
         let t = clamp(dot(point, direction) / max(reach, 0.001) * 0.5 + 0.5, 0.0, 1.0);
         fill_color = mix(fill_color, premultiply(in.end_color), t);
     }
-    let fill = fill_color * outer;
     if border_width <= 0.0 {
-        return encode(fill);
+        return encode(fill_color * (outer * clipped));
     }
-    let inner = inner_coverage(point, half_size, in.radii, border_width) * clipped;
-    let border = premultiply(in.border_color) * max(outer - inner, 0.0);
-    return encode(border + fill * (1.0 - border.a));
+    // The border lies over the fill in its own part of the pixel alone, so the fill doesn't
+    // thicken the curve where both only reach into it.
+    let line = max(outer - covered(at, border_width), 0.0);
+    let border = premultiply(in.border_color) * line;
+    return encode((border + fill_color * max(outer - border.a, 0.0)) * clipped);
 }

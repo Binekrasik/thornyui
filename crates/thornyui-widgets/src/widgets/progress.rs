@@ -68,11 +68,13 @@ impl<M> Widget<M> for ProgressBar {
         );
         cx.scene()
             .quad(Quad::filled(track, theme.control_fill).rounded(BAR));
+        // The fill starts where the track is drawn.
+        let track = cx.scene().aligned(track, BAR);
+        let mut moves = true;
         let (start, length) = if let Some(value) = self.value {
-            (
-                0.0,
-                cx.animate("value", value, &PROGRESS_MOTION).clamp(0.0, 1.0),
-            )
+            let shown = cx.animate("value", value, &PROGRESS_MOTION).clamp(0.0, 1.0);
+            moves = (shown - value).abs() > f32::EPSILON;
+            (0.0, shown)
         } else {
             cx.request_frame();
             // A third of the track sweeping from beyond the start to beyond the end, easing in
@@ -87,10 +89,12 @@ impl<M> Widget<M> for ProgressBar {
             track.x + start
         };
         if width > 0.0 {
-            cx.scene().push_rounded_clip(track, BAR);
-            cx.scene()
-                .quad(Quad::filled(Bounds::new(x, track.y, width, BAR), theme.accent).rounded(BAR));
-            cx.scene().pop_clip();
+            let bar = Bounds::new(x, track.y, width, track.height);
+            let bar = Quad::filled(bar, theme.accent).rounded(BAR);
+            let scene = cx.scene();
+            scene.push_rounded_clip(track, BAR);
+            scene.gliding(moves, |scene| scene.quad(bar));
+            scene.pop_clip();
         }
     }
 
@@ -144,8 +148,9 @@ impl<M> Widget<M> for Spinner {
             color.alpha *= 1.0 - behind / f32::from(DOTS) * 0.85;
             let x = center.0 + radius * angle.sin() - dot / 2.0;
             let y = center.1 - radius * angle.cos() - dot / 2.0;
-            cx.scene()
-                .quad(Quad::filled(Bounds::new(x, y, dot, dot), color).rounded(dot / 2.0));
+            let dot = Quad::filled(Bounds::new(x, y, dot, dot), color).rounded(dot / 2.0);
+            // Whole pixels would pull the ring out of round.
+            cx.scene().gliding(true, |scene| scene.quad(dot));
         }
     }
 

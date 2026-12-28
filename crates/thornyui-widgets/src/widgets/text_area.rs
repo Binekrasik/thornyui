@@ -255,7 +255,7 @@ impl<M: Clone + 'static> Widget<M> for TextArea<M> {
 
         let content = Self::content_bounds(bounds);
         // Text scrolls through the padding and is cut off at the field's edge.
-        let clip = field_interior(bounds, coordinate(CONTROL_RADIUS));
+        let clip = field_interior(cx.scene(), bounds, coordinate(CONTROL_RADIUS));
         let state = cx.state::<TextAreaState>();
         let sel = state.map_or_else(
             || Selection::caret(self.value.len(), Affinity::After),

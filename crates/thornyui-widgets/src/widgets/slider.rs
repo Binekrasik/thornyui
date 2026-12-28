@@ -27,7 +27,7 @@ use thornyui::{
     Bounds, Glow, Quad, Rgba, Scene, Theme,
     anim::{Spring, Transition},
     controls::{Levels, lit_fill},
-    geometry::coordinate,
+    geometry::{coordinate, whole_pixels},
     rgba,
     scene::Corners,
     theme::ColorScheme,
@@ -335,11 +335,6 @@ fn fraction_at(bounds: Bounds, centre: f32, rtl: bool) -> f32 {
     if rtl { 1.0 - along } else { along }
 }
 
-/// `length` rounded to whole physical pixels at `scale`, but at least one.
-fn whole_pixels(length: f32, scale: f32) -> f32 {
-    (length * scale).round().max(1.0) / scale
-}
-
 /// The pointer's light on the slider.
 #[derive(Clone, Copy, Debug)]
 struct Light {
@@ -364,19 +359,22 @@ struct Drawing {
     /// Opacity of the fill.
     fill_alpha: f32,
     light: Option<Light>,
+    /// Whether the handle is on its way somewhere or changing shape.
+    moving: bool,
     rtl: bool,
 }
 
 impl Drawing {
     fn paint(&self, scene: &mut Scene, theme: &Theme) {
+        scene.gliding(self.moving, |scene| self.paint_pieces(scene, theme));
+        self.paint_mark(scene, theme);
+    }
+
+    /// The handle and the track on both sides of it.
+    fn paint_pieces(&self, scene: &mut Scene, theme: &Theme) {
         let scale = scene.scale();
         // The track makes room for the resting handle, so it stays still when that is held.
-        let resting = Bounds::new(
-            self.handle,
-            self.track.y,
-            whole_pixels(HANDLE_WIDTH, scale),
-            self.track.height,
-        );
+        let resting = self.resting_handle(scale);
         let gap = whole_pixels(HANDLE_GAP, scale);
         let left = Bounds::new(
             self.track.x,
@@ -430,11 +428,20 @@ impl Drawing {
                 bottom_left: inner,
             },
         );
-        self.paint_mark(scene, theme, resting, gap);
         let growth = (HELD_GROWTH * self.held).max(0.0);
         let handle = resting.inset(whole_pixels(HELD_SQUEEZE, scale) * self.held, -growth);
         let round = Corners::all(handle.width / 2.0);
         self.paint_glass(scene, theme, handle, self.color, round, 1.0);
+    }
+
+    /// Where the handle is when nothing holds it.
+    fn resting_handle(&self, scale: f32) -> Bounds {
+        Bounds::new(
+            self.handle,
+            self.track.y,
+            whole_pixels(HANDLE_WIDTH, scale),
+            self.track.height,
+        )
     }
 
     /// The part of the track on one side of the handle.
@@ -487,12 +494,11 @@ impl Drawing {
         } else {
             edge.clamp(0.0, 1.0) * DISABLED_ALPHA
         };
-        let width = whole_pixels(EDGE_WIDTH, scene.scale());
         let edge_color = match theme.scheme {
             ColorScheme::Dark => EDGE,
             ColorScheme::Light => EDGE_ON_LIGHT,
         };
-        scene.quad(quad.border(width, faded(edge_color, edge)));
+        scene.quad(quad.border(EDGE_WIDTH, faded(edge_color, edge)));
         let Some(Light { x, y, level }) = self.light else {
             return;
         };
@@ -507,17 +513,19 @@ impl Drawing {
         };
         scene.glow(on_piece);
         scene.glow(Glow {
-            edge: width,
+            edge: EDGE_WIDTH,
             color: faded(EDGE_LIGHT, level * edge),
             ..on_piece
         });
     }
 
     /// Marks the previous value, unless the handle or its gap is there.
-    fn paint_mark(&self, scene: &mut Scene, theme: &Theme, handle: Bounds, gap: f32) {
+    fn paint_mark(&self, scene: &mut Scene, theme: &Theme) {
         let Some(centre) = self.mark else {
             return;
         };
+        let handle = self.resting_handle(scene.scale());
+        let gap = whole_pixels(HANDLE_GAP, scene.scale());
         let handle_centre = handle.x + handle.width / 2.0;
         let clear = (centre - handle_centre).abs() - f32::midpoint(handle.width, MARK_WIDTH) - gap;
         let shown = (clear / MARK_FADE).clamp(0.0, 1.0);
@@ -540,20 +548,12 @@ impl Drawing {
             color = faded(color, DISABLED_ALPHA);
         }
         let height = self.track.height * MARK_HEIGHT;
-        // Its width is rounded by itself, so marks in different places are equally wide.
-        let scale = scene.scale();
-        let width = whole_pixels(MARK_WIDTH, scale);
-        let mark = Bounds {
-            x: ((centre - width / 2.0) * scale).round() / scale,
-            width,
-            ..Bounds::new(
-                centre,
-                self.track.y + (self.track.height - height) / 2.0,
-                width,
-                height,
-            )
-            .snapped(scale)
-        };
+        let mark = Bounds::new(
+            centre - MARK_WIDTH / 2.0,
+            self.track.y + (self.track.height - height) / 2.0,
+            MARK_WIDTH,
+            height,
+        );
         scene.quad(Quad::filled(mark, color).rounded(mark.width / 2.0));
     }
 }
@@ -648,11 +648,13 @@ impl<M: 'static> Widget<M> for Slider<M> {
             fraction
         };
         let mut handle = track.x + along * room;
-        if (fraction - target).abs() < f32::EPSILON {
+        let arrived = (fraction - target).abs() < f32::EPSILON;
+        if arrived {
             // Sharp edges, also under the pointer, so taking hold of the handle doesn't move it. On
             // its way to a value it glides between pixels.
             handle = (handle * scale).round() / scale;
         }
+        let reshaping = grabbed.fract().abs() > f32::EPSILON;
         let mut color = lit_fill(tone, Levels { hover, press: 0.0 });
         if !enabled {
             color = faded(color, DISABLED_ALPHA);
@@ -668,6 +670,7 @@ impl<M: 'static> Widget<M> for Slider<M> {
             enabled,
             fill_alpha,
             light,
+            moving: !arrived || reshaping,
             rtl: theme.is_rtl(),
         }
         .paint(cx.scene(), theme);
@@ -918,6 +921,7 @@ mod tests {
             enabled: true,
             fill_alpha: FILL_ALPHA,
             light: None,
+            moving: false,
             rtl: false,
         }
         .paint(&mut scene, &theme);

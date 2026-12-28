@@ -14,7 +14,8 @@ use crate::{
     Rgba,
     geometry::{Bounds, Rect},
     images::Image,
-    scene::{Clip, Glow, Primitive, Quad, Scene, Shadow, snapped},
+    scene::{Clip, Glow, Primitive, Quad, Scene, Shadow, covering_pixels, snapped},
+    shape::RoundedBox,
 };
 
 /// The byte order of a pixel in an output buffer. Both are premultiplied and 8 bits a channel.
@@ -151,16 +152,17 @@ fn pixel_area(area: Bounds, scale: f32, limit: Rect) -> Option<(u32, u32, u32, u
             clippy::cast_sign_loss,
             reason = "clamped to low..=high first"
         )]
-        let value = value as u32;
+        let value = value.round() as u32;
         value
     };
     if area.is_empty() || !area.x.is_finite() || !area.y.is_finite() {
         return None;
     }
-    let left = edge((area.x * scale).floor(), limit.x, limit.right());
-    let right = edge((area.right() * scale).ceil(), limit.x, limit.right());
-    let top = edge((area.y * scale).floor(), limit.y, limit.bottom());
-    let bottom = edge((area.bottom() * scale).ceil(), limit.y, limit.bottom());
+    let area = covering_pixels(area, scale);
+    let left = edge(area.x * scale, limit.x, limit.right());
+    let right = edge(area.right() * scale, limit.x, limit.right());
+    let top = edge(area.y * scale, limit.y, limit.bottom());
+    let bottom = edge(area.bottom() * scale, limit.y, limit.bottom());
     (left < right && top < bottom).then_some((left, top, right, bottom))
 }
 
@@ -355,16 +357,9 @@ impl<'a> Canvas<'a> {
     /// premultiplied color to draw over the pixel.
     fn each(&mut self, bounds: Bounds, clip: Clip, mut paint: impl FnMut(f32, f32) -> [f32; 4]) {
         let scale = self.scale;
-        let clip_radii = clip.radii.scaled(scale);
         let rounded = !clip.is_square();
-        let clip_half = (
-            clip.bounds.width * scale * 0.5,
-            clip.bounds.height * scale * 0.5,
-        );
-        let clip_center = (
-            clip.bounds.x * scale + clip_half.0,
-            clip.bounds.y * scale + clip_half.1,
-        );
+        let clip_shape = shape(clip.bounds, clip.radii.scaled(scale), scale);
+        let clip_corner = (clip.bounds.x * scale, clip.bounds.y * scale);
         let Some((rows, columns)) = self.pixels(bounds.intersect(clip.bounds)) else {
             return;
         };
@@ -377,8 +372,8 @@ impl<'a> Canvas<'a> {
                 let center_x = crate::geometry::coordinate(x) + 0.5;
                 let mut color = paint(center_x - left, center_y - top);
                 if rounded && color[3] > 0.0 {
-                    let offset = (center_x - clip_center.0, center_y - clip_center.1);
-                    let inside = coverage(offset, clip_half, clip_radii);
+                    let inside =
+                        clip_shape.coverage(center_x - clip_corner.0, center_y - clip_corner.1);
                     color = color.map(|channel| channel * inside);
                 }
                 blend(pixel, color, order);
@@ -392,40 +387,33 @@ impl<'a> Canvas<'a> {
             quad.bounds.width * scale * 0.5,
             quad.bounds.height * scale * 0.5,
         );
-        let radii = quad.corner_radii.scaled(scale);
-        let border = quad.border_width * scale;
+        let shape = shape(quad.bounds, quad.corner_radii.scaled(scale), scale);
+        let border = (quad.border_width * scale).max(0.0);
         let fill = premultiplied(quad.fill);
         let gradient = quad
             .gradient
             .map(|gradient| (premultiplied(gradient.end), gradient.direction()));
         let border_color = premultiplied(quad.border_color);
         let paint = move |x: f32, y: f32| {
-            let point = (x - half.0, y - half.1);
-            let outer = coverage(point, half, radii);
+            let (outer, inner) = shape.coverage_inside(x, y, border);
             if outer <= 0.0 {
                 return [0.0; 4];
             }
             let color = gradient.map_or(fill, |(end, [dx, dy])| {
+                let point = (x - half.0, y - half.1);
                 let reach = (dx.abs() * half.0 + dy.abs() * half.1).max(0.001);
                 let t = ((point.0 * dx + point.1 * dy) / reach * 0.5 + 0.5).clamp(0.0, 1.0);
                 std::array::from_fn(|i| fill[i] + (end[i] - fill[i]) * t)
             });
-            let filled = color.map(|channel| channel * outer);
-            if border <= 0.0 {
-                return filled;
-            }
-            let edge = (outer - inner_coverage(point, half, radii, border)).max(0.0);
-            let ring = border_color.map(|channel| channel * edge);
-            let keep = 1.0 - ring[3];
-            [
-                ring[0] + filled[0] * keep,
-                ring[1] + filled[1] * keep,
-                ring[2] + filled[2] * keep,
-                ring[3] + filled[3] * keep,
-            ]
+            // The border lies over the fill in its own part of the pixel alone, so the fill
+            // doesn't thicken the curve where both only reach into it.
+            let line = outer - inner;
+            let ring = border_color.map(|channel| channel * line);
+            let shown = (outer - ring[3]).max(0.0);
+            std::array::from_fn(|i| ring[i] + color[i] * shown)
         };
         if self.fast && quad.gradient.is_none() && clip.is_square() {
-            self.solid_quad(quad.bounds, clip, (fill, border.max(0.0), radii), paint);
+            self.solid_quad(quad.bounds, clip, (fill, border, shape.reaches()), paint);
         } else {
             self.each(quad.bounds, clip, paint);
         }
@@ -434,16 +422,15 @@ impl<'a> Canvas<'a> {
     /// A box of one color without a rounded clip: what [`Canvas::each`] draws with `paint`,
     /// the box's general formula, with the formula skipped where it certainly gives `fill`.
     ///
-    /// Inside the box's `border`, a pixel whose center lies at least one pixel inside the
-    /// border's inner edge, and at least one pixel beyond the reach of a corner's radius along
-    /// either axis, has a signed distance of -1 or less to the inner edge and so to the outer
-    /// one. Both coverages are exactly 1, no border shows, and the pixel takes the fill as it
-    /// is. Only the rim, the border and the corners run the formula.
+    /// A pixel whose center lies at least one pixel inside the border's inner edge, and beyond
+    /// a corner's reach along either axis, has a signed distance of -1 or less to the inner edge
+    /// and so to the outer one. Both coverages are exactly 1, no border shows, and the pixel
+    /// takes the fill as it is. Only the rim, the border and the corners run the formula.
     fn solid_quad(
         &mut self,
         bounds: Bounds,
         clip: Clip,
-        (fill, border, radii): ([f32; 4], f32, [f32; 4]),
+        (fill, border, reaches): ([f32; 4], f32, [f32; 4]),
         paint: impl Fn(f32, f32) -> [f32; 4],
     ) {
         let scale = self.scale;
@@ -451,31 +438,28 @@ impl<'a> Canvas<'a> {
             return;
         };
         let size = (bounds.width * scale, bounds.height * scale);
-        let inner = (size.0 - 2.0 * border, size.1 - 2.0 * border);
-        let limit = (inner.0.min(inner.1) * 0.5).max(0.0);
-        let [top_left, top_right, bottom_right, bottom_left] =
-            radii.map(|radius| (radius - border).clamp(0.0, limit));
+        let [top_left, top_right, bottom_right, bottom_left] = reaches;
         let opaque = (fill[3] >= 1.0).then(|| bytes(fill, self.order));
         let (left, top) = (bounds.x * scale, bounds.y * scale);
         let order = self.order;
         for y in rows {
             let center_y = crate::geometry::coordinate(y) + 0.5 - top;
-            let from_edge = (center_y - border).min(size.1 - border - center_y);
-            let (left_radius, right_radius) = if center_y < size.1 * 0.5 {
+            let from_edge = center_y.min(size.1 - center_y);
+            let (left_reach, right_reach) = if center_y < size.1 * 0.5 {
                 (top_left, top_right)
             } else {
                 (bottom_left, bottom_right)
             };
-            let inset = |radius: f32| {
-                border
-                    + if from_edge >= radius + 1.0 {
-                        1.0
-                    } else {
-                        radius + 1.0
-                    }
+            let rim = border + 1.0;
+            let inset = |reach: f32| {
+                if from_edge >= reach {
+                    rim
+                } else {
+                    rim.max(reach)
+                }
             };
-            let whole = if from_edge >= 1.0 && inner.0 > 0.0 {
-                inset(left_radius)..=size.0 - inset(right_radius)
+            let whole = if from_edge >= rim {
+                inset(left_reach)..=size.0 - inset(right_reach)
             } else {
                 f32::INFINITY..=f32::NEG_INFINITY
             };
@@ -503,13 +487,14 @@ impl<'a> Canvas<'a> {
         );
         let radius = (shadow.corner_radius * scale).clamp(0.0, half.0.min(half.1));
         let sigma = (margin / 3.0).max(0.001);
+        let shape = shape(shadow.bounds, [radius; 4], scale);
         let color = premultiplied(shadow.color);
         let reach = shadow.bounds.inset(-shadow.blur, -shadow.blur);
         self.each(reach, clip, |x, y| {
             let point = (x - margin - half.0, y - margin - half.1);
             let mut strength = blurred_box(point, half, radius, sigma);
             if shadow.hollow {
-                strength *= 1.0 - coverage(point, half, [radius; 4]);
+                strength *= 1.0 - shape.coverage(x - margin, y - margin);
             }
             color.map(|channel| channel * strength)
         });
@@ -517,11 +502,7 @@ impl<'a> Canvas<'a> {
 
     fn glow(&mut self, glow: &Glow, clip: Clip) {
         let scale = self.scale;
-        let half = (
-            glow.bounds.width * scale * 0.5,
-            glow.bounds.height * scale * 0.5,
-        );
-        let radii = glow.corner_radii.scaled(scale);
+        let shape = shape(glow.bounds, glow.corner_radii.scaled(scale), scale);
         let edge = glow.edge * scale;
         let light = (
             (glow.x - glow.bounds.x) * scale,
@@ -535,11 +516,12 @@ impl<'a> Canvas<'a> {
             if level <= 0.0 {
                 return [0.0; 4];
             }
-            let point = (x - half.0, y - half.1);
-            let mut covered = coverage(point, half, radii);
-            if edge > 0.0 {
-                covered = (covered - inner_coverage(point, half, radii, edge)).max(0.0);
-            }
+            let covered = if edge > 0.0 {
+                let (outer, inner) = shape.coverage_inside(x, y, edge);
+                outer - inner
+            } else {
+                shape.coverage(x, y)
+            };
             color.map(|channel| channel * level * level * covered)
         });
     }
@@ -622,27 +604,9 @@ impl<'a> Canvas<'a> {
     }
 }
 
-/// How much of the pixel at `point`, relative to the center of a box of `half` size with
-/// corner `radii` (top left, top right, bottom right, bottom left), the box covers.
-fn coverage(point: (f32, f32), half: (f32, f32), radii: [f32; 4]) -> f32 {
-    let [top_left, top_right, bottom_right, bottom_left] = radii;
-    let radius = match (point.0 < 0.0, point.1 < 0.0) {
-        (true, true) => top_left,
-        (false, true) => top_right,
-        (false, false) => bottom_right,
-        (true, false) => bottom_left,
-    };
-    let radius = radius.clamp(0.0, half.0.min(half.1).max(0.0));
-    (0.5 - rounded_box(point, half, radius)).clamp(0.0, 1.0)
-}
-
-/// [`coverage`] of what a border of `width` leaves inside the box.
-fn inner_coverage(point: (f32, f32), half: (f32, f32), radii: [f32; 4], width: f32) -> f32 {
-    let inner = (half.0 - width, half.1 - width);
-    if inner.0 <= 0.0 || inner.1 <= 0.0 {
-        return 0.0;
-    }
-    coverage(point, inner, radii.map(|radius| (radius - width).max(0.0)))
+/// The box at logical `bounds` with physical corner `radii`, in physical pixels.
+fn shape(bounds: Bounds, radii: [f32; 4], scale: f32) -> RoundedBox {
+    RoundedBox::from_radii(bounds.width * scale, bounds.height * scale, radii)
 }
 
 /// A rounded box of `half` size blurred by a Gaussian of `sigma`, at `point` from its center:
@@ -672,19 +636,6 @@ fn blurred_box(point: (f32, f32), half: (f32, f32), radius: f32, sigma: f32) -> 
             row(point.0, point.1 - y) * gaussian(y) * step
         })
         .sum()
-}
-
-/// The signed distance from `point` to a box of `half` size centered on the origin with corners
-/// of `radius`; negative inside.
-fn rounded_box(point: (f32, f32), half: (f32, f32), radius: f32) -> f32 {
-    let q = (
-        point.0.abs() - half.0 + radius,
-        point.1.abs() - half.1 + radius,
-    );
-    let (x, y) = (q.0.max(0.0), q.1.max(0.0));
-    // The renderer's shader takes the same square root; `hypot` costs a library call.
-    let outside = (x * x + y * y).sqrt();
-    outside + q.0.max(q.1).min(0.0) - radius
 }
 
 /// The premultiplied color of `image` at `(u, v)`, from 0 to 1 across it, interpolated between
@@ -1062,6 +1013,12 @@ mod tests {
         rounded: bool,
     ) -> Scene {
         let mut scene = Scene::new(scale);
+        paint_varied(&mut scene, glyph, (x, color), rounded);
+        scene
+    }
+
+    fn paint_varied(scene: &mut Scene, glyph: &Arc<Image>, (x, color): (f32, u32), rounded: bool) {
+        let scale = scene.scale();
         scene.quad(
             Quad::filled(Bounds::new(0.0, 0.0, 64.0, 48.0), rgba(0x1020_30ff))
                 .gradient(rgba(0xe0c0_a0ff), 45.0),
@@ -1111,13 +1068,21 @@ mod tests {
         }
         scene.mask(Bounds::new(40.0, 8.0, 12.0, 9.0), glyph, rgba(0xffff_ffff));
         scene.pop_clip();
-        scene
     }
 
     #[test]
     fn shortcuts_draw_what_the_general_formulas_draw() {
-        for scale in [1.0, 1.25, 1.5, 2.0] {
-            let scene = shortcut_scene(scale);
+        for (scale, gliding) in [1.0, 1.2, 1.25, 1.5, 2.0]
+            .into_iter()
+            .flat_map(|scale| [(scale, false), (scale, true)])
+        {
+            let mut scene = shortcut_scene(scale);
+            if gliding {
+                scene = Scene::new(scale);
+                scene.gliding(true, |scene| {
+                    paint_varied(scene, &glyph(), (3.3, 0x00ff_00ff), true);
+                });
+            }
             #[expect(
                 clippy::cast_possible_truncation,
                 clippy::cast_sign_loss,
@@ -1136,7 +1101,7 @@ mod tests {
                 .position(|(a, b)| a != b);
             assert_eq!(
                 different, None,
-                "the first differing pixel at scale {scale}"
+                "the first differing pixel at scale {scale}, gliding: {gliding}"
             );
         }
     }
@@ -1176,7 +1141,7 @@ mod tests {
         let region = damage(&base, &recolored, width, height).expect("a change");
         assert_eq!(
             region,
-            Rect::new(4, 20, 28, 15),
+            Rect::new(5, 21, 26, 13),
             "the recolored box at 1.5x"
         );
         assert_eq!(

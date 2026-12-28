@@ -10,7 +10,7 @@
 //! dim while pressed.
 use crate::{
     Glyph, Glyphs, Rgba,
-    geometry::Bounds,
+    geometry::{Bounds, physical_side},
     images::Image,
     scene::{Quad, Scene, Shadow},
     text::{FontWeight, TextSystem, fit_text},
@@ -67,12 +67,19 @@ const HOVER_LIGHT: f32 = 0.1;
 /// The width of a text field's edge.
 const FIELD_EDGE: f32 = 1.0;
 
-/// The area inside the edge [`field_surface`] draws around `bounds` with `corner_radius`, and
-/// that area's corner radius: where a field clips its text, so text scrolls through the
-/// padding up to the edge.
-pub fn field_interior(bounds: impl Into<Bounds>, corner_radius: f32) -> (Bounds, f32) {
-    let bounds = bounds.into().inset(FIELD_EDGE, FIELD_EDGE);
-    (bounds, (corner_radius - FIELD_EDGE).max(0.0))
+/// The area inside the edge [`field_surface`] draws in `scene` around `bounds` with
+/// `corner_radius`, and that area's corner radius: where a field clips its text, so text scrolls
+/// through the padding up to the edge.
+pub fn field_interior(
+    scene: &Scene,
+    bounds: impl Into<Bounds>,
+    corner_radius: f32,
+) -> (Bounds, f32) {
+    let edge = scene.line_width(FIELD_EDGE);
+    (
+        scene.inset(bounds, corner_radius, FIELD_EDGE),
+        (corner_radius - edge).max(0.0),
+    )
 }
 
 /// How far toward black a pressed solid fill moves.
@@ -272,13 +279,7 @@ pub fn glyph(
 ) {
     let bounds = bounds.into();
     let logical = crate::geometry::coordinate(size);
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "glyph sizes are small and scale factors positive"
-    )]
-    let physical = (logical * scene.scale()).ceil() as u32;
-    let mask = glyphs.get(glyph, physical.max(1));
+    let mask = glyphs.get(glyph, physical_side(logical, scene.scale()));
     scene.mask(centered(bounds, logical, logical), &mask, color);
 }
 

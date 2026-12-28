@@ -2,16 +2,20 @@
 //!
 //! Positions are logical pixels; the scene's scale maps them to the target's physical pixels.
 //! Later primitives draw over earlier ones.
+//!
+//! Everything lands on whole physical pixels, so edges and outlines are crisp at every scale.
+//! [`Scene::aligned`] says how, and [`Scene::gliding`] leaves it out for what is moving.
 use crate::{
     Rgba,
-    geometry::Bounds,
+    geometry::{Bounds, whole_pixels},
     images::Image,
+    shape::aligned,
     text::{ShapedGlyph, ShapedLine, TextLayout},
 };
 use std::sync::Arc;
 
 /// The radius of each corner of a box, in logical pixels. Each is limited to half the box's
-/// shorter side.
+/// shorter side. [`shape`](crate::shape) describes the curve.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Corners {
     /// The top-left corner.
@@ -33,6 +37,11 @@ impl Corners {
             bottom_right: radius,
             bottom_left: radius,
         }
+    }
+
+    /// Whether every corner has a radius of at least `radius`.
+    pub(crate) fn at_least(self, radius: f32) -> bool {
+        self.scaled(1.0).iter().all(|&corner| corner >= radius)
     }
 
     /// The radii in top-left, top-right, bottom-right, bottom-left order, scaled by `scale`.
@@ -86,7 +95,7 @@ pub struct Quad {
     pub gradient: Option<LinearGradient>,
     /// Outline color, drawn inside the bounds over the fill.
     pub border_color: Rgba,
-    /// Outline width in logical pixels; zero draws none.
+    /// Outline width in logical pixels, drawn as [`Scene::line_width`]; zero draws none.
     pub border_width: f32,
     /// Corner radii in logical pixels.
     pub corner_radii: Corners,
@@ -263,12 +272,17 @@ pub(crate) fn snapped(bounds: Bounds, scale: f32) -> Bounds {
     bounds.snapped(scale)
 }
 
-/// The smallest bounds on whole physical pixels at `scale` that contain `bounds`.
-fn covering_pixels(bounds: Bounds, scale: f32) -> Bounds {
-    let (left, top) = ((bounds.x * scale).floor(), (bounds.y * scale).floor());
+/// The smallest bounds on whole physical pixels at `scale` that contain `bounds`. Edges that
+/// floating point left just past a whole pixel count as being on it.
+pub(crate) fn covering_pixels(bounds: Bounds, scale: f32) -> Bounds {
+    const SLACK: f32 = 1.0e-3;
+    let (left, top) = (
+        (bounds.x * scale + SLACK).floor(),
+        (bounds.y * scale + SLACK).floor(),
+    );
     let (right, bottom) = (
-        (bounds.right() * scale).ceil(),
-        (bounds.bottom() * scale).ceil(),
+        (bounds.right() * scale - SLACK).ceil(),
+        (bounds.bottom() * scale - SLACK).ceil(),
     );
     Bounds::new(
         left / scale,
@@ -379,6 +393,8 @@ pub struct Scene {
     /// Open opacity groups, innermost last: the index of each one's
     /// [`Primitive::BeginGroup`], or `None` for a fully opaque group that needs none.
     groups: Vec<Option<usize>>,
+    /// Whether what is being added glides between pixels.
+    gliding: bool,
 }
 
 impl PartialEq for Scene {
@@ -401,6 +417,7 @@ impl Scene {
             primitives: Vec::new(),
             clips: Vec::new(),
             groups: Vec::new(),
+            gliding: false,
         }
     }
 
@@ -426,6 +443,46 @@ impl Scene {
         self.primitives.is_empty()
     }
 
+    /// Where a box at `bounds` with `corners` is drawn: on whole physical pixels.
+    ///
+    /// Everything added to the scene goes through this, which is [`aligned`] at the scene's scale. Widgets need it to place one shape by
+    /// another, such as a knob in its track.
+    pub fn aligned(&self, bounds: impl Into<Bounds>, corners: impl Into<Corners>) -> Bounds {
+        if self.gliding {
+            bounds.into()
+        } else {
+            aligned(bounds, corners, self.scale)
+        }
+    }
+
+    /// The width a border or another line `width` logical pixels wide is drawn with: whole
+    /// physical pixels, and at least one unless `width` is zero.
+    pub fn line_width(&self, width: f32) -> f32 {
+        if width > 0.0 {
+            whole_pixels(width, self.scale)
+        } else {
+            0.0
+        }
+    }
+
+    /// The box `by` inside of one drawn at `bounds` with `corners`, on whole pixels and equally
+    /// far from every side: what a border that wide leaves free, or a knob in its track.
+    /// [`Bounds::inset`] by the logical length can leave a gap or end up off the middle.
+    pub fn inset(&self, bounds: impl Into<Bounds>, corners: impl Into<Corners>, by: f32) -> Bounds {
+        let by = self.line_width(by);
+        self.aligned(bounds, corners).inset(by, by)
+    }
+
+    /// Adds what `paint` draws. While `moves` is set, shapes stay between pixels, so they glide
+    /// instead of stepping from pixel to pixel. Their edges are soft meanwhile, so clear `moves`
+    /// once they rest.
+    pub fn gliding(&mut self, moves: bool, paint: impl FnOnce(&mut Self)) {
+        let outer = self.gliding;
+        self.gliding |= moves;
+        paint(self);
+        self.gliding = outer;
+    }
+
     /// Limits later primitives to `bounds`, within any clip already in force.
     pub fn push_clip(&mut self, bounds: impl Into<Bounds>) {
         self.push_rounded_clip(bounds, 0.0);
@@ -439,8 +496,16 @@ impl Scene {
     /// it meets the window's corners. Elsewhere `radius` alone applies.
     pub fn push_rounded_clip(&mut self, bounds: impl Into<Bounds>, radius: f32) {
         let outer = self.current_clip();
-        let bounds = outer.bounds.intersect(bounds.into());
         let radius = radius.max(0.0);
+        let bounds = bounds.into();
+        let bounds = if self.gliding {
+            bounds
+        } else if radius > 0.0 {
+            self.aligned(bounds, radius)
+        } else {
+            bounds.snapped(self.scale)
+        };
+        let bounds = outer.bounds.intersect(bounds);
         let (o, b) = (outer.bounds, bounds);
         let same = |a: f32, b: f32| (a - b).abs() < 1.0e-3;
         let (left, top) = (same(b.x, o.x), same(b.y, o.y));
@@ -520,6 +585,11 @@ impl Scene {
     /// Adds a box.
     pub fn quad(&mut self, quad: Quad) {
         let clip = self.current_clip();
+        let quad = Quad {
+            bounds: self.aligned(quad.bounds, quad.corner_radii),
+            border_width: self.line_width(quad.border_width),
+            ..quad
+        };
         if quad.bounds.is_empty() || quad.bounds.intersect(clip.bounds).is_empty() {
             return;
         }
@@ -531,9 +601,18 @@ impl Scene {
         self.quad(Quad::filled(bounds, color));
     }
 
+    /// Where images are drawn, gliding or not: a soft edge would blur the whole picture.
+    fn aligned_image(&self, bounds: Bounds) -> Bounds {
+        if (bounds.width - bounds.height).abs() < 1.0e-3 && !bounds.is_empty() {
+            bounds.sized_whole(self.scale)
+        } else {
+            bounds.snapped(self.scale)
+        }
+    }
+
     /// Draws `image` stretched over `bounds` at `opacity` from 0 to 1.
     pub fn image(&mut self, bounds: impl Into<Bounds>, image: &Arc<Image>, opacity: f32) {
-        let (bounds, clip) = (bounds.into(), self.current_clip());
+        let (bounds, clip) = (self.aligned_image(bounds.into()), self.current_clip());
         if bounds.is_empty() || bounds.intersect(clip.bounds).is_empty() {
             return;
         }
@@ -547,7 +626,7 @@ impl Scene {
 
     /// Draws `color` through the alpha channel of `mask`, stretched over `bounds`.
     pub fn mask(&mut self, bounds: impl Into<Bounds>, mask: &Arc<Image>, color: Rgba) {
-        let (bounds, clip) = (bounds.into(), self.current_clip());
+        let (bounds, clip) = (self.aligned_image(bounds.into()), self.current_clip());
         if bounds.is_empty() || bounds.intersect(clip.bounds).is_empty() {
             return;
         }
@@ -567,6 +646,10 @@ impl Scene {
         } else {
             0.0
         };
+        let shadow = Shadow {
+            bounds: self.aligned(shadow.bounds, shadow.corner_radius),
+            ..shadow
+        };
         let reach = shadow.bounds.inset(-blur, -blur);
         if shadow.bounds.is_empty() || reach.intersect(clip.bounds).is_empty() {
             return;
@@ -581,6 +664,11 @@ impl Scene {
     /// reaches nothing, adds nothing.
     pub fn glow(&mut self, glow: Glow) {
         let clip = self.current_clip();
+        let glow = Glow {
+            bounds: self.aligned(glow.bounds, glow.corner_radii),
+            edge: self.line_width(glow.edge),
+            ..glow
+        };
         let finite = [glow.x, glow.y, glow.radius].iter().all(|v| v.is_finite());
         if !finite
             || glow.radius <= 0.0
@@ -696,6 +784,114 @@ mod tests {
         scene.pop_clip();
         scene.push_clip(Bounds::new(10.0, 10.0, 20.0, 20.0));
         assert!(scene.current_clip().is_square(), "away from every corner");
+    }
+
+    /// `value` in physical pixels, which has to be a whole number.
+    fn whole(value: f32, scale: f32) -> f32 {
+        let pixels = value * scale;
+        assert!((pixels - pixels.round()).abs() < 1.0e-3, "{pixels} pixels");
+        pixels.round()
+    }
+
+    #[test]
+    fn everything_lands_on_whole_pixels_at_every_scale() {
+        // The scales compositors offer are multiples of 1/120.
+        for steps in 120..=360_u16 {
+            let scale = f32::from(steps) / 120.0;
+            for at in 0..60_u16 {
+                let (x, y) = (f32::from(at) * 1.5, f32::from(at) + 0.3);
+                let mut scene = Scene::new(scale);
+                let bounds = Bounds::new(x, y, 41.0, 28.0);
+                scene.quad(
+                    Quad::filled(bounds, rgba(0xffff_ffff))
+                        .rounded(6.0)
+                        .border(1.0, rgba(0xff)),
+                );
+                scene.push_rounded_clip(bounds, 6.0);
+                scene.fill(bounds, rgba(0xffff_ffff));
+                for primitive in scene.primitives() {
+                    let Primitive::Quad { quad, clip } = primitive else {
+                        panic!("only boxes were added");
+                    };
+                    assert_eq!(quad.bounds, scene.aligned(bounds, 6.0), "{scale} {at}");
+                    let drawn = if clip.bounds == Bounds::EVERYTHING {
+                        quad.bounds
+                    } else {
+                        clip.bounds
+                    };
+                    for edge in [drawn.x, drawn.y, drawn.right(), drawn.bottom()] {
+                        whole(edge, scale);
+                    }
+                    whole(quad.border_width, scale);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn neighbors_meet_and_shapes_without_neighbors_keep_their_size() {
+        for scale in [1.0, 1.1, 1.2, 1.25, 1.5, 1.75, 2.0, 2.25] {
+            let scene = Scene::new(scale);
+            let mut lines = Vec::new();
+            for at in 0..40_u16 {
+                let at = f32::from(at);
+                let upper = scene.aligned(Bounds::new(0.0, at, 80.0, 28.0), 0.0);
+                let lower = scene.aligned(Bounds::new(0.0, at + 28.0, 80.0, 28.0), 6.0);
+                assert_eq!(
+                    whole(upper.bottom(), scale),
+                    whole(lower.y, scale),
+                    "a seam at {at}, {scale}x"
+                );
+                let circle = scene.aligned(Bounds::new(at * 0.7, at, 18.0, 18.0), 9.0);
+                assert_eq!(whole(circle.width, scale), whole(circle.height, scale));
+                let checkbox = scene.aligned(Bounds::new(at * 0.7, at, 18.0, 18.0), 4.0);
+                assert_eq!(checkbox.width.to_bits(), circle.width.to_bits());
+                let line = scene.aligned(Bounds::new(0.0, at, 80.0, 1.0), 0.0);
+                lines.push(whole(line.height, scale));
+            }
+            assert!(
+                lines.windows(2).all(|pair| (pair[0] - pair[1]).abs() < 0.5),
+                "lines of different thickness at {scale}x: {lines:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_is_inside_a_border_meets_it() {
+        for scale in [1.0, 1.2, 1.25, 1.5, 1.75, 2.0] {
+            let scene = Scene::new(scale);
+            for at in 0..40_u16 {
+                let outer = Bounds::new(f32::from(at), 7.0, 120.0, 60.0);
+                let inner = scene.inset(outer, 10.0, 1.0);
+                let outer = scene.aligned(outer, 10.0);
+                let line = whole(scene.line_width(1.0), scale);
+                assert!(line >= 1.0);
+                assert_eq!(whole(inner.x, scale) - whole(outer.x, scale), line);
+                assert_eq!(
+                    whole(outer.right(), scale) - whole(inner.right(), scale),
+                    line
+                );
+                // Drawing it doesn't move it again.
+                assert_eq!(
+                    whole(scene.aligned(inner, 9.0).x, scale),
+                    whole(inner.x, scale)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_gliding_shape_stays_between_pixels_and_the_next_one_doesnt() {
+        let mut scene = Scene::new(1.0);
+        let bounds = Bounds::new(3.4, 5.0, 8.0, 8.0);
+        scene.gliding(true, |scene| scene.fill(bounds, rgba(0xffff_ffff)));
+        scene.fill(bounds, rgba(0xffff_ffff));
+        let drawn: Vec<f32> = scene
+            .primitives()
+            .iter()
+            .map(|primitive| primitive.drawn_area(1.0).x)
+            .collect();
+        assert_eq!(drawn, [3.4, 3.0]);
     }
 
     #[test]

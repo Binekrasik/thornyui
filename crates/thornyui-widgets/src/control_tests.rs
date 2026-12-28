@@ -281,3 +281,38 @@ fn pictures_and_busy_indicators_draw() {
     );
     assert!(ui.is_animating(), "busy indicators keep redrawing");
 }
+
+/// Whether `image` looks the same from the left and the right, and from above and below, around
+/// the middle of what it shows.
+fn is_symmetric(image: &Image) -> bool {
+    let shows = |x: u32, y: u32| image.pixel(x, y).is_some_and(|pixel| pixel[3] > 0);
+    let columns = (0..image.width()).filter(|&x| (0..image.height()).any(|y| shows(x, y)));
+    let rows = (0..image.height()).filter(|&y| (0..image.width()).any(|x| shows(x, y)));
+    let (columns, rows): (Vec<_>, Vec<_>) = (columns.collect(), rows.collect());
+    rows.iter().zip(rows.iter().rev()).all(|(&y, &below)| {
+        columns
+            .iter()
+            .zip(columns.iter().rev())
+            .all(|(&x, &beside)| {
+                let pixel = image.pixel(x, y);
+                pixel == image.pixel(beside, y) && pixel == image.pixel(x, below)
+            })
+    })
+}
+
+#[test]
+fn round_marks_are_round_and_centered_at_every_scale_and_place() {
+    for scale in [1.0, 1.1, 1.2, 1.25, 1.4, 1.5, 1.75, 2.0, 2.4] {
+        for shift in 0..5_u8 {
+            let mark = radio("", true).on_select(());
+            let root = crate::widgets::container(mark)
+                .padding(crate::widgets::Insets::all(3.0 + f32::from(shift)));
+            let (mut ui, mut text) = ui::<()>(root.into());
+            ui.resize(Size::new(40.0, 40.0), scale);
+            let mut scene = Scene::new(scale);
+            ui.paint(&mut scene, &mut text);
+            let image = thornyui::software::render(&scene, 100, 100, rgba(0)).expect("rendered");
+            assert!(is_symmetric(&image), "{scale}x, moved by {shift}");
+        }
+    }
+}

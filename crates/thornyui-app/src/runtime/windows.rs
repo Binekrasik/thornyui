@@ -26,7 +26,7 @@ use smithay_client_toolkit::{
         },
     },
 };
-use thornyui::Bounds;
+use thornyui::{Bounds, geometry::coordinate, shape::corner_reach};
 use wayland_client::{
     Proxy,
     protocol::{wl_seat::WlSeat, wl_surface::WlSurface},
@@ -449,12 +449,13 @@ impl<A: App> State<A> {
         };
         match window.size {
             Some((width, height)) if radius > 0.0 => {
+                let reach = corner_reach(radius, coordinate(width.min(height)));
                 #[expect(
                     clippy::cast_possible_truncation,
                     clippy::cast_possible_wrap,
                     reason = "window sizes and corner radii are small"
                 )]
-                let (width, height, corner) = (width as i32, height as i32, radius.ceil() as i32);
+                let (width, height, corner) = (width as i32, height as i32, reach.ceil() as i32);
                 region.add(0, corner, width, (height - 2 * corner).max(0));
                 region.add(corner, 0, (width - 2 * corner).max(0), height);
             }

@@ -470,9 +470,10 @@ impl<M> Widget<M> for Frame<M> {
         let inset = self.inset();
         let clipped = inset > 0.0 || self.radius > 0.0;
         if clipped {
-            let inner = bounds.inset(inset, inset);
-            cx.scene()
-                .push_rounded_clip(inner, (self.radius - inset).max(0.0));
+            let scene = cx.scene();
+            let inner = scene.inset(bounds, self.radius, inset);
+            let radius = (self.radius - scene.line_width(inset)).max(0.0);
+            scene.push_rounded_clip(inner, radius);
         }
         for child in &self.children {
             child.paint(cx);

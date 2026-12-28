@@ -46,6 +46,7 @@ use thornyui::{
     Bounds, FontWeight, Glyphs, Icon, Rgba, Scene, TextAlign as LayoutAlign, TextStyle, TextWrap,
     anim::{Curve, Easing, Transition},
     controls::Levels,
+    geometry::physical_side,
     theme::LINE_HEIGHT,
 };
 
@@ -91,13 +92,7 @@ pub(crate) fn draw_icon(
     size: f32,
     color: Rgba,
 ) {
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "icon sizes are small and scale factors positive"
-    )]
-    let physical = (size * scene.scale()).ceil() as u32;
-    if let Some(mask) = glyphs.icon(icon, physical.max(1)) {
+    if let Some(mask) = glyphs.icon(icon, physical_side(size, scene.scale())) {
         let at = Bounds::new(
             bounds.x + (bounds.width - size) / 2.0,
             bounds.y + (bounds.height - size) / 2.0,

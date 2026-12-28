@@ -16,7 +16,15 @@ high-contrast schemes follow the same shapes.
 Controls paint into a `Scene`, a display list of boxes (per-corner radii,
 borders and linear gradients), soft shadows, glows, images, icons and text, clipped
 to rounded rectangles and faded in opacity groups, which blend what they hold
-as one picture, as CSS `opacity` does. `Renderer` draws a scene into any wgpu texture, such as
+as one picture, as CSS `opacity` does.
+
+A scene puts boxes, outlines and clips on whole physical pixels, so they are
+crisp at fractional scales such as 1.2x too, where a hairline is one pixel
+everywhere. `Scene::gliding` leaves that out for shapes while they move.
+Corners are halfway between a circle and a squircle, described in
+`thornyui::shape` for compositors that cut windows or blur to the same shape.
+
+`Renderer` draws a scene into any wgpu texture, such as
 a window surface's current frame. `Headless` owns its own device and returns
 frames as images, so it works with no window or display. `software::render`
 draws the same scene with the CPU, for machines without a working graphics

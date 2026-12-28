@@ -2,7 +2,10 @@
 //! their own colors, and [`Canvas`] for drawing straight into the scene.
 use crate::ui::{Axis, LayoutCx, PaintCx, Size, Widget};
 use std::{rc::Rc, sync::Arc};
-use thornyui::{Bounds, Icon, Image, Rgba, Scene, Theme, geometry::coordinate};
+use thornyui::{
+    Bounds, Icon, Image, Rgba, Scene, Theme,
+    geometry::{coordinate, physical_side},
+};
 
 /// A monochrome icon in the theme's text color or a color of its own.
 pub struct IconView {
@@ -45,13 +48,7 @@ impl<M> Widget<M> for IconView {
         let color = self.color.unwrap_or(cx.theme().text_primary);
         let (scene, glyphs) = cx.scene_and_glyphs();
         let logical = self.size.min(bounds.width).min(bounds.height);
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "icon sizes are small and scale factors positive"
-        )]
-        let physical = (logical * scene.scale()).ceil() as u32;
-        if let Some(mask) = glyphs.icon(self.icon, physical.max(1)) {
+        if let Some(mask) = glyphs.icon(self.icon, physical_side(logical, scene.scale())) {
             scene.mask(centered(bounds, logical, logical), &mask, color);
         } else {
             log::warn!("icon {} does not parse", self.icon.name());

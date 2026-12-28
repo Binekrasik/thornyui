@@ -20,6 +20,7 @@ pub mod images;
 pub mod menu;
 pub mod renderer;
 pub mod scene;
+pub mod shape;
 pub mod software;
 pub mod text;
 pub mod theme;

@@ -32,7 +32,7 @@ use crate::{
     anim::{Animated, Curve, Easing, Spring, Transition, lerp},
     color::rgba,
     controls::{drop_shadow, label, panel_surface},
-    geometry::{Bounds, coordinate},
+    geometry::{Bounds, coordinate, physical_side},
     images::Image,
     scene::{Quad, Scene},
     text::{FontWeight, TextSystem},
@@ -859,26 +859,20 @@ fn paint_switch(scene: &mut Scene, theme: &Theme, slot: Bounds, on: f32, rtl: bo
         scene.quad(Quad::filled(track, faded(theme.accent, shown)).rounded(round));
     }
     // The knob sits at the end edge when on, which is the left in right-to-left text.
-    let inset = (SWITCH_HEIGHT - SWITCH_KNOB) / 2.0;
-    let travel = SWITCH_WIDTH - 2.0 * inset - SWITCH_KNOB;
-    let knob_x = if rtl {
-        track.right() - inset - SWITCH_KNOB - travel * on
-    } else {
-        track.x + inset + travel * on
+    let room = scene.inset(track, round, (SWITCH_HEIGHT - SWITCH_KNOB) / 2.0);
+    let along = if rtl { 1.0 - on } else { on };
+    let knob = Bounds {
+        x: room.x + (room.width - room.height) * along,
+        width: room.height,
+        ..room
     };
-    let knob = Bounds::new(knob_x, track.y + inset, SWITCH_KNOB, SWITCH_KNOB);
     let color = lerp(theme.knob_off, theme.knob, shown);
-    scene.quad(Quad::filled(knob, color).rounded(SWITCH_KNOB / 2.0));
+    let knob = Quad::filled(knob, color).rounded(room.height / 2.0);
+    scene.gliding(on > 0.0 && on < 1.0, |scene| scene.quad(knob));
 }
 
 fn draw_icon(scene: &mut Scene, glyphs: &mut Glyphs, icon: Icon, slot: Bounds, color: Rgba) {
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "icons are small and scale factors positive"
-    )]
-    let physical = (ICON * scene.scale()).ceil() as u32;
-    if let Some(mask) = glyphs.icon(icon, physical.max(1)) {
+    if let Some(mask) = glyphs.icon(icon, physical_side(ICON, scene.scale())) {
         scene.mask(centered(slot, ICON), &mask, color);
     }
 }
