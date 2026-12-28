@@ -116,7 +116,7 @@ pub struct Theme {
     /// The resting fill of controls such as an unchecked box or the track of a switch, slider or
     /// progress bar.
     pub control_fill: Rgba,
-    /// The knob of a switch that is on and the thumb of a slider.
+    /// The knob of a switch that is on.
     pub knob: Rgba,
     /// The knob of a switch that is off.
     pub knob_off: Rgba,
@@ -404,7 +404,8 @@ impl Theme {
         self.fitted(base, TEXT_CONTROL, 12)
     }
 
-    /// Height of a compact button or slider in a dense panel, growing with the text size.
+    /// Height of a compact button in a dense panel and of a slider's track, growing with the text
+    /// size.
     pub fn compact_control_height(&self) -> u32 {
         let base = if self.large_targets { 40 } else { 28 };
         self.fitted(base, TEXT_CONTROL, 6)

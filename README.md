@@ -108,8 +108,9 @@ builds only the rows in view), `carousel`, `container` (padding, size limits,
 alignment and a background), horizontal and vertical stacks with spacers, and
 `layers` for in-window dialogs, dropdowns, tooltips and toasts (a `container`
 draws itself as a `.card()` that groups controls or a `.dialog()`), `checkbox`, `radio`, `switch`, `disclosure` (a label with a chevron
-that shows or hides a section), `slider`, `progress_bar`, `spinner`, `grid`,
-`zstack`,
+that shows or hides a section), `slider` (a thick track with a handle to take
+hold of, `.step()`s, a mark at the `.previous()` value and a grey `.muted()`
+look), `progress_bar`, `spinner`, `grid`, `zstack`,
 `icon` (bundled glyphs or the application's own SVG icons), `image` and
 `canvas` for custom drawing. Stacks shrink
 text that does not fit, so wrapping text grows taller instead of overflowing,
@@ -149,18 +150,21 @@ controls use it throughout:
 The controls move on an exponential ease-out, which covers most of the way at
 once and settles in a short tail:
 
-- Buttons, marks, tracks and thumbs fade a highlight in under the pointer and
-  keyboard focus, and dim it while pressed. Window buttons light up at once
-  under the pointer, the close button in red, and have no pressed look.
+- Buttons, marks and sliders fade a highlight in under the pointer and
+  keyboard focus, and all but sliders dim while pressed. Window buttons light
+  up at once under the pointer, the close button in red, and have no pressed
+  look.
 - A checkbox fills with the accent and draws its tick in stroke first; a radio
   grows its dot into place; a switch slides its knob across, stretching it
   toward the other end while held. A switch's knob also follows a drag, and
   slides to the nearer end when let go.
 - A focused text field fades its edge to the focus color. A password field's
   eye cross-fades between open and shut.
-- A slider's thumb glides to a value picked by a click or a key. Progress bars
-  glide to each new value on a spring, and an indeterminate bar eases through
-  each sweep, redrawn at the display's frame rate like a spinner.
+- A slider's handle glides to a value picked by a click or a key, follows a
+  pointer that holds it, or stops at each step when those are far apart, and
+  grows taller and slimmer on a spring while held. Progress bars glide to each
+  new value on a spring, and an indeterminate bar eases through each sweep,
+  redrawn at the display's frame rate like a spinner.
 - A disclosure's chevron slides and cross-fades into its new direction.
 
 `Ui::scroll_to` and
@@ -232,7 +236,7 @@ what changed since the frame each buffer holds.
 `cargo run --example gallery` shows every built-in control in each of its
 states, grouped on cards: text and password fields, text areas, buttons with
 labels and icons, headings, checkboxes, radios, switches, progress bars, a
-spinner, a slider, a light and dark scheme, and a permission dialog with a
+spinner, sliders, a light and dark scheme, and a permission dialog with a
 section that folds away. `cargo run --example counter` opens a small example
 window,
 `cargo run --example text_and_scroll` showcases multi-line labels, input

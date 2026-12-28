@@ -1,6 +1,6 @@
 //! A gallery of the built-in controls in each of their states: text and password fields, text
 //! areas, buttons with labels and icons, headings, checkboxes, radios, switches, progress bars,
-//! a spinner, a slider and a dialog with a section that folds away.
+//! a spinner, sliders and a dialog with a section that folds away.
 //!
 //! ```sh
 //! cargo run --example gallery
@@ -238,8 +238,21 @@ impl Gallery {
                     .align(Align::Center),
                 hstack![
                     text("Volume"),
-                    slider(0.0..=1.0, self.volume).on_change(Message::Volume),
+                    slider(0.0..=1.0, self.volume)
+                        .previous(Some(0.25))
+                        .on_change(Message::Volume),
                     container(text(format!("{:.0} %", self.volume * 100.0))).width(44.0),
+                ]
+                .spacing(12.0)
+                .align(Align::Center),
+                hstack![
+                    text("Muted"),
+                    slider(0.0..=1.0, self.volume)
+                        .muted(true)
+                        .compact()
+                        .on_change(Message::Volume),
+                    text("Unavailable").muted(),
+                    slider(0.0..=1.0, 0.4),
                 ]
                 .spacing(12.0)
                 .align(Align::Center),
