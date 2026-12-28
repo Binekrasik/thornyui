@@ -19,7 +19,7 @@ pub(crate) mod state;
 pub(crate) mod tree;
 
 pub(crate) use context::Frame;
-pub use context::{EventCx, LayoutCx, PaintCx};
+pub use context::{EventCx, LayoutCx, NearPointer, PaintCx};
 pub use element::{Element, Widget, WidgetExt};
 pub use state::StateView;
 
@@ -32,7 +32,7 @@ use crate::{
     text_edit::CursorBlink,
     window::{WindowRequest, WindowState},
 };
-use context::{Effects, EventInfo, FocusRequest, Interaction};
+use context::{Effects, EventInfo, FocusRequest, Interaction, Pointer};
 use element::{AnyMessage, Erased, Node, map_messages};
 use state::{Animations, States};
 use std::{
@@ -306,6 +306,8 @@ pub struct Ui<M> {
     scheduled_wake: Option<Instant>,
     /// When a widget asked, while painting, to be painted again.
     paint_wake: Option<Instant>,
+    /// Where a moving pointer changes what the last paint drew.
+    pointer_zones: Vec<Bounds>,
     message: PhantomData<fn() -> M>,
 }
 
@@ -343,6 +345,7 @@ impl<M: 'static> Ui<M> {
             last_now: Instant::now(),
             scheduled_wake: None,
             paint_wake: None,
+            pointer_zones: Vec::new(),
             message: PhantomData,
         }
     }
@@ -719,10 +722,12 @@ impl<M: 'static> Ui<M> {
             cursor_blink: self.cursor_blink,
             repaint_at: None,
             animating: false,
+            pointer_zones: Vec::new(),
         };
         root.paint(&mut cx);
         self.paint_wake = cx.repaint_at;
         self.fx.paint_animating = cx.animating;
+        self.pointer_zones = cx.pointer_zones;
     }
 
     /// Routes `input` to widgets and returns what none of them handled.
@@ -777,6 +782,7 @@ impl<M: 'static> Ui<M> {
             Input::PointerMoved { x, y } => self.pointer_moved(x, y, now, text),
             Input::PointerLeft => {
                 self.pointer = None;
+                self.pointer_changed();
                 self.scroll_latch = None;
                 let target = self.stylus.and_then(|stylus| self.hit_at(stylus.position));
                 self.set_hover(target, PointerKind::Mouse, now, text);
@@ -930,12 +936,30 @@ impl<M: 'static> Ui<M> {
 
     fn pointer_moved(&mut self, x: f32, y: f32, now: Instant, text: &mut TextSystem) {
         self.pointer = Some((x, y));
+        self.pointer_changed();
         if let Some(latch) = self.scroll_latch
             && (x - latch.pointer.0).hypot(y - latch.pointer.1) > SCROLL_LATCH_MOVE_LIMIT
         {
             self.scroll_latch = None;
         }
         self.hover_moved(x, y, PointerKind::Mouse, now, text);
+    }
+
+    /// Shows the widgets where the mouse or the stylus is now, and paints again if that changes
+    /// something near it.
+    fn pointer_changed(&mut self) {
+        let at = self.stylus.map(|stylus| stylus.position).or(self.pointer);
+        let before = self.interaction.pointer;
+        self.interaction.pointer = Pointer {
+            at: at.or(before.at),
+            over: at.is_some(),
+        };
+        let near = |(x, y)| self.pointer_zones.iter().any(|zone| zone.contains(x, y));
+        if self.interaction.pointer != before
+            && (at.is_some_and(near) || before.at.is_some_and(near))
+        {
+            self.fx.repaint = true;
+        }
     }
 
     /// Moves the hover to what a mouse or a hovering stylus points at, and sends the movement to
@@ -1149,6 +1173,7 @@ impl<M: 'static> Ui<M> {
             position: (x, y),
             info: stylus,
         });
+        self.pointer_changed();
         if entering && !self.touches.is_empty() {
             // Palm rejection: the hand holding the stylus rests on the screen.
             self.touch_cancel(now, text);
@@ -1171,6 +1196,7 @@ impl<M: 'static> Ui<M> {
             self.cancel_press(now, text);
         }
         self.stylus = None;
+        self.pointer_changed();
         let target = self.pointer.and_then(|pointer| self.hit_at(pointer));
         self.set_hover(target, PointerKind::Stylus, now, text);
     }

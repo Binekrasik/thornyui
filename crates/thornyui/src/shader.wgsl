@@ -23,7 +23,6 @@ const KIND_GLOW: f32 = 4.0;
 // shape.rs says what these are.
 const SMOOTH_REACH: f32 = 1.6;
 const SMOOTH_EXPONENT: f32 = 3.0;
-const CURVE_SOFTNESS: f32 = 0.5;
 
 struct Instance {
     // x, y, width, height in physical pixels.
@@ -96,9 +95,9 @@ fn corner_radius(point: vec2<f32>, radii: vec4<f32>) -> f32 {
 }
 
 // Where the pixel at `point`, from the center of a box of `half_size` with `radii`, lies on its
-// edge: the distance to it, negative inside, the absolute components of its normal, the larger one
-// first, and how sharp it is. RoundedBox in shape.rs explains the corners' curve.
-fn edge(point: vec2<f32>, half_size: vec2<f32>, radii: vec4<f32>) -> vec4<f32> {
+// edge: the distance to it, negative inside, and the absolute components of its normal, the larger
+// one first. RoundedBox in shape.rs explains the corners' curve.
+fn edge(point: vec2<f32>, half_size: vec2<f32>, radii: vec4<f32>) -> vec3<f32> {
     let limit = max(min(half_size.x, half_size.y), 0.0);
     let radius = clamp(corner_radius(point, radii), 0.0, limit);
     let reach = min(radius * SMOOTH_REACH, limit);
@@ -106,7 +105,7 @@ fn edge(point: vec2<f32>, half_size: vec2<f32>, radii: vec4<f32>) -> vec4<f32> {
     let longer = max(q.x, q.y);
     let shorter = min(q.x, q.y);
     if shorter <= 0.0 {
-        return vec4<f32>(longer - reach, 1.0, 0.0, 0.0);
+        return vec3<f32>(longer - reach, 1.0, 0.0);
     }
     var smoothing = 0.0;
     if radius > 0.0 {
@@ -120,17 +119,16 @@ fn edge(point: vec2<f32>, half_size: vec2<f32>, radii: vec4<f32>) -> vec4<f32> {
     let gradient = steepness / pow(sum, 1.0 - 1.0 / exponent);
     let from_center = longer * pow(sum, 1.0 / exponent);
     let near = min(from_center / max(reach, 0.001), 1.0);
-    return vec4<f32>(
+    return vec3<f32>(
         (from_center - reach) / mix(1.0, gradient, near),
         1.0 / steepness,
         slope / steepness,
-        smoothing,
     );
 }
 
-// How much of a pixel counts as on the inner side of `edge` moved `inward`: the area of a unit
-// square cut by a straight line, or less of a fade the sharper the edge is.
-fn covered(edge: vec4<f32>, inward: f32) -> f32 {
+// How much of a pixel lies on the inner side of `edge` moved `inward`: the area of a unit square
+// cut by a straight line.
+fn covered(edge: vec3<f32>, inward: f32) -> f32 {
     let distance = edge.x + inward;
     let away = abs(distance);
     let reach = (edge.y + edge.z) * 0.5;
@@ -143,14 +141,7 @@ fn covered(edge: vec4<f32>, inward: f32) -> f32 {
             outside = left * left / (2.0 * edge.y * edge.z);
         }
     }
-    let area = select(1.0 - outside, outside, distance > 0.0);
-    let sharp = clamp(0.5 - distance / CURVE_SOFTNESS, 0.0, 1.0);
-    return mix(area, sharp, edge.w);
-}
-
-// `edge` as an outline's, which is equally sharp along every curve.
-fn outlined(edge: vec4<f32>) -> vec4<f32> {
-    return vec4<f32>(edge.xyz, select(0.0, 1.0, edge.z > 0.0));
+    return select(1.0 - outside, outside, distance > 0.0);
 }
 
 // How much of the pixel at `point` a box of `half_size` with `radii` covers.
@@ -230,10 +221,7 @@ fn fs_main(in: Varyings) -> @location(0) vec4<f32> {
     if kind > KIND_GLOW - 0.5 {
         let half_size = in.size * 0.5;
         let point = in.local - half_size;
-        var at = edge(point, half_size, in.radii);
-        if in.params.x > 0.0 {
-            at = outlined(at);
-        }
+        let at = edge(point, half_size, in.radii);
         var lit = covered(at, 0.0);
         if in.params.x > 0.0 {
             lit -= covered(at, in.params.x);
@@ -270,10 +258,7 @@ fn fs_main(in: Varyings) -> @location(0) vec4<f32> {
         let edges = clamp(half_size - abs(point) + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));
         return encode(premultiply(in.color) * (edges.x * edges.y * clipped));
     }
-    var at = edge(point, half_size, in.radii);
-    if border_width > 0.0 {
-        at = outlined(at);
-    }
+    let at = edge(point, half_size, in.radii);
     let outer = covered(at, 0.0);
     var fill_color = premultiply(in.color);
     if in.extra.z > 0.5 {

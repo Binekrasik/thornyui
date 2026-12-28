@@ -291,15 +291,21 @@ impl<M: Clone + 'static> Widget<M> for Layers<M> {
 
     fn paint(&self, cx: &mut PaintCx<'_>) {
         let bounds = cx.bounds();
-        self.children[0].paint(cx);
-        for (layer, content) in self.layers.iter().zip(&self.children[1..]) {
-            if !layer.shown {
-                continue;
+        let covered = self.inert_children();
+        for (index, content) in self.children.iter().enumerate() {
+            if let Some(layer) = index.checked_sub(1).map(|index| &self.layers[index]) {
+                if !layer.shown {
+                    continue;
+                }
+                if layer.scrim {
+                    cx.scene().fill(bounds, rgba(SCRIM));
+                }
             }
-            if layer.scrim {
-                cx.scene().fill(bounds, rgba(SCRIM));
+            if index < covered {
+                cx.paint_covered(content);
+            } else {
+                content.paint(cx);
             }
-            content.paint(cx);
         }
     }
 

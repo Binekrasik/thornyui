@@ -5,6 +5,9 @@
 //! each edge. Where a box has no room for that, such as at the ends of a pill, the corner turns
 //! into a circle's as the room runs out, so a box rounded to half its side is a circle.
 //!
+//! A pixel on an edge shows as much of the box as the box covers of it, which draws every curve as
+//! smooth as the pixels allow.
+//!
 //! `shader.wgsl` computes the same. Compositors that cut windows or blur to a panel's shape need
 //! the same formulas, or the panel's corners stick out of it.
 use crate::{geometry::Bounds, scene::Corners};
@@ -14,11 +17,6 @@ pub const SMOOTH_REACH: f32 = 1.6;
 /// The exponent of a corner's superellipse with room for its whole reach: 2 is a circle and 4 a
 /// squircle.
 pub const SMOOTH_EXPONENT: f32 = 3.0;
-/// How far a corner's edge fades across a pixel. An edge that fades across all of it, as the
-/// exact area gives, makes a thin outline look wider along its curves than along its sides.
-/// Circles and the ends of pills without an outline have no sides to compare with, and take the
-/// exact area.
-pub const CURVE_SOFTNESS: f32 = 0.5;
 
 /// The thickest a square-cornered box can be, in physical pixels, and still count as a line.
 const LINE: f32 = 3.0;
@@ -89,30 +87,12 @@ struct Edge {
     distance: f32,
     /// The absolute components of the edge's unit normal, the larger one first.
     normal: (f32, f32),
-    /// How much of the exact area gives way to an edge [`CURVE_SOFTNESS`] wide, from 0 to 1.
-    sharpness: f32,
 }
 
 impl Edge {
-    /// The edge as an outline's, which is equally sharp along every curve.
-    fn outlined(self) -> Self {
-        let curved = self.normal.1 > 0.0;
-        Self {
-            sharpness: if curved { 1.0 } else { 0.0 },
-            ..self
-        }
-    }
-
-    /// How much of a pixel counts as on the inner side of the edge moved `inward`.
-    fn covered(self, inward: f32) -> f32 {
-        let area = self.area(inward);
-        let sharp = (0.5 - (self.distance + inward) / CURVE_SOFTNESS).clamp(0.0, 1.0);
-        area + (sharp - area) * self.sharpness
-    }
-
     /// How much of a pixel lies on the inner side of the edge moved `inward`: the exact area of
     /// a unit square cut by a straight line.
-    fn area(self, inward: f32) -> f32 {
+    fn covered(self, inward: f32) -> f32 {
         let distance = self.distance + inward;
         let (a, b) = self.normal;
         let away = distance.abs();
@@ -172,7 +152,6 @@ impl RoundedBox {
             return Edge {
                 distance: long - reach,
                 normal: (1.0, 0.0),
-                sharpness: 0.0,
             };
         }
         // The superellipse's implicit function over the length of its gradient, which is the
@@ -189,7 +168,6 @@ impl RoundedBox {
         Edge {
             distance: (from_center - reach) / (1.0 + (gradient - 1.0) * near),
             normal: (1.0 / steepness, slope / steepness),
-            sharpness: smoothing,
         }
     }
 
@@ -207,10 +185,7 @@ impl RoundedBox {
     /// [`RoundedBox::coverage`], and how much of the pixel lies inside a border `width` wide.
     /// The border is equally wide along the curves.
     pub fn coverage_inside(&self, x: f32, y: f32, width: f32) -> (f32, f32) {
-        let mut edge = self.edge(x, y);
-        if width > 0.0 {
-            edge = edge.outlined();
-        }
+        let edge = self.edge(x, y);
         (edge.covered(0.0), edge.covered(width))
     }
 
@@ -253,7 +228,7 @@ mod tests {
                 let mut column = 0.5;
                 while column < reach {
                     let area = counted(side / 2.0, reach, SMOOTH_EXPONENT, column, row);
-                    let off = (shape.edge(column, row).area(0.0) - area).abs();
+                    let off = (shape.coverage(column, row) - area).abs();
                     if off > worst.0 {
                         worst = (off, column, row);
                     }
@@ -311,39 +286,6 @@ mod tests {
                 at += step;
             }
             assert!((thickness - width).abs() < 0.06, "{width}: {thickness}");
-        }
-    }
-
-    #[test]
-    fn an_outline_looks_no_wider_along_its_curves() {
-        // A corner of a panel, of a card's outline and of a pill.
-        for (side, radius, width) in [(80.0, 12.0, 1.0), (80.0, 9.6, 2.0), (30.0, 15.0, 1.0)] {
-            let shape = RoundedBox::new(side, side, radius);
-            // Pixels the outline shows in, those it takes without any smoothing, and those that
-            // the exact area lights.
-            let (mut lit, mut needed, mut touched) = (0.0, 0.0, 0.0);
-            let (mut light, mut area) = (0.0, 0.0);
-            for row in 0..15_u8 {
-                for column in 0..15_u8 {
-                    let (x, y) = (f32::from(column) + 0.5, f32::from(row) + 0.5);
-                    let (outer, inner) = shape.coverage_inside(x, y, width);
-                    let edge = shape.edge(x, y);
-                    lit += f32::from(u8::from(outer - inner > 0.05));
-                    needed += f32::from(u8::from((-width..0.0).contains(&edge.distance)));
-                    let exact = edge.area(0.0) - edge.area(width);
-                    touched += f32::from(u8::from(exact > 0.05));
-                    light += outer - inner;
-                    area += exact;
-                }
-            }
-            assert!(
-                lit - needed < (touched - needed) * 0.6,
-                "{radius}: {lit} pixels for {needed}, and {touched} by area"
-            );
-            assert!(
-                (light / area - 1.0).abs() < 0.08,
-                "{radius}: {light} {area}"
-            );
         }
     }
 
