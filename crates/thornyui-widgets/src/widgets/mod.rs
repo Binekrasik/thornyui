@@ -31,7 +31,7 @@ pub use media::{Canvas, Fit, IconView, ImageView, Painter, canvas, icon, image};
 pub use motion::{DragPhase, DragUpdate, Enter, Motion, Pose, motion};
 pub use progress::{ProgressBar, Spinner, progress_bar, spinner};
 pub use scroll_view::{ScrollView, scroll_view};
-pub use slider::{SLIDER_REACH, Slider, SliderEnd, slider};
+pub use slider::{SLIDER_PUSH_TIME, SLIDER_REACH, Slider, SliderEnd, slider};
 pub use stack::{Align, Spacer, Stack, hstack, spacer, vstack};
 pub use text::{Text, heading, multiline_text, text};
 pub use text_area::{TextArea, text_area};

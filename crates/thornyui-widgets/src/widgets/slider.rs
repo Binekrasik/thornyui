@@ -1,10 +1,11 @@
 //! [`Slider`], a thick track after Material 3 Expressive's with a handle to take hold of.
 //!
-//! The fill is a tint that lets the panel through, and only the handle is solid. A gap on both
+//! The fill is a tint that lets the panel through, and only the handle is solid. The rest of the
+//! track is a thinner bar along the middle, so the fill stands out by its height too. A gap on both
 //! sides sets the handle apart from the track, except at the track's ends, which it reaches. It is
-//! as tall as the track at rest. While held it grows past the track and gets slimmer around its
+//! as tall as the fill at rest. While held it grows past the track and gets slimmer around its
 //! centre, and nothing else moves. An arrow key that would take it past an end of the range pushes it
-//! a little out of the track, where it stays until the key is let go.
+//! a little out of the track. It comes back as soon as it got there, or once a held key is let go.
 //!
 //! A mouse or a hovering stylus casts a faint light around it, also from beside the slider. The light
 //! brings out the pieces' thin glass edges, which don't show without it, and holding anything takes
@@ -57,8 +58,9 @@ const HELD_GROWTH: f32 = 4.0;
 const HANDLE_SLOP: f32 = 6.0;
 /// Width of the mark at the previous value.
 const MARK_WIDTH: f32 = 2.0;
-/// Height of the mark as a share of the track.
-const MARK_HEIGHT: f32 = 0.45;
+/// Height of the empty part of the track as a share of the fill's, and of the mark as a share of the
+/// part it is on.
+const THIN: f32 = 0.45;
 /// Opacity of the mark, in the text's color, which makes it a grey a little apart from the track.
 const MARK_ALPHA: f32 = 0.35;
 /// The distance from the handle over which the mark fades in.
@@ -74,18 +76,22 @@ const EDGE_WIDTH: f32 = 1.0;
 /// How far around the pointer its light reaches.
 const LIGHT_RADIUS: f32 = 96.0;
 /// The pointer's light on the pieces, where it is brightest.
-const LIGHT: Rgba = rgba(0xffff_ff12);
+const LIGHT: Rgba = rgba(0xffff_ff06);
 /// The pointer's light on the edges, on top of [`LIGHT`].
-const EDGE_LIGHT: Rgba = rgba(0xffff_ff58);
+const EDGE_LIGHT: Rgba = rgba(0xffff_ff18);
 /// [`EDGE_LIGHT`] on light surfaces. A white edge would blend into those and make the pieces look
 /// smaller, so the light brings out a dark one.
-const EDGE_LIGHT_ON_LIGHT: Rgba = rgba(0x0000_0040);
+const EDGE_LIGHT_ON_LIGHT: Rgba = rgba(0x0000_0012);
+/// How much the fill and the handle brighten under a pointer, as a share of what they do when held or
+/// focused by the keyboard. The pointer's light comes on top.
+const HOVER_LIFT: f32 = 0.35;
 /// How much of the pointer's light stays while anything is held.
 const HELD_LIGHT: f32 = 0.12;
 /// How far past an end of the track the handle goes when something pushes it there.
-const OVERSHOOT: f32 = 6.0;
-/// How long an arrow key pressed once keeps the handle past an end.
-const PUSH_TIME: Duration = Duration::from_millis(300);
+const OVERSHOOT: f32 = 3.0;
+/// How long a slider's handle takes to get past an end. An arrow key pressed once keeps it out for no
+/// longer, and neither should an application that uses [`Slider::overshoot`] for a single push.
+pub const SLIDER_PUSH_TIME: Duration = Duration::from_millis(110);
 /// Steps farther apart than this on the track are places of their own: a held handle moves from one
 /// to the next instead of following the pointer between them.
 const FAR_STEP: f32 = 8.0;
@@ -95,10 +101,11 @@ const FAR_STEP: f32 = 8.0;
 const TRAVEL: Transition = Transition::spring(Spring::from_response(0.22, 0.9));
 /// How the handle changes shape: Material Expressive's fast spatial spring, overshoot included.
 const RESHAPE: Transition = Transition::spring(Spring::from_response(0.22, 0.6));
-/// How the handle goes past an end, bouncing about a pixel farther at first.
-const PUSH: Transition = Transition::spring(Spring::from_response(0.25, 0.45));
+/// How the handle goes past an end. It is there, and a fraction of a pixel farther, after
+/// [`SLIDER_PUSH_TIME`].
+const PUSH: Transition = Transition::spring(Spring::from_response(0.18, 0.6));
 /// How it comes back, without a bounce that shows.
-const SETTLE: Transition = Transition::spring(Spring::from_response(0.35, 0.85));
+const SETTLE: Transition = Transition::spring(Spring::from_response(0.2, 0.9));
 
 /// A press on the slider, kept across rebuilds while it lasts, and where the handle was drawn.
 #[derive(Default)]
@@ -138,9 +145,9 @@ struct KeyPush {
 ///
 /// Pressing the handle, or a little beside it, takes hold of it without changing the value; a press
 /// elsewhere brings it there. The arrow keys move one step, Page Up and Page Down about a tenth of
-/// the range, and Home and End go to its ends. Under the pointer or keyboard focus the fill and the
-/// handle brighten, and a mouse or stylus lights the slider around it. An arrow key pressed at the
-/// end it points to pushes the handle a little past it.
+/// the range, and Home and End go to its ends. While held or focused by the keyboard the fill and the
+/// handle brighten, under a pointer only a little, and a mouse or stylus casts a faint light around
+/// it. An arrow key pressed at the end it points to pushes the handle a little past it.
 pub struct Slider<M> {
     value: f32,
     range: RangeInclusive<f32>,
@@ -302,7 +309,7 @@ impl<M> Slider<M> {
             .and_then(Option::as_ref)
             .filter(|_| cx.has_focus());
         let by_key = by_key.and_then(|push| {
-            let until = push.last + PUSH_TIME;
+            let until = push.last + SLIDER_PUSH_TIME;
             if !push.down && cx.now() < until {
                 cx.request_repaint_at(until);
             }
@@ -329,6 +336,12 @@ fn handle_centre(bounds: Bounds, fraction: f32, rtl: bool) -> f32 {
 fn fraction_at(bounds: Bounds, centre: f32, rtl: bool) -> f32 {
     let along = ((centre - bounds.x - HANDLE_WIDTH / 2.0) / travel(bounds)).clamp(0.0, 1.0);
     if rtl { 1.0 - along } else { along }
+}
+
+/// `part` of the track cut down to [`THIN`] of its height around its middle. It loses the same whole
+/// number of physical pixels above and below, or it would end up off centre.
+fn thinner(part: Bounds, scale: f32) -> Bounds {
+    part.inset(0.0, whole_pixels(part.height * (1.0 - THIN) / 2.0, scale))
 }
 
 /// The pointer's light on the slider.
@@ -393,10 +406,11 @@ impl Drawing {
         } else {
             faded(theme.control_fill, DISABLED_ALPHA)
         };
-        let (left_fill, right_fill) = if self.rtl {
-            (empty, fill)
+        let thin = |part| thinner(part, scale);
+        let (left, left_fill, right, right_fill) = if self.rtl {
+            (thin(left), empty, right, fill)
         } else {
-            (fill, empty)
+            (left, fill, thin(right), empty)
         };
 
         let (outer, inner) = (RADIUS, INNER_RADIUS);
@@ -461,7 +475,8 @@ impl Drawing {
         let edge = (part.width - FADE_WIDTH) / (roomy - FADE_WIDTH);
         let narrow = part.width < roomy;
         if narrow {
-            scene.push_rounded_clip(self.track, RADIUS);
+            let track = Bounds::new(self.track.x, part.y, self.track.width, part.height);
+            scene.push_rounded_clip(track, RADIUS);
         }
         self.paint_glass(scene, theme, part, fill, corners, edge);
         if narrow {
@@ -536,13 +551,15 @@ impl Drawing {
         if !self.enabled {
             color = faded(color, DISABLED_ALPHA);
         }
-        let height = self.track.height * MARK_HEIGHT;
-        let mark = Bounds::new(
-            centre - MARK_WIDTH / 2.0,
-            self.track.y + (self.track.height - height) / 2.0,
-            MARK_WIDTH,
-            height,
-        );
+        let scale = scene.scale();
+        let part = if on_fill {
+            self.track
+        } else {
+            thinner(self.track, scale)
+        };
+        let inside = thinner(part, scale);
+        let left = centre - MARK_WIDTH / 2.0;
+        let mark = Bounds::new(left, inside.y, MARK_WIDTH, inside.height);
         scene.quad(Quad::filled(mark, color).rounded(mark.width / 2.0));
     }
 }
@@ -597,8 +614,14 @@ impl<M: 'static> Widget<M> for Slider<M> {
         let overshoot = cx.animate("overshoot", past, &motion);
 
         let state = cx.control_state();
-        let lit = enabled && (state.hovered || state.focused || pointer.is_some());
-        let hover = cx.animate("hover", f32::from(u8::from(lit)), &HOVER_FADE);
+        let brightness = if enabled && (state.focused || pointer.is_some()) {
+            1.0
+        } else if enabled && state.hovered {
+            HOVER_LIFT
+        } else {
+            0.0
+        };
+        let hover = cx.animate("hover", brightness, &HOVER_FADE);
         let grabbed = cx.animate("grabbed", f32::from(u8::from(pointer.is_some())), &RESHAPE);
         let near = if enabled {
             cx.pointer_near(LIGHT_RADIUS)
@@ -942,6 +965,26 @@ mod tests {
     }
 
     #[test]
+    fn the_empty_track_and_the_mark_on_it_are_thinner_around_the_same_middle() {
+        let tall = |image: &thornyui::Image, x| -> Vec<u32> {
+            let alpha = |y| image.pixel(x, y).expect("inside")[3];
+            (0..40).filter(|&y| alpha(y) > 0).collect()
+        };
+        // The rows the mark changes in its left column.
+        let marked = |handle| -> Vec<u32> {
+            let (with, without) = (render(handle, Some(104.0), 0.0), render(handle, None, 0.0));
+            (0..40)
+                .filter(|&y| with.pixel(103, y) != without.pixel(103, y))
+                .collect()
+        };
+        let image = render(100.0, None, 0.0);
+        assert_eq!(tall(&image, 50), (6..34).collect::<Vec<_>>());
+        assert_eq!(tall(&image, 150), (14..26).collect::<Vec<_>>());
+        assert_eq!(marked(156.0), (14..26).collect::<Vec<_>>(), "on the fill");
+        assert_eq!(marked(56.0), (17..23).collect::<Vec<_>>(), "on the rest");
+    }
+
+    #[test]
     fn the_handle_reaches_both_ends_of_the_track() {
         for (percent, inked) in [(0, 0..8), (100, 200..208)] {
             let (mut ui, mut text) = slider(percent, Direction::LeftToRight);
@@ -1041,14 +1084,14 @@ mod tests {
         assert_eq!(unmarked.previous, None);
     }
 
-    /// How bright the track is on a dark panel, inside its edge and on it, at column `x` in a
-    /// frame of `ui`.
+    /// How bright the empty track is on a dark panel, in its middle and on its upper edge, at column
+    /// `x` in a frame of `ui`.
     fn track_brightness(ui: &mut Ui<u8>, text: &mut TextSystem, x: u32) -> [u8; 2] {
         let mut scene = Scene::new(1.0);
         ui.paint(&mut scene, text);
         let image = thornyui::software::render(&scene, 208, 40, rgba(0x2020_20ff));
         let image = image.expect("rendered");
-        [12, 6].map(|y| image.pixel(x, y).expect("inside")[0])
+        [20, 14].map(|y| image.pixel(x, y).expect("inside")[0])
     }
 
     #[test]
@@ -1071,8 +1114,11 @@ mod tests {
         ] {
             ui.input(moves, &mut text);
             let lit = track_brightness(&mut ui, &mut text, near);
-            assert!(lit[0] > dark[0] + 4, "{lit:?} {dark:?}");
-            assert!(lit[1] > lit[0] + 30, "the edge shows: {lit:?}");
+            assert!((1..=6).contains(&(lit[0] - dark[0])), "{lit:?} {dark:?}");
+            assert!(
+                (8..=24).contains(&(lit[1] - lit[0])),
+                "the edge shows: {lit:?}"
+            );
             assert_eq!(track_brightness(&mut ui, &mut text, far), dark, "far away");
             ui.input(leaves, &mut text);
             assert_eq!(track_brightness(&mut ui, &mut text, near), dark, "gone");
@@ -1081,10 +1127,10 @@ mod tests {
         // Holding the handle, at 73 of 100, leaves a trace of the light on the empty track.
         button(&mut ui, &mut text, x, true);
         let held = track_brightness(&mut ui, &mut text, 170);
-        assert!((1..=8).contains(&(held[1] - dark[1])), "{held:?} {dark:?}");
+        assert!((1..=3).contains(&(held[1] - dark[1])), "{held:?} {dark:?}");
         button(&mut ui, &mut text, x, false);
         let released = track_brightness(&mut ui, &mut text, 170);
-        assert!(released[1] > held[1] + 30, "back: {released:?} {held:?}");
+        assert!(released[1] > held[1] + 6, "back: {released:?} {held:?}");
     }
 
     #[test]
@@ -1112,7 +1158,7 @@ mod tests {
         let far = 2.0 * MIDDLE + LIGHT_RADIUS + 20.0;
         assert_eq!(point(&mut ui, far), None, "too far to matter");
         let near = point(&mut ui, 60.0).expect("painted again");
-        assert!(near[1] > dark[1] + 10, "{near:?} {dark:?}");
+        assert!(near[1] > dark[1] + 3, "{near:?} {dark:?}");
         let nearer = point(&mut ui, 50.0).expect("painted again");
         assert!(nearer[1] > near[1], "{nearer:?} {near:?}");
         assert_eq!(point(&mut ui, far), Some(dark), "gone again");
@@ -1206,7 +1252,7 @@ mod tests {
             };
             let pushed = film(&mut ui, start, 1000);
             let farthest = pushed.iter().copied().fold(0.0, f32::max);
-            let bounce = OVERSHOOT + 1.0..=OVERSHOOT + 2.0;
+            let bounce = OVERSHOOT..=OVERSHOOT + 0.6;
             assert!(bounce.contains(&farthest), "{direction:?} {pushed:?}");
             let holds = |film: &[f32]| film.iter().all(|x| (x - OVERSHOOT).abs() < 0.1);
             assert!(holds(&pushed[50..]), "{pushed:?}");
@@ -1225,7 +1271,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tapped_arrow_key_keeps_the_handle_out_for_a_moment() {
+    fn a_tapped_arrow_key_pushes_the_handle_out_and_it_returns_at_once() {
         let (mut ui, mut text) = roomy(100, Direction::LeftToRight);
         let start = Instant::now();
         let press = KeyEvent::press(Key::ArrowUp, None);
@@ -1239,13 +1285,18 @@ mod tests {
             start + Duration::from_millis(5),
             &mut text,
         );
-        let film = filmed(
-            &mut ui,
-            &mut text,
-            start + Duration::from_millis(10),
-            0..900,
+        let film = filmed(&mut ui, &mut text, start, 10..500);
+        let farthest = film.iter().copied().fold(0.0, f32::max);
+        let there = film
+            .iter()
+            .position(|&x| (x - farthest).abs() < f32::EPSILON);
+        assert!(farthest >= OVERSHOOT - 0.1, "all the way: {film:?}");
+        assert!(
+            there.is_some_and(|there| (8..13).contains(&there)),
+            "{film:?}"
         );
-        assert!(film[15..28].iter().all(|&x| x >= 5.0), "{film:?}");
+        assert!(film[13] < farthest, "it doesn't wait there: {film:?}");
+        assert!(film[25..].iter().all(|&x| x < 0.3), "{film:?}");
         assert_eq!(film.last(), Some(&0.0), "{film:?}");
     }
 

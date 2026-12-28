@@ -116,7 +116,7 @@ builds only the rows in view), `carousel`, `container` (padding, size limits,
 alignment and a background), horizontal and vertical stacks with spacers, and
 `layers` for in-window dialogs, dropdowns, tooltips and toasts (a `container`
 draws itself as a `.card()` that groups controls or a `.dialog()`), `checkbox`, `radio`, `switch`, `disclosure` (a label with a chevron
-that shows or hides a section), `slider` (a thick track with a handle to take
+that shows or hides a section), `slider` (a thick fill on a thinner track with a handle to take
 hold of, `.step()`s, a mark at the `.previous()` value and a grey `.muted()`
 look), `progress_bar`, `spinner`, `grid`, `zstack`,
 `icon` (bundled glyphs or the application's own SVG icons), `image` and
