@@ -3,22 +3,34 @@
 //! The fill is a tint that lets the panel through, and only the handle is solid. A gap on both
 //! sides sets the handle apart from the track, except at the track's ends, which it reaches. It is
 //! as tall as the track at rest. While held it grows past the track and gets slimmer around its
-//! centre, and nothing else moves.
+//! centre, and nothing else moves. An arrow key that would take it past an end of the range makes it
+//! spring back off that end.
+//!
+//! Every piece has a thin light edge like a pane of glass. A mouse or a hovering stylus lights the
+//! pieces and their edges around it, and holding the handle takes nearly all of that light away. A
+//! finger lights nothing, since it has nowhere to hover.
 //!
 //! The track is as tall as a compact button and presses count a little above and below it, so rows
 //! of sliders fit a finger without looking oversized on a desktop.
 use super::{HOVER_FADE, faded};
 use crate::{
-    event::{Event, Key, PointerButton},
+    event::{Event, Key, PointerButton, PointerKind},
     ui::{Axis, EventCx, LayoutCx, PaintCx, Size, Status, Widget},
 };
-use std::{cell::Cell, ops::RangeInclusive, rc::Rc};
+use std::{
+    cell::Cell,
+    ops::RangeInclusive,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 use thornyui::{
-    Bounds, Quad, Rgba, Scene, Theme,
+    Bounds, Glow, Quad, Rgba, Scene, Theme,
     anim::{Spring, Transition},
     controls::{Levels, lit_fill},
     geometry::coordinate,
+    rgba,
     scene::Corners,
+    theme::ColorScheme,
 };
 
 /// How far a slider reaches above and below its track, in logical pixels. Presses count there too,
@@ -44,7 +56,7 @@ const HELD_GROWTH: f32 = 4.0;
 /// How far beside the handle a press still takes hold of it.
 const HANDLE_SLOP: f32 = 6.0;
 /// Width of the mark at the previous value.
-const MARK_WIDTH: f32 = 4.0;
+const MARK_WIDTH: f32 = 2.0;
 /// Height of the mark as a share of the track.
 const MARK_HEIGHT: f32 = 0.45;
 /// Opacity of the mark, in the text's color, which makes it a grey a little apart from the track.
@@ -57,6 +69,23 @@ const FILL_ALPHA: f32 = 0.6;
 const MUTED_FILL_ALPHA: f32 = 0.3;
 /// How much of its opacity everything on a disabled slider keeps.
 const DISABLED_ALPHA: f32 = 0.4;
+/// Width of the edge around every piece.
+const EDGE_WIDTH: f32 = 1.0;
+/// The color of the edge: a light grey that what lies below shows through.
+const EDGE: Rgba = rgba(0xd4d4_d41c);
+/// [`EDGE`] on light surfaces, where it has to be lighter still to stand out from the track.
+const EDGE_ON_LIGHT: Rgba = rgba(0xf4f4_f440);
+/// How far around the pointer its light reaches.
+const LIGHT_RADIUS: f32 = 64.0;
+/// The pointer's light on the pieces, where it is brightest.
+const LIGHT: Rgba = rgba(0xffff_ff24);
+/// The pointer's light on the edges, on top of [`LIGHT`].
+const EDGE_LIGHT: Rgba = rgba(0xffff_ff38);
+/// How much of the pointer's light stays while the handle is held.
+const HELD_LIGHT: f32 = 0.12;
+/// The speed at which the handle springs back off an end, in logical pixels a second.
+/// With [`REBOUND`] it gets about 10 pixels far.
+const REBOUND_SPEED: f32 = 330.0;
 /// Steps farther apart than this on the track are places of their own: a held handle moves from one
 /// to the next instead of following the pointer between them.
 const FAR_STEP: f32 = 8.0;
@@ -66,6 +95,10 @@ const FAR_STEP: f32 = 8.0;
 const TRAVEL: Transition = Transition::spring(Spring::from_response(0.22, 0.9));
 /// How the handle changes shape: Material Expressive's fast spatial spring, overshoot included.
 const RESHAPE: Transition = Transition::spring(Spring::from_response(0.22, 0.6));
+/// How the handle springs back off an end, with a second, much smaller bounce.
+const REBOUND: Spring = Spring::from_response(0.35, 0.5);
+/// How long that takes, until less than a tenth of a pixel is left of it.
+const REBOUND_TIME: Duration = Duration::from_millis(600);
 
 /// A press on the slider, kept across rebuilds while it lasts, and where the handle was drawn.
 #[derive(Default)]
@@ -82,17 +115,68 @@ struct Hold {
     lag: Cell<Option<f32>>,
 }
 
+/// Where a mouse or a stylus last was over the slider, from its top-left corner.
+#[derive(Default)]
+struct Pointer(Option<(f32, f32)>);
+
+/// An end of a slider's range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SliderEnd {
+    /// The smallest value.
+    Start,
+    /// The largest value.
+    Finish,
+}
+
+/// The handle springing back off an end that something tried to turn the value past.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rebound {
+    /// The end it springs back off.
+    pub end: SliderEnd,
+    /// When it leaves that end. It is back a little over half a second later.
+    pub at: Instant,
+}
+
+impl Rebound {
+    /// Whether the handle is still to leave the end or to come back to it.
+    fn is_pending(self, now: Instant) -> bool {
+        now.saturating_duration_since(self.at) < REBOUND_TIME
+    }
+
+    /// How far the handle is from where it would otherwise be, as a share of its `travel`.
+    fn offset(self, now: Instant, travel: f32) -> f32 {
+        let elapsed = now.saturating_duration_since(self.at).as_secs_f32();
+        // The spring swings through zero, where the end is in the way: the handle bounces off it.
+        let away = REBOUND.state(0.0, REBOUND_SPEED, elapsed).0.abs() / travel;
+        match self.end {
+            SliderEnd::Start => away,
+            SliderEnd::Finish => -away,
+        }
+    }
+}
+
+/// The handle's rebound from the arrow keys.
+#[derive(Default)]
+struct KeyRebound {
+    last: Option<Rebound>,
+    /// Whether the key held down now has caused one. Its repeats don't, or they would keep the
+    /// handle off the end.
+    spent: bool,
+}
+
 /// A horizontal slider that picks a number in a range by dragging, clicking or the keyboard.
 ///
 /// Pressing the handle, or a little beside it, takes hold of it without changing the value; a press
 /// elsewhere brings it there. The arrow keys move one step, Page Up and Page Down about a tenth of
 /// the range, and Home and End go to its ends. Under the pointer or keyboard focus the fill and the
-/// handle brighten.
+/// handle brighten, and a mouse or stylus lights the slider around it. An arrow key pressed at the
+/// end it points to makes the handle spring back off it.
 pub struct Slider<M> {
     value: f32,
     range: RangeInclusive<f32>,
     step: f32,
     previous: Option<f32>,
+    rebound: Option<Rebound>,
     muted: bool,
     compact: bool,
     on_change: Option<Rc<dyn Fn(f32) -> M>>,
@@ -112,6 +196,7 @@ pub fn slider<M>(range: RangeInclusive<f32>, value: f32) -> Slider<M> {
         step: (range.end() - range.start()) / 100.0,
         range,
         previous: None,
+        rebound: None,
         muted: false,
         compact: false,
         on_change: None,
@@ -141,6 +226,15 @@ impl<M> Slider<M> {
     #[must_use]
     pub fn previous(mut self, value: Option<f32>) -> Self {
         self.previous = value.filter(|value| value.is_finite());
+        self
+    }
+
+    /// Springs the handle back off an end, as an arrow key pressed there does, for when the
+    /// application turns the value itself, such as by the wheel, and can't turn it any further.
+    /// Keep passing the last one; it shows once. Reduced motion leaves it out.
+    #[must_use]
+    pub const fn rebound(mut self, rebound: Option<Rebound>) -> Self {
+        self.rebound = rebound;
         self
     }
 
@@ -200,6 +294,28 @@ impl<M> Slider<M> {
         }
         cx.request_paint();
     }
+
+    /// Springs the handle back off the end that an arrow key would take it past to `value`, if it
+    /// is there already.
+    fn key_past_end(&self, cx: &mut EventCx<'_, M>, value: f32, repeat: bool) {
+        let end = if value > *self.range.end() && self.value >= *self.range.end() {
+            Some(SliderEnd::Finish)
+        } else if value < *self.range.start() && self.value <= *self.range.start() {
+            Some(SliderEnd::Start)
+        } else {
+            None
+        };
+        let at = cx.now();
+        let rebound = cx.state_mut::<KeyRebound>();
+        rebound.spent &= repeat;
+        if let Some(end) = end.filter(|_| !rebound.spent) {
+            *rebound = KeyRebound {
+                last: Some(Rebound { end, at }),
+                spent: true,
+            };
+            cx.request_paint();
+        }
+    }
 }
 
 /// How far the handle's centre can travel in a slider at `bounds`.
@@ -224,6 +340,15 @@ fn whole_pixels(length: f32, scale: f32) -> f32 {
     (length * scale).round().max(1.0) / scale
 }
 
+/// The pointer's light on the slider.
+#[derive(Clone, Copy, Debug)]
+struct Light {
+    x: f32,
+    y: f32,
+    /// How bright it is, from 0 to 1.
+    level: f32,
+}
+
 /// One frame of the slider, in the coordinates of its surface.
 struct Drawing {
     track: Bounds,
@@ -238,6 +363,7 @@ struct Drawing {
     enabled: bool,
     /// Opacity of the fill.
     fill_alpha: f32,
+    light: Option<Light>,
     rtl: bool,
 }
 
@@ -279,35 +405,112 @@ impl Drawing {
             (fill, empty)
         };
 
-        // What is left of the track beside a handle close to its end fades out, or it would end up
-        // as a hard line.
-        let fitted = |color: Rgba, part: Bounds| faded(color, part.width / FADE_WIDTH);
-
-        // The clip rounds the outer corners, also of a part narrower than its corner.
-        scene.push_rounded_clip(self.track, RADIUS);
-        if left.width > 0.0 {
-            scene.quad(
-                Quad::filled(left, fitted(left_fill, left)).corners(Corners {
-                    top_right: INNER_RADIUS,
-                    bottom_right: INNER_RADIUS,
-                    ..Corners::default()
-                }),
-            );
-        }
-        if right.width > 0.0 {
-            scene.quad(
-                Quad::filled(right, fitted(right_fill, right)).corners(Corners {
-                    top_left: INNER_RADIUS,
-                    bottom_left: INNER_RADIUS,
-                    ..Corners::default()
-                }),
-            );
-        }
-        scene.pop_clip();
+        let (outer, inner) = (RADIUS, INNER_RADIUS);
+        self.paint_track(
+            scene,
+            theme,
+            left,
+            left_fill,
+            Corners {
+                top_left: outer,
+                top_right: inner,
+                bottom_right: inner,
+                bottom_left: outer,
+            },
+        );
+        self.paint_track(
+            scene,
+            theme,
+            right,
+            right_fill,
+            Corners {
+                top_left: inner,
+                top_right: outer,
+                bottom_right: outer,
+                bottom_left: inner,
+            },
+        );
         self.paint_mark(scene, theme, resting, gap);
         let growth = (HELD_GROWTH * self.held).max(0.0);
         let handle = resting.inset(whole_pixels(HELD_SQUEEZE, scale) * self.held, -growth);
-        scene.quad(Quad::filled(handle, self.color).rounded(handle.width / 2.0));
+        let round = Corners::all(handle.width / 2.0);
+        self.paint_glass(scene, theme, handle, self.color, round, 1.0);
+    }
+
+    /// The part of the track on one side of the handle.
+    fn paint_track(
+        &self,
+        scene: &mut Scene,
+        theme: &Theme,
+        part: Bounds,
+        fill: Rgba,
+        corners: Corners,
+    ) {
+        if part.width <= 0.0 {
+            return;
+        }
+        // What is left of the track beside a handle close to its end fades out, or it would end up
+        // as a hard line.
+        let fill = faded(fill, part.width / FADE_WIDTH);
+        // Both outer corners need this much. The clip rounds them in a narrower part, but cuts
+        // through its edge, which fades out before.
+        let roomy = 2.0 * RADIUS;
+        let edge = (part.width - FADE_WIDTH) / (roomy - FADE_WIDTH);
+        let narrow = part.width < roomy;
+        if narrow {
+            scene.push_rounded_clip(self.track, RADIUS);
+        }
+        self.paint_glass(scene, theme, part, fill, corners, edge);
+        if narrow {
+            scene.pop_clip();
+        }
+    }
+
+    /// A piece of the slider with `edge` of its edge showing, from 0 to 1, and the light on it.
+    fn paint_glass(
+        &self,
+        scene: &mut Scene,
+        theme: &Theme,
+        bounds: Bounds,
+        fill: Rgba,
+        corners: Corners,
+        edge: f32,
+    ) {
+        let quad = Quad::filled(bounds, fill).corners(corners);
+        if theme.high_contrast {
+            // Its opaque colors carry the contrast, which light over them would take away.
+            scene.quad(quad);
+            return;
+        }
+        let edge = if self.enabled {
+            edge.clamp(0.0, 1.0)
+        } else {
+            edge.clamp(0.0, 1.0) * DISABLED_ALPHA
+        };
+        let width = whole_pixels(EDGE_WIDTH, scene.scale());
+        let edge_color = match theme.scheme {
+            ColorScheme::Dark => EDGE,
+            ColorScheme::Light => EDGE_ON_LIGHT,
+        };
+        scene.quad(quad.border(width, faded(edge_color, edge)));
+        let Some(Light { x, y, level }) = self.light else {
+            return;
+        };
+        let on_piece = Glow {
+            bounds,
+            corner_radii: corners,
+            edge: 0.0,
+            x,
+            y,
+            radius: LIGHT_RADIUS,
+            color: faded(LIGHT, level * (bounds.width / FADE_WIDTH).min(1.0)),
+        };
+        scene.glow(on_piece);
+        scene.glow(Glow {
+            edge: width,
+            color: faded(EDGE_LIGHT, level * edge),
+            ..on_piece
+        });
     }
 
     /// Marks the previous value, unless the handle or its gap is there.
@@ -337,13 +540,20 @@ impl Drawing {
             color = faded(color, DISABLED_ALPHA);
         }
         let height = self.track.height * MARK_HEIGHT;
-        let mark = Bounds::new(
-            centre - MARK_WIDTH / 2.0,
-            self.track.y + (self.track.height - height) / 2.0,
-            MARK_WIDTH,
-            height,
-        )
-        .snapped(scene.scale());
+        // Its width is rounded by itself, so marks in different places are equally wide.
+        let scale = scene.scale();
+        let width = whole_pixels(MARK_WIDTH, scale);
+        let mark = Bounds {
+            x: ((centre - width / 2.0) * scale).round() / scale,
+            width,
+            ..Bounds::new(
+                centre,
+                self.track.y + (self.track.height - height) / 2.0,
+                width,
+                height,
+            )
+            .snapped(scale)
+        };
         scene.quad(Quad::filled(mark, color).rounded(mark.width / 2.0));
     }
 }
@@ -386,15 +596,40 @@ impl<M: 'static> Widget<M> for Slider<M> {
             cx.animate("lag", lag, &Transition::Instant);
         }
         let lag = cx.animate("lag", 0.0, &TRAVEL);
-        let fraction = (cx.animate("fraction", target, &motion) + lag).clamp(0.0, 1.0);
+        let mut fraction = (cx.animate("fraction", target, &motion) + lag).clamp(0.0, 1.0);
         if let Some(hold) = hold {
             hold.drawn.set(Some(fraction));
+        }
+        let now = cx.now();
+        let by_key = cx.state::<KeyRebound>().and_then(|rebound| rebound.last);
+        let rebound = by_key.into_iter().chain(self.rebound);
+        if let Some(rebound) = rebound.max_by_key(|rebound| rebound.at)
+            && rebound.is_pending(now)
+            && !cx.reduce_motion()
+        {
+            fraction = (fraction + rebound.offset(now, travel(bounds))).clamp(0.0, 1.0);
+            cx.request_frame();
         }
 
         let state = cx.control_state();
         let lit = enabled && (state.hovered || state.focused || pointer.is_some());
         let hover = cx.animate("hover", f32::from(u8::from(lit)), &HOVER_FADE);
         let grabbed = cx.animate("grabbed", f32::from(u8::from(pointer.is_some())), &RESHAPE);
+        let lighting = match (enabled && state.hovered, pointer) {
+            (true, None) => 1.0,
+            (true, Some(_)) => HELD_LIGHT,
+            (false, _) => 0.0,
+        };
+        let level = cx.animate("light", lighting, &HOVER_FADE);
+        let light = cx
+            .state::<Pointer>()
+            .and_then(|pointer| pointer.0)
+            .filter(|_| level > 0.0)
+            .map(|(x, y)| Light {
+                x: bounds.x + x,
+                y: bounds.y + y,
+                level,
+            });
         let (tone, fill_alpha) = if self.muted {
             (theme.text_secondary, MUTED_FILL_ALPHA)
         } else {
@@ -432,6 +667,7 @@ impl<M: 'static> Widget<M> for Slider<M> {
             color,
             enabled,
             fill_alpha,
+            light,
             rtl: theme.is_rtl(),
         }
         .paint(cx.scene(), theme);
@@ -451,6 +687,12 @@ impl<M: 'static> Widget<M> for Slider<M> {
         }
         let rtl = cx.theme().is_rtl();
         let bounds = cx.bounds();
+        if let Event::PointerMoved { x, y } = event
+            && cx.pointer_kind() != PointerKind::Touch
+        {
+            *cx.state_mut::<Pointer>() = Pointer(Some((x - bounds.x, y - bounds.y)));
+            cx.request_paint();
+        }
         match event {
             Event::PointerPressed {
                 x,
@@ -515,6 +757,12 @@ impl<M: 'static> Widget<M> for Slider<M> {
                     Key::End => end,
                     _ => return Status::Ignored,
                 };
+                if matches!(
+                    key.key,
+                    Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown
+                ) {
+                    self.key_past_end(cx, value, key.repeat);
+                }
                 self.change(cx, value.clamp(start, end));
                 Status::Handled
             }
@@ -669,6 +917,7 @@ mod tests {
             color: theme.accent,
             enabled: true,
             fill_alpha: FILL_ALPHA,
+            light: None,
             rtl: false,
         }
         .paint(&mut scene, &theme);
@@ -704,6 +953,11 @@ mod tests {
         }
     }
 
+    fn touch_down(ui: &mut Ui<u8>, text: &mut TextSystem, x: f32) {
+        let (id, y, time_ms) = (0, MIDDLE, 0);
+        ui.input(Input::TouchDown { id, x, y, time_ms }, text);
+    }
+
     #[test]
     fn taking_hold_of_the_handle_moves_nothing_else() {
         for scale in [1.0, 1.2, 1.25, 1.5, 2.0] {
@@ -711,7 +965,7 @@ mod tests {
                 let (mut ui, mut text) = slider(percent.into(), Direction::LeftToRight);
                 ui.resize(Size::new(WIDTH, 2.0 * MIDDLE), scale);
                 let (width, height) = (whole(WIDTH * scale), whole(2.0 * MIDDLE * scale));
-                // The opacity along the middle; the color changes under the pointer.
+                // The opacity along the middle; the color of a held handle changes.
                 let mut row = |ui: &mut Ui<u8>| -> Vec<u8> {
                     let mut scene = Scene::new(scale);
                     ui.paint(&mut scene, &mut text);
@@ -724,7 +978,9 @@ mod tests {
                 let resting = row(&mut ui);
                 let mut events = TextSystem::bundled_only();
                 let x = 4.0 + 2.0 * f32::from(percent);
-                assert_eq!(button(&mut ui, &mut events, x, true), NOTHING);
+                // With a finger, which lights nothing on the way.
+                touch_down(&mut ui, &mut events, x);
+                assert_eq!(ui.take_messages(), NOTHING);
                 let held = row(&mut ui);
                 let solid = |row: &[u8]| {
                     let first = row.iter().position(|&alpha| alpha > 250);
@@ -759,7 +1015,7 @@ mod tests {
                 .filter(|&x| with.pixel(x, 20) != without.pixel(x, 20))
                 .collect::<Vec<_>>()
         };
-        let mark = [102, 103, 104, 105];
+        let mark = [103, 104];
         assert_eq!(marked(56.0, 0.0), mark, "on the empty track");
         assert_eq!(marked(156.0, 1.0), mark, "on the fill");
         assert_eq!(marked(100.0, 0.0), [0; 0], "under the handle");
@@ -780,6 +1036,161 @@ mod tests {
         );
         let unmarked = super::slider::<()>(0.0..=1.0, 0.5).previous(Some(f32::NAN));
         assert_eq!(unmarked.previous, None);
+    }
+
+    /// How bright the track is on a dark panel, inside its edge and on it, at column `x` in a
+    /// frame of `ui`.
+    fn track_brightness(ui: &mut Ui<u8>, text: &mut TextSystem, x: u32) -> [u8; 2] {
+        let mut scene = Scene::new(1.0);
+        ui.paint(&mut scene, text);
+        let image = thornyui::software::render(&scene, 208, 40, rgba(0x2020_20ff));
+        let image = image.expect("rendered");
+        [12, 6].map(|y| image.pixel(x, y).expect("inside")[0])
+    }
+
+    #[test]
+    fn a_mouse_and_a_stylus_light_the_track_around_them_until_they_press() {
+        let (mut ui, mut text) = slider(0, Direction::LeftToRight);
+        let (near, far) = (150, 30);
+        let dark = track_brightness(&mut ui, &mut text, near);
+        assert!(dark[1] > dark[0], "the edge stands out: {dark:?}");
+        let (x, y) = (150.0, MIDDLE);
+        let stylus = crate::Stylus::default();
+        let moved = Input::StylusMoved {
+            x,
+            y,
+            stylus,
+            time_ms: 0,
+        };
+        for (moves, leaves) in [
+            (Input::PointerMoved { x, y }, Input::PointerLeft),
+            (moved, Input::StylusLeft),
+        ] {
+            ui.input(moves, &mut text);
+            let lit = track_brightness(&mut ui, &mut text, near);
+            assert!(lit[0] > dark[0] + 8, "{lit:?} {dark:?}");
+            assert!(lit[1] - dark[1] > lit[0] - dark[0], "the edge more so");
+            assert_eq!(track_brightness(&mut ui, &mut text, far), dark, "far away");
+            ui.input(leaves, &mut text);
+            assert_eq!(track_brightness(&mut ui, &mut text, near), dark, "gone");
+        }
+
+        // Holding the handle, at 73 of 100, leaves a trace of the light on the empty track.
+        button(&mut ui, &mut text, x, true);
+        let held = track_brightness(&mut ui, &mut text, 170);
+        assert!((1..=4).contains(&(held[0] - dark[0])), "{held:?} {dark:?}");
+        button(&mut ui, &mut text, x, false);
+        let released = track_brightness(&mut ui, &mut text, 170);
+        assert!(released[0] > held[0] + 8, "back: {released:?} {held:?}");
+    }
+
+    #[test]
+    fn a_finger_lights_nothing() {
+        let (mut ui, mut text) = slider(0, Direction::LeftToRight);
+        let dark = track_brightness(&mut ui, &mut text, 30);
+        touch_down(&mut ui, &mut text, 4.0);
+        assert_eq!(track_brightness(&mut ui, &mut text, 30), dark);
+        let (id, x, y, time_ms) = (0, 6.0, MIDDLE, 1);
+        ui.input(Input::TouchMotion { id, x, y, time_ms }, &mut text);
+        assert_eq!(track_brightness(&mut ui, &mut text, 30), dark);
+        ui.input(Input::TouchUp { id, time_ms }, &mut text);
+        assert_eq!(track_brightness(&mut ui, &mut text, 30), dark);
+    }
+
+    /// Where the handle is in the 600 milliseconds from `start`, every ten.
+    fn filmed(ui: &mut Ui<u8>, text: &mut TextSystem, start: Instant) -> Vec<u32> {
+        (0..=60)
+            .map(|frame| {
+                ui.animate_at(start + Duration::from_millis(10 * frame), text);
+                handle_columns(ui, text)[0]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_arrow_key_past_an_end_makes_the_handle_spring_back_off_it() {
+        let ends = [
+            (Direction::LeftToRight, 100, Key::ArrowRight, 200),
+            (Direction::LeftToRight, 0, Key::ArrowDown, 0),
+            (Direction::RightToLeft, 100, Key::ArrowLeft, 0),
+            (Direction::RightToLeft, 0, Key::ArrowRight, 200),
+        ];
+        for (direction, percent, key, end) in ends {
+            let (mut ui, mut text) = slider(percent, direction);
+            // Focus it first, on the handle.
+            let handle = if end == 0 { 4.0 } else { 204.0 };
+            button(&mut ui, &mut text, handle, true);
+            button(&mut ui, &mut text, handle, false);
+            ui.set_reduce_motion(false);
+            let start = Instant::now();
+            let press = |repeat| {
+                let press = KeyEvent::press(key.clone(), None);
+                Input::Key(KeyEvent { repeat, ..press })
+            };
+            ui.input_at(press(false), start, &mut text);
+            assert_eq!(ui.take_messages(), NOTHING);
+            let film = filmed(&mut ui, &mut text, start);
+            let farthest = film.iter().map(|x| x.abs_diff(end)).max().unwrap_or(0);
+            assert!((8..=12).contains(&farthest), "{direction:?} {film:?}");
+            assert_eq!(film.last(), Some(&end), "it returns: {film:?}");
+
+            let later = start + Duration::from_secs(1);
+            ui.input_at(press(true), later, &mut text);
+            let film = filmed(&mut ui, &mut text, later);
+            assert!(film.iter().all(|&x| x == end), "repeats don't: {film:?}");
+        }
+    }
+
+    #[test]
+    fn the_application_can_make_the_handle_spring_back_once() {
+        let (mut ui, mut text) = slider(0, Direction::LeftToRight);
+        let start = Instant::now();
+        let later = start + Duration::from_millis(100);
+        let rebound = Rebound {
+            end: SliderEnd::Finish,
+            at: later,
+        };
+        let full = || {
+            let slider = super::slider(0.0..=100.0, 100.0).on_change(whole_percent);
+            slider.rebound(Some(rebound)).name("slider")
+        };
+        // The helper's slider keeps still.
+        ui.set_root(full());
+        let still = filmed(&mut ui, &mut text, start);
+        assert!(still.iter().all(|&x| x == 200), "reduced motion: {still:?}");
+        ui.set_reduce_motion(false);
+        ui.set_root(full());
+        let film = filmed(&mut ui, &mut text, start);
+        assert!(film[..=10].iter().all(|&x| x == 200), "not yet: {film:?}");
+        let farthest = film.iter().map(|x| x.abs_diff(200)).max().unwrap_or(0);
+        assert!((8..=12).contains(&farthest), "{film:?}");
+        ui.set_root(full());
+        let film = filmed(&mut ui, &mut text, start + Duration::from_secs(1));
+        assert!(film.iter().all(|&x| x == 200), "only once: {film:?}");
+        assert!(!ui.is_animating(), "and then it rests");
+    }
+
+    #[test]
+    fn only_arrow_keys_at_an_end_make_the_handle_spring_back() {
+        let (mut ui, mut text) = slider(99, Direction::LeftToRight);
+        button(&mut ui, &mut text, 202.0, true);
+        button(&mut ui, &mut text, 202.0, false);
+        ui.set_reduce_motion(false);
+        let start = Instant::now();
+        let key = |key| Input::Key(KeyEvent::press(key, None));
+        ui.input_at(key(Key::ArrowUp), start, &mut text);
+        assert_eq!(ui.take_messages(), [100]);
+        let later = start + Duration::from_secs(1);
+        let film = filmed(&mut ui, &mut text, start);
+        assert!(film.is_sorted(), "it only arrives: {film:?}");
+        for other in [Key::PageUp, Key::End] {
+            ui.input_at(key(other), later, &mut text);
+        }
+        button(&mut ui, &mut text, 204.0, true);
+        drag(&mut ui, &mut text, 400.0);
+        let now = Instant::now().max(later);
+        let film = filmed(&mut ui, &mut text, now);
+        assert!(film.iter().all(|&x| x >= 200), "it stays there: {film:?}");
     }
 
     /// The columns of the solid handle in a frame of `ui`, by its middle row.

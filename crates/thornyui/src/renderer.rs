@@ -12,7 +12,7 @@ use crate::{
     Rgba,
     geometry::Bounds,
     images::Image,
-    scene::{Primitive, Scene, Shadow},
+    scene::{Glow, Primitive, Scene, Shadow},
 };
 use std::{
     collections::HashMap,
@@ -29,6 +29,7 @@ const KIND_BOX: f32 = 0.0;
 const KIND_IMAGE: f32 = 1.0;
 const KIND_MASK: f32 = 2.0;
 const KIND_SHADOW: f32 = 3.0;
+const KIND_GLOW: f32 = 4.0;
 
 /// Draws scenes into textures of one format on one device.
 pub struct Renderer {
@@ -381,6 +382,7 @@ impl Renderer {
                 }
                 Primitive::Quad { quad, clip } => (box_instance(quad, clip, scale), None),
                 Primitive::Shadow { shadow, clip } => (shadow_instance(shadow, clip, scale), None),
+                Primitive::Glow { glow, clip } => (glow_instance(glow, clip, scale), None),
                 Primitive::Image {
                     bounds,
                     clip,
@@ -915,6 +917,30 @@ fn shadow_instance(shadow: &Shadow, clip: &crate::scene::Clip, scale: f32) -> In
         radii: [shadow.corner_radius.max(0.0) * scale; 4],
         end_color: Rgba::TRANSPARENT,
         extra: [0.0, 0.0, 0.0, if shadow.hollow { 1.0 } else { 0.0 }],
+    }
+}
+
+/// A glow instance: the whole box, with the light's place in it.
+fn glow_instance(glow: &Glow, clip: &crate::scene::Clip, scale: f32) -> Instance {
+    let bounds = physical(glow.bounds, scale);
+    Instance {
+        bounds,
+        clip: clip.bounds,
+        clip_radii: clip.radii.scaled(scale),
+        color: glow.color,
+        border_color: Rgba::TRANSPARENT,
+        uv: [0.0; 4],
+        border_width: glow.edge * scale,
+        kind: KIND_GLOW,
+        margin: 0.0,
+        radii: glow.corner_radii.scaled(scale),
+        end_color: Rgba::TRANSPARENT,
+        extra: [
+            glow.x * scale - bounds.x,
+            glow.y * scale - bounds.y,
+            glow.radius * scale,
+            0.0,
+        ],
     }
 }
 

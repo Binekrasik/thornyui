@@ -30,7 +30,7 @@ pub use geometry::{Bounds, Rect};
 pub use glyphs::{Glyph, Glyphs, Icon};
 pub use images::Image;
 pub use renderer::{Headless, Renderer};
-pub use scene::{Corners, LinearGradient, Quad, Scene, Shadow};
+pub use scene::{Corners, Glow, LinearGradient, Quad, Scene, Shadow};
 pub use text::{
     Affinity, Direction, FontFamily, FontWeight, LineMetrics, TextAlign, TextLayout, TextStyle,
     TextSystem, TextWrap,

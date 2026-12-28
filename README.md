@@ -14,7 +14,7 @@ typeface instead, with ligatures off, for code and plain text. Light and
 high-contrast schemes follow the same shapes.
 
 Controls paint into a `Scene`, a display list of boxes (per-corner radii,
-borders and linear gradients), soft shadows, images, icons and text, clipped
+borders and linear gradients), soft shadows, glows, images, icons and text, clipped
 to rounded rectangles and faded in opacity groups, which blend what they hold
 as one picture, as CSS `opacity` does. `Renderer` draws a scene into any wgpu texture, such as
 a window surface's current frame. `Headless` owns its own device and returns

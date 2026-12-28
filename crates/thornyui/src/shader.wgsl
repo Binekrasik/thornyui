@@ -1,7 +1,8 @@
 // One pipeline for every primitive: rounded boxes are signed-distance shapes with optional
-// gradients, shadows are an analytic Gaussian blur of a rounded box, images sample the RGBA
-// atlas and masks tint the coverage of the single-channel atlas. Every primitive can be clipped
-// to a rounded rectangle. Output is premultiplied alpha.
+// gradients, shadows are an analytic Gaussian blur of a rounded box, glows are light in a rounded
+// box that fades out around a point, images sample the RGBA atlas and masks tint the coverage of
+// the single-channel atlas. Every primitive can be clipped to a rounded rectangle. Output is
+// premultiplied alpha.
 
 struct Globals {
     viewport: vec2<f32>,
@@ -17,6 +18,7 @@ const KIND_BOX: f32 = 0.0;
 const KIND_IMAGE: f32 = 1.0;
 const KIND_MASK: f32 = 2.0;
 const KIND_SHADOW: f32 = 3.0;
+const KIND_GLOW: f32 = 4.0;
 
 struct Instance {
     // x, y, width, height in physical pixels.
@@ -33,7 +35,8 @@ struct Instance {
     @location(6) radii: vec4<f32>,
     // the gradient's end color.
     @location(7) end_color: vec4<f32>,
-    // gradient direction x and y, whether a gradient applies, whether a shadow is hollow.
+    // gradient direction x and y, whether a gradient applies, whether a shadow is hollow; for a
+    // glow the light's position from the box's top left and its radius, in physical pixels.
     @location(8) extra: vec4<f32>,
     // clip corner radii: top left, top right, bottom right, bottom left.
     @location(9) clip_radii: vec4<f32>,
@@ -97,6 +100,15 @@ fn coverage(point: vec2<f32>, half_size: vec2<f32>, radii: vec4<f32>) -> f32 {
     let limit = min(half_size.x, half_size.y);
     let radius = clamp(corner_radius(point, radii), 0.0, limit);
     return clamp(0.5 - rounded_box(point, half_size, radius), 0.0, 1.0);
+}
+
+// `coverage` of what a border of `width` leaves inside the box.
+fn inner_coverage(point: vec2<f32>, half_size: vec2<f32>, radii: vec4<f32>, width: f32) -> f32 {
+    let inner = half_size - vec2<f32>(width);
+    if inner.x <= 0.0 || inner.y <= 0.0 {
+        return 0.0;
+    }
+    return coverage(point, inner, max(radii - vec4<f32>(width), vec4<f32>(0.0)));
 }
 
 fn premultiply(color: vec4<f32>) -> vec4<f32> {
@@ -167,7 +179,18 @@ fn fs_main(in: Varyings) -> @location(0) vec4<f32> {
         clipped = coverage(clip_point, clip_half, in.clip_radii);
     }
     let kind = in.params.y;
-    // Boxes and shadows sample nothing.
+    // Boxes, shadows and glows sample nothing.
+    if kind > KIND_GLOW - 0.5 {
+        let half_size = in.size * 0.5;
+        let point = in.local - half_size;
+        var covered = coverage(point, half_size, in.radii);
+        if in.params.x > 0.0 {
+            covered = max(covered - inner_coverage(point, half_size, in.radii, in.params.x), 0.0);
+        }
+        let offset = (in.local - in.extra.xy) / in.extra.z;
+        let level = max(1.0 - dot(offset, offset), 0.0);
+        return encode(premultiply(in.color) * (level * level * covered * clipped));
+    }
     if kind > KIND_SHADOW - 0.5 {
         let margin = in.params.w;
         let half_size = in.size * 0.5 - vec2<f32>(margin);
@@ -208,12 +231,7 @@ fn fs_main(in: Varyings) -> @location(0) vec4<f32> {
     if border_width <= 0.0 {
         return encode(fill);
     }
-    let inner_half = half_size - vec2<f32>(border_width);
-    var inner = 0.0;
-    if inner_half.x > 0.0 && inner_half.y > 0.0 {
-        inner = coverage(point, inner_half, max(in.radii - vec4<f32>(border_width), vec4<f32>(0.0)))
-            * clipped;
-    }
+    let inner = inner_coverage(point, half_size, in.radii, border_width) * clipped;
     let border = premultiply(in.border_color) * max(outer - inner, 0.0);
     return encode(border + fill * (1.0 - border.a));
 }

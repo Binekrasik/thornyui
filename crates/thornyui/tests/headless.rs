@@ -240,7 +240,7 @@ fn invalid_frame_sizes_are_errors() {
 fn the_cpu_draws_what_the_gpu_draws() {
     use thornyui::{
         Quad,
-        scene::{Corners, Shadow},
+        scene::{Corners, Glow, Shadow},
         software,
     };
     let glyph = Arc::new(
@@ -272,7 +272,22 @@ fn the_cpu_draws_what_the_gpu_draws() {
     scene.push_rounded_clip(Bounds::new(50.0, 4.0, 20.0, 30.0), 8.0);
     scene.fill(Bounds::new(40.0, 0.0, 40.0, 40.0), rgba(0x22aa_44ff));
     scene.mask(Bounds::new(55.0, 10.0, 8.0, 8.0), &glyph, rgba(0xffff_ffff));
+    let glow = Glow {
+        bounds: Bounds::new(50.0, 14.0, 24.0, 24.0),
+        corner_radii: Corners {
+            top_right: 7.0,
+            bottom_right: 3.0,
+            ..Corners::default()
+        },
+        edge: 0.0,
+        x: 62.0,
+        y: 18.0,
+        radius: 14.0,
+        color: rgba(0xffcc_88c0),
+    };
+    scene.glow(glow);
     scene.pop_clip();
+    scene.glow(Glow { edge: 1.5, ..glow });
     let background = rgba(0x1020_30ff);
     let gpu = headless()
         .render(&scene, 120, 64, background)
