@@ -203,29 +203,6 @@ pub(crate) struct Interaction {
     pub(crate) focus: Option<WidgetId>,
     pub(crate) focus_visible: bool,
     pub(crate) window_focused: bool,
-    pub(crate) pointer: Pointer,
-}
-
-/// The mouse or stylus over the window. Fingers don't count.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct Pointer {
-    /// Where it is or was last, once there was one.
-    pub(crate) at: Option<(f32, f32)>,
-    /// Whether it is still over the window and what is being painted.
-    pub(crate) over: bool,
-}
-
-/// A mouse or a stylus as something drawn near it sees it.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct NearPointer {
-    /// Where it is, or was last, in window coordinates.
-    pub x: f32,
-    /// Where it is, or was last, in window coordinates.
-    pub y: f32,
-    /// Whether it is over the window, with no modal layer in between.
-    pub over: bool,
-    /// Whether anything in the window is held.
-    pub pressing: bool,
 }
 
 /// What painting code may use, for the element being painted.
@@ -246,8 +223,6 @@ pub struct PaintCx<'a> {
     pub(crate) repaint_at: Option<Instant>,
     /// Whether a value painted with [`PaintCx::animate`] is still moving.
     pub(crate) animating: bool,
-    /// Where a moving pointer changes what is painted.
-    pub(crate) pointer_zones: Vec<Bounds>,
 }
 
 impl<'a> PaintCx<'a> {
@@ -386,28 +361,6 @@ impl<'a> PaintCx<'a> {
     pub fn is_hovered(&self) -> bool {
         let Interaction { hover, pressed, .. } = self.interaction;
         hover == Some(self.id) && pressed.is_none_or(|pressed| pressed == self.id)
-    }
-
-    /// Where a mouse or a stylus is, for drawing something that follows it up to `reach` around
-    /// the element, such as a light. The window is then painted again whenever the pointer moves
-    /// that close. `None` before the first one; fingers don't count, as they have nowhere to
-    /// hover.
-    pub fn pointer_near(&mut self, reach: f32) -> Option<NearPointer> {
-        self.pointer_zones.push(self.bounds.inset(-reach, -reach));
-        let Pointer { at, over } = self.interaction.pointer;
-        at.map(|(x, y)| NearPointer {
-            x,
-            y,
-            over,
-            pressing: self.interaction.pressed.is_some(),
-        })
-    }
-
-    /// Paints `child` below a modal layer, where the pointer doesn't reach it.
-    pub(crate) fn paint_covered<M: 'static>(&mut self, child: &Element<M>) {
-        let over = std::mem::replace(&mut self.interaction.pointer.over, false);
-        child.paint(self);
-        self.interaction.pointer.over = over;
     }
 
     /// Whether the element holds a press and the pointer or finger is still over it.

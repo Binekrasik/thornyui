@@ -80,7 +80,7 @@ pub use text_edit::CursorBlink;
 pub use thornyui;
 pub use ui::{
     Axis, ClipboardRequest, Element, EventCx, LayoutCx, MULTI_CLICK_DISTANCE, MULTI_CLICK_INTERVAL,
-    NearPointer, PaintCx, Size, StateView, Status, Ui, Unhandled, Widget, WidgetExt, WidgetId,
+    PaintCx, Size, StateView, Status, Ui, Unhandled, Widget, WidgetExt, WidgetId,
 };
 pub use window::{
     Decorations, Overflow, ResizeEdge, WindowKind, WindowRequest, WindowState, decorate,

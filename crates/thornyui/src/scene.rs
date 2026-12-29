@@ -117,26 +117,6 @@ pub struct Shadow {
     pub hollow: bool,
 }
 
-/// Light falling on a rounded box: brightest at a point, fading out evenly around it.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Glow {
-    /// The box the light falls on. Nothing outside it is lit.
-    pub bounds: Bounds,
-    /// Corner radii of the box in logical pixels.
-    pub corner_radii: Corners,
-    /// Limits the light to an outline this wide inside the bounds, in logical pixels, as
-    /// [`Quad::border`] draws one; zero lights the whole box.
-    pub edge: f32,
-    /// Where the light is brightest, horizontally. It may lie outside the box.
-    pub x: f32,
-    /// Where the light is brightest, vertically.
-    pub y: f32,
-    /// How far from there the light reaches, in logical pixels.
-    pub radius: f32,
-    /// The light's color where it is brightest.
-    pub color: Rgba,
-}
-
 impl Quad {
     /// A box at `bounds` filled with `fill`.
     pub fn filled(bounds: impl Into<Bounds>, fill: Rgba) -> Self {
@@ -175,15 +155,6 @@ impl Quad {
     pub const fn gradient(mut self, end: Rgba, angle: f32) -> Self {
         self.gradient = Some(LinearGradient { end, angle });
         self
-    }
-}
-
-impl Glow {
-    /// The part of the box within the light's reach.
-    pub(crate) fn lit_area(&self) -> Bounds {
-        let (x, y) = (self.x - self.radius, self.y - self.radius);
-        self.bounds
-            .intersect(Bounds::new(x, y, 2.0 * self.radius, 2.0 * self.radius))
     }
 }
 
@@ -230,10 +201,6 @@ pub(crate) enum Primitive {
         shadow: Shadow,
         clip: Clip,
     },
-    Glow {
-        glow: Glow,
-        clip: Clip,
-    },
     /// Starts an opacity group: the primitives up to the matching [`Primitive::EndGroup`] draw
     /// together into transparent pixels over `bounds`, which then blend over what lies below
     /// at `opacity`. `bounds` covers every pixel the group draws and lies on whole physical
@@ -258,7 +225,6 @@ impl Primitive {
                 .bounds
                 .inset(-shadow.blur, -shadow.blur)
                 .intersect(clip.bounds),
-            Self::Glow { glow, clip } => glow.lit_area().intersect(clip.bounds),
             Self::Image { bounds, clip, .. } | Self::Mask { bounds, clip, .. } => {
                 snapped(*bounds, scale).intersect(clip.bounds)
             }
@@ -352,9 +318,6 @@ impl PartialEq for Primitive {
                     clip: cb,
                 },
             ) => a == b && ca == cb,
-            (Self::Glow { glow: a, clip: ca }, Self::Glow { glow: b, clip: cb }) => {
-                a == b && ca == cb
-            }
             (
                 Self::BeginGroup {
                     bounds: a,
@@ -658,26 +621,6 @@ impl Scene {
             shadow: Shadow { blur, ..shadow },
             clip,
         });
-    }
-
-    /// Adds light falling on a box. A light whose position or radius is not finite, or that
-    /// reaches nothing, adds nothing.
-    pub fn glow(&mut self, glow: Glow) {
-        let clip = self.current_clip();
-        let glow = Glow {
-            bounds: self.aligned(glow.bounds, glow.corner_radii),
-            edge: self.line_width(glow.edge),
-            ..glow
-        };
-        let finite = [glow.x, glow.y, glow.radius].iter().all(|v| v.is_finite());
-        if !finite
-            || glow.radius <= 0.0
-            || glow.color.alpha <= 0.0
-            || glow.lit_area().intersect(clip.bounds).is_empty()
-        {
-            return;
-        }
-        self.primitives.push(Primitive::Glow { glow, clip });
     }
 
     /// Draws a shaped line with its line box's top-left corner at `(x, y)`.

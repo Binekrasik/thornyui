@@ -2,7 +2,7 @@
 //! that must not depend on one.
 //!
 //! The output matches what [`Renderer`](crate::Renderer) draws into a non-sRGB target: boxes,
-//! gradients, rounded clips, shadows and glows use the same signed-distance and Gaussian formulas with
+//! gradients, rounded clips and shadows use the same signed-distance and Gaussian formulas with
 //! the same anti-aliasing, images are sampled bilinearly, and colors blend as premultiplied sRGB
 //! values.
 //!
@@ -14,7 +14,7 @@ use crate::{
     Rgba,
     geometry::{Bounds, Rect},
     images::Image,
-    scene::{Clip, Glow, Primitive, Quad, Scene, Shadow, covering_pixels, snapped},
+    scene::{Clip, Primitive, Quad, Scene, Shadow, covering_pixels, snapped},
     shape::RoundedBox,
 };
 
@@ -262,7 +262,6 @@ impl<'a> Canvas<'a> {
                 }
                 Primitive::Quad { quad, clip } => self.quad(quad, *clip),
                 Primitive::Shadow { shadow, clip } => self.shadow(shadow, *clip),
-                Primitive::Glow { glow, clip } => self.glow(glow, *clip),
                 Primitive::Image {
                     bounds,
                     clip,
@@ -497,32 +496,6 @@ impl<'a> Canvas<'a> {
                 strength *= 1.0 - shape.coverage(x - margin, y - margin);
             }
             color.map(|channel| channel * strength)
-        });
-    }
-
-    fn glow(&mut self, glow: &Glow, clip: Clip) {
-        let scale = self.scale;
-        let shape = shape(glow.bounds, glow.corner_radii.scaled(scale), scale);
-        let edge = glow.edge * scale;
-        let light = (
-            (glow.x - glow.bounds.x) * scale,
-            (glow.y - glow.bounds.y) * scale,
-        );
-        let radius = glow.radius * scale;
-        let color = premultiplied(glow.color);
-        self.each(glow.bounds, clip, |x, y| {
-            let (dx, dy) = ((x - light.0) / radius, (y - light.1) / radius);
-            let level = (1.0 - (dx * dx + dy * dy)).max(0.0);
-            if level <= 0.0 {
-                return [0.0; 4];
-            }
-            let covered = if edge > 0.0 {
-                let (outer, inner) = shape.coverage_inside(x, y, edge);
-                outer - inner
-            } else {
-                shape.coverage(x, y)
-            };
-            color.map(|channel| channel * level * level * covered)
         });
     }
 
@@ -925,51 +898,6 @@ mod tests {
             image.pixel(8, 20).is_some_and(|p| p[3] > 0),
             "the shadow around it"
         );
-    }
-
-    #[test]
-    fn glows_fade_out_around_their_light_and_stay_in_the_box() {
-        let glow = Glow {
-            bounds: Bounds::new(10.0, 10.0, 40.0, 20.0),
-            corner_radii: crate::scene::Corners::all(6.0),
-            edge: 0.0,
-            x: 20.0,
-            y: 12.0,
-            radius: 20.0,
-            color: rgba(0xffff_ffff),
-        };
-        let draw = |glow| {
-            let mut scene = Scene::new(1.0);
-            scene.glow(glow);
-            render(&scene, 60, 40, rgba(0x0000_0000)).expect("a valid size")
-        };
-        let alpha = |image: &Image, x, y| image.pixel(x, y).map_or(0, |p| p[3]);
-        let whole = draw(glow);
-        assert!(alpha(&whole, 20, 12) > 250, "brightest at the light");
-        assert!(alpha(&whole, 30, 12) < alpha(&whole, 25, 12));
-        assert_eq!(alpha(&whole, 41, 12), 0, "gone past its radius");
-        assert_eq!(alpha(&whole, 20, 9), 0, "nothing outside the box");
-        assert_eq!(alpha(&whole, 10, 10), 0, "nor in its corners");
-        let edge = draw(Glow { edge: 2.0, ..glow });
-        assert_eq!(alpha(&edge, 20, 10), alpha(&whole, 20, 10));
-        assert_eq!(alpha(&edge, 20, 11), alpha(&whole, 20, 11));
-        assert_eq!(alpha(&edge, 20, 12), 0, "only the outline is lit");
-
-        let mut scene = Scene::new(1.0);
-        for dark in [
-            Glow { x: -30.0, ..glow },
-            Glow {
-                y: f32::NAN,
-                ..glow
-            },
-            Glow {
-                radius: 0.0,
-                ..glow
-            },
-        ] {
-            scene.glow(dark);
-        }
-        assert!(scene.is_empty(), "light that reaches nothing");
     }
 
     /// `scene` drawn over an opaque gray, with or without the shortcuts.

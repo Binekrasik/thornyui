@@ -1,8 +1,7 @@
 // One pipeline for every primitive: rounded boxes are the shapes of shape.rs with optional
-// gradients, shadows are an analytic Gaussian blur of a rounded box, glows are light in a rounded
-// box that fades out around a point, images sample the RGBA atlas and masks tint the coverage of
-// the single-channel atlas. Every primitive can be clipped to a rounded rectangle. Output is
-// premultiplied alpha.
+// gradients, shadows are an analytic Gaussian blur of a rounded box, images sample the RGBA
+// atlas and masks tint the coverage of the single-channel atlas. Every primitive can be clipped
+// to a rounded rectangle. Output is premultiplied alpha.
 
 struct Globals {
     viewport: vec2<f32>,
@@ -18,7 +17,6 @@ const KIND_BOX: f32 = 0.0;
 const KIND_IMAGE: f32 = 1.0;
 const KIND_MASK: f32 = 2.0;
 const KIND_SHADOW: f32 = 3.0;
-const KIND_GLOW: f32 = 4.0;
 
 // shape.rs says what these are.
 const SMOOTH_REACH: f32 = 1.6;
@@ -39,8 +37,7 @@ struct Instance {
     @location(6) radii: vec4<f32>,
     // the gradient's end color.
     @location(7) end_color: vec4<f32>,
-    // gradient direction x and y, whether a gradient applies, whether a shadow is hollow; for a
-    // glow the light's position from the box's top left and its radius, in physical pixels.
+    // gradient direction x and y, whether a gradient applies, whether a shadow is hollow.
     @location(8) extra: vec4<f32>,
     // clip corner radii: top left, top right, bottom right, bottom left.
     @location(9) clip_radii: vec4<f32>,
@@ -217,19 +214,7 @@ fn fs_main(in: Varyings) -> @location(0) vec4<f32> {
         clipped = coverage(clip_point, clip_half, in.clip_radii);
     }
     let kind = in.params.y;
-    // Boxes, shadows and glows sample nothing.
-    if kind > KIND_GLOW - 0.5 {
-        let half_size = in.size * 0.5;
-        let point = in.local - half_size;
-        let at = edge(point, half_size, in.radii);
-        var lit = covered(at, 0.0);
-        if in.params.x > 0.0 {
-            lit -= covered(at, in.params.x);
-        }
-        let offset = (in.local - in.extra.xy) / in.extra.z;
-        let level = max(1.0 - dot(offset, offset), 0.0);
-        return encode(premultiply(in.color) * (level * level * lit * clipped));
-    }
+    // Boxes and shadows sample nothing.
     if kind > KIND_SHADOW - 0.5 {
         let margin = in.params.w;
         let half_size = in.size * 0.5 - vec2<f32>(margin);
